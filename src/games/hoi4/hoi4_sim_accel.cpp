@@ -6,6 +6,7 @@
 #include "hoi4_sim_accel.h"
 #include "hoi4_late_accel.h"
 #include "hoi4_lpt_sched.h"
+#include "hoi4_collapse_accel.h"
 #include "hoi4_save_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
@@ -5669,19 +5670,57 @@ void __fastcall DetourPeaceOnActions(void* peace_conf) {
     g_orig_peace_on_actions(peace_conf);
 }
 
-void __fastcall DetourPeaceReturnOcc(const void* tagA, uint8_t flagA, const void* tagB, uint8_t flagB) {
+struct PeaceReturnOccArgs {
+    const void* tagA;
+    uint8_t     flagA;
+    const void* tagB;
+    uint8_t     flagB;
+};
+
+void CallOrigPeaceReturnOcc(void* raw) {
+    auto* a = static_cast<PeaceReturnOccArgs*>(raw);
     ScopedDeferEnemiesArea guard;
-    g_orig_peace_return_occ(tagA, flagA, tagB, flagB);
+    g_orig_peace_return_occ(a->tagA, a->flagA, a->tagB, a->flagB);
+}
+
+void __fastcall DetourPeaceReturnOcc(const void* tagA, uint8_t flagA, const void* tagB, uint8_t flagB) {
+    PeaceReturnOccArgs args{ tagA, flagA, tagB, flagB };
+    RunWithCollapseTheatreBundle(&CallOrigPeaceReturnOcc, &args);
+}
+
+struct StateReturnOccArgs {
+    void*       state;
+    const void* tag;
+    uint8_t     flag;
+};
+
+void CallOrigStateReturnOcc(void* raw) {
+    auto* a = static_cast<StateReturnOccArgs*>(raw);
+    ScopedDeferEnemiesArea guard;
+    g_orig_state_return_occ(a->state, a->tag, a->flag);
 }
 
 void __fastcall DetourStateReturnOcc(void* state, const void* tag, uint8_t flag) {
+    StateReturnOccArgs args{ state, tag, flag };
+    RunWithCollapseTheatreBundle(&CallOrigStateReturnOcc, &args);
+}
+
+struct StateSetCtrlArgs {
+    void*    state;
+    uint32_t new_ctrl_tag;
+    uint8_t  update_provs;
+    uint8_t  flag;
+};
+
+void CallOrigStateSetCtrl(void* raw) {
+    auto* a = static_cast<StateSetCtrlArgs*>(raw);
     ScopedDeferEnemiesArea guard;
-    g_orig_state_return_occ(state, tag, flag);
+    g_orig_state_set_ctrl(a->state, a->new_ctrl_tag, a->update_provs, a->flag);
 }
 
 void __fastcall DetourStateSetCtrl(void* state, uint32_t new_ctrl_tag, uint8_t update_provs, uint8_t flag) {
-    ScopedDeferEnemiesArea guard;
-    g_orig_state_set_ctrl(state, new_ctrl_tag, update_provs, flag);
+    StateSetCtrlArgs args{ state, new_ctrl_tag, update_provs, flag };
+    RunWithCollapseTheatreBundle(&CallOrigStateSetCtrl, &args);
 }
 
 // CEnemiesArea::RegisterProvinces (0x00D5BB80)
@@ -10939,6 +10978,23 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
+    // Scripted event/collapse theatre batching, CArea rebuild & diplomacy target collection
+    {
+        CollapseAccelContext cctx{};
+        cctx.gamestate_slot       = g_gamestate_slot;
+        cctx.tag_get_country_fn   = g_orig_tag_get_country
+            ? reinterpret_cast<CollapseAccelContext::FnTagGetCountry>(g_orig_tag_get_country)
+            : (s.rva_tag_get_country
+                ? reinterpret_cast<CollapseAccelContext::FnTagGetCountry>(host_base + s.rva_tag_get_country)
+                : nullptr);
+        cctx.pre_theatre_flush_fn = &FlushDeferredEnemiesAreaNow;
+        cctx.off_gs_tag_to_idx    = g_off_gs_tag_to_idx;
+        cctx.main_thread_id       = GetCurrentThreadId();
+        if (InitCollapseAccel(host_base, cctx)) {
+            any = true;
+        }
+    }
+
     return any;
 }
 
@@ -14385,6 +14441,9 @@ bool RunSimAccelUnitTests() {
         return false;
     }
     if (!RunLptSchedUnitTests()) {
+        return false;
+    }
+    if (!RunCollapseAccelUnitTests()) {
         return false;
     }
 

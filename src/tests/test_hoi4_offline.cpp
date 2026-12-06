@@ -959,6 +959,39 @@ int main(int argc, char** argv) {
     check_near("parfor_sup_ctry", cold.near_parfor_sup_ctry);
     check_near("lambda_sup_ctry", cold.near_lambda_sup_ctry);
 
+    // Event/collapse theatre bundle, CArea rebuild, and diplomacy target collection
+    check_nz("rva_theatre_begin_bundle", cold.rva_theatre_begin_bundle);
+    check_nz("rva_theatre_end_bundle", cold.rva_theatre_end_bundle);
+    check_nz("rva_theatre_batch_refcount", cold.rva_theatre_batch_refcount);
+    check_nz("rva_theatre_batch_refcount2", cold.rva_theatre_batch_refcount2);
+    check_nz("rva_event_exec_immediate", cold.rva_event_exec_immediate);
+    check_nz("rva_select_event_option", cold.rva_select_event_option);
+    check_nz("rva_carea_add_province", cold.rva_carea_add_province);
+    check_nz("rva_carea_prov_register", cold.rva_carea_prov_register);
+    check_nz("rva_carea_arr_push", cold.rva_carea_arr_push);
+    check_nz("rva_carea_dirty_guard", cold.rva_carea_dirty_guard);
+    check_nz("rva_carea_dirty_flag", cold.rva_carea_dirty_flag);
+    check_nz("rva_carea_match_entries", cold.rva_carea_match_entries);
+    check_nz("rva_carea_resolve_alt", cold.rva_carea_resolve_alt);
+    check_nz("rva_carea_has_common_pair16", cold.rva_carea_has_common_pair16);
+    check_nz("rva_diplo_has_special_rel", cold.rva_diplo_has_special_rel);
+    check_nz("rva_diplo_has_access_to", cold.rva_diplo_has_access_to);
+    check_nz("rva_diplo_has_wargoal_action", cold.rva_diplo_has_wargoal_action);
+    check_nz("off_ctry_access_mgr", cold.off_ctry_access_mgr);
+    for (int i = 0; i < 5; ++i) {
+        char lbl[32];
+        _snprintf_s(lbl, sizeof(lbl), _TRUNCATE, "off_access_list[%d]", i);
+        check_nz(lbl, cold.off_access_list[i]);
+    }
+    check_near("event_exec_immediate", cold.near_event_exec_immediate);
+    check_near("select_event_option", cold.near_select_event_option);
+    check_near("carea_add_province", cold.near_carea_add_province);
+    check_near("carea_match_entries", cold.near_carea_match_entries);
+    check_near("carea_has_common_pair16", cold.near_carea_has_common_pair16);
+    check_near("diplo_has_special_rel", cold.near_diplo_has_special_rel);
+    check_near("diplo_has_access_to", cold.near_diplo_has_access_to);
+    check_near("diplo_has_wargoal_action", cold.near_diplo_has_wargoal_action);
+
     if (failures > 0) {
         printf("[FAIL] %d Wave 0-7 semantic checks failed!\n", failures);
         return 4;
@@ -1317,6 +1350,29 @@ int main(int argc, char** argv) {
         warm.near_lambda_ctry_daily != cold.near_lambda_ctry_daily ||
         warm.near_parfor_sup_ctry != cold.near_parfor_sup_ctry ||
         warm.near_lambda_sup_ctry != cold.near_lambda_sup_ctry ||
+        warm.rva_theatre_begin_bundle != cold.rva_theatre_begin_bundle ||
+        warm.rva_theatre_end_bundle != cold.rva_theatre_end_bundle ||
+        warm.rva_theatre_batch_refcount != cold.rva_theatre_batch_refcount ||
+        warm.rva_theatre_batch_refcount2 != cold.rva_theatre_batch_refcount2 ||
+        warm.rva_event_exec_immediate != cold.rva_event_exec_immediate ||
+        warm.rva_select_event_option != cold.rva_select_event_option ||
+        warm.rva_carea_add_province != cold.rva_carea_add_province ||
+        warm.rva_carea_match_entries != cold.rva_carea_match_entries ||
+        warm.rva_carea_has_common_pair16 != cold.rva_carea_has_common_pair16 ||
+        warm.rva_diplo_has_special_rel != cold.rva_diplo_has_special_rel ||
+        warm.rva_diplo_has_access_to != cold.rva_diplo_has_access_to ||
+        warm.rva_diplo_has_wargoal_action != cold.rva_diplo_has_wargoal_action ||
+        warm.off_ctry_access_mgr != cold.off_ctry_access_mgr ||
+        warm.off_access_list[0] != cold.off_access_list[0] ||
+        warm.off_access_list[4] != cold.off_access_list[4] ||
+        warm.near_event_exec_immediate != cold.near_event_exec_immediate ||
+        warm.near_select_event_option != cold.near_select_event_option ||
+        warm.near_carea_add_province != cold.near_carea_add_province ||
+        warm.near_carea_match_entries != cold.near_carea_match_entries ||
+        warm.near_carea_has_common_pair16 != cold.near_carea_has_common_pair16 ||
+        warm.near_diplo_has_special_rel != cold.near_diplo_has_special_rel ||
+        warm.near_diplo_has_access_to != cold.near_diplo_has_access_to ||
+        warm.near_diplo_has_wargoal_action != cold.near_diplo_has_wargoal_action ||
         !warm.struct_layout_ok ||
         warm.rva_gauss_a_ptr != cold.rva_gauss_a_ptr ||
         warm.rva_score_day_ptr != cold.rva_score_day_ptr ||
@@ -1515,8 +1571,19 @@ int main(int argc, char** argv) {
            cold.rva_parfor_ctry_hourly, cold.near_parfor_ctry_hourly, cold.rva_lambda_ctry_hourly, cold.near_lambda_ctry_hourly, cold.rva_fn_ctry_hourly_body,
            cold.rva_parfor_ctry_daily, cold.near_parfor_ctry_daily, cold.rva_lambda_ctry_daily, cold.near_lambda_ctry_daily, cold.rva_fn_ctry_daily_body,
            cold.rva_parfor_sup_ctry, cold.near_parfor_sup_ctry, cold.rva_lambda_sup_ctry, cold.near_lambda_sup_ctry, cold.rva_fn_sup_ctry_body);
+    printf("[INFO] Collapse/CArea/Diplo 0-RVA: bundle=(0x%08X/0x%08X ref=0x%08X/0x%08X) imm=0x%08X(%u) opt=0x%08X(%u) area=(0x%08X/%u,0x%08X/%u,0x%08X/%u) diplo=(0x%08X/%u,0x%08X/%u,0x%08X/%u)\n",
+           cold.rva_theatre_begin_bundle, cold.rva_theatre_end_bundle,
+           cold.rva_theatre_batch_refcount, cold.rva_theatre_batch_refcount2,
+           cold.rva_event_exec_immediate, cold.near_event_exec_immediate,
+           cold.rva_select_event_option, cold.near_select_event_option,
+           cold.rva_carea_add_province, cold.near_carea_add_province,
+           cold.rva_carea_match_entries, cold.near_carea_match_entries,
+           cold.rva_carea_has_common_pair16, cold.near_carea_has_common_pair16,
+           cold.rva_diplo_has_special_rel, cold.near_diplo_has_special_rel,
+           cold.rva_diplo_has_access_to, cold.near_diplo_has_access_to,
+           cold.rva_diplo_has_wargoal_action, cold.near_diplo_has_wargoal_action);
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 3 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
-           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
+           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
     return 0;
 }

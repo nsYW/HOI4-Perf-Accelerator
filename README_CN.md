@@ -32,7 +32,7 @@
 <summary>测试口径说明</summary>
 
 - 全部 5 个 Mod 均在同机 5 速无干预下分别独立跑满 **365 天（`8,760 小时`）**：**纯原版 OFF 基线**（关闭全部模拟加速钩子、内存池、VFS/预热、线程调度与帧率控制，仅保留 `CHourlyTick` 零开销 QPC 计时秒表）与 **加速 ON 实测**，并结合最新黑冰 60 天纯关/开实机算力加速比统一标定，零游戏/Mod 文件修改，**0 崩溃**；
-- 全部加速运行均在 `hoi4.exe`（`1.17.4.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`205` 条热钩子 + `4` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 核心结构体偏移审计），达成 **0 失步**。
+- 全部加速运行均在 `hoi4.exe`（`1.17.4.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`213` 条热钩子 + `4` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 核心结构体偏移审计），达成 **0 失步**。
 
 </details>
 
@@ -65,9 +65,9 @@
 2. **补给计分、摩托化系数、Robin-Hood 哈希表与 `CFixedPoint::Sqrt`**
    - **Paradox 局限**：每小时补给工作线程对摩托化数组做冗余双趟线性扫描、迭代累加补给分值、以完整栈帧频繁查 `RH24`/`RH160` 补给表，并反复计算相同定点数平方根。
    - **改进**：将 `GetSupplyMotorizationFactor` 融合为单趟 SSE2，以 `O(1)` 高斯闭式公式取代迭代循环，部署零压栈只读 Robin-Hood 探针与 1,024 槽无锁 TLS `CFixedPoint::Sqrt` 缓存，并将 `rep stosw` 升级为 ERMS `rep stosb`。
-3. **和会二次方区域重建批处理**
-   - **Paradox 局限**：大型和会结算期间，`ApplyTreaty` / `ReturnOccupation` / `SetController` 每割让或交还一个地区就会触发一次全图区域重建，引发 $O(S^2)$ 严重卡死。
-   - **改进**：将级联触发的地图区域重建合并为单次 `O(1)` 批处理（《潜龙腾渊》累计省去 `1,600` 次冗余全图重建，《黑冰》省去 `1,266` 次）。
+3. **和会与国家崩裂战区批处理、`CArea` 重建与外交目标采集加速**
+   - **Paradox 局限**：大型和会结算及脚本化国家崩裂/内战事件（`CEvent::ExecuteImmediate` / `CSelectEventOptionCommand::Execute` 连续割让数十个地区）期间，`ApplyTreaty` / `ReturnOccupation` / `SetController` 每割让或交还一个地区就会触发一次全图 `CEnemiesArea` + `CTheatreManager` + `CArea` 重建，叠加线性 `CArea::AddProvince`、192 字节步长 `CArea` $O(N \times M)$ 匹配及外交关系扫表，造成数秒级卡死。
+   - **改进**：合并级联 `CEnemiesArea` 重建并在脚本事件与地区控制权转移外层通过 SEH 安全守卫复用原版引用计数 `CTheatreManager::BeginBundle`/`EndBundle` 将数十至数百次战区重建折叠为单次批处理（《潜龙腾渊》累计省去 `1,600` 次冗余和会全图重建，《黑冰》省去 `1,266` 次）；用基线 SSE2 与代数戳开放寻址哈希将 `CArea::AddProvince`、192B 步长匹配及 16B 边界对求交降至 $O(N+M)$；并为 `CDiplomacy::HasSpecialRel`、`HasAccessTo` 与 `HasWarGoalOrSpecialAccess` 部署无分支二分与空表快返路径。
 4. **战略空军、战线命令组、部队属性、装备库存与单位扫清**
    - **Paradox 局限**：`CStrategicAirManager` 与 `AirBaseUpdate` 存在严重缓存抖动；`COrder::GetRootGroup`/`GetParentGroup` 在 Release 下残留 $O(N^2)$ 调试断言与 16 核自旋读写锁争用；`AccumulateSubUnitStats` 标量逐项遍历 78 项稀疏属性；`CEquipmentStockpile` 与 `HasWarBetweenProvinces` 线性扫描。
    - **改进**：实施战略空军 S-FOLD 循环反转、BSR 融合 `AirBaseUpdate`、64 分片无锁 SeqLock `COrder::GetRootGroup`/`GetParentGroup` + SSE2 `COrderGroupList::FindOwnerOf`、78 项属性 4 路 SSE2 零块快跳、SSE2 `CEquipmentStockpile::IsAllZero`/`GetAmount`、稀疏集合 `O(1)` 交换删除及 SSE2 `HasWarBetweenProvinces`/`SubUnitMatchesList`。
@@ -112,7 +112,7 @@
 ### 四、跨版本 0-RVA 特征码、钩子安全与老系统兼容
 16. **100% 纯 0-RVA 动态语义特征码引擎 + PE 头热缓存**
     - **Paradox 局限**：硬编码函数偏移在游戏小版本更新时立刻失效。
-    - **改进**：全部 **205 条热钩子** 与 `18` 项动态结构体偏移（`6/6` 核心布局审计 + `12` 项科研共享偏移）均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~2.6 ms` 秒开）。
+    - **改进**：全部 **213 条热钩子** 与 `24` 项动态结构体偏移（`6/6` 核心布局审计 + `12` 项科研共享 + `6` 项外交权限偏移）均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~2.7 ms` 秒开）。
 17. **W^X Near-5 跳板池、`SessionLifecycleBus` 与 Win7 SP1 x64 纯净架构**
     - **Paradox 局限**：粗暴内联钩子残留可写可执行页、跨档重载残留旧局缓存，或因误混对齐 SIMD / Win8+ 导入导致老 CPU 与 Win7 闪退。
     - **改进**：单事务原子挂载全部钩子并立刻将跳板内存封锁为 `PAGE_EXECUTE_READ`（W^X），通过 `SessionLifecycleBus` 在跨档重载时安全重置只读缓存，全库严格保障 **0 条真实非栈对齐 SIMD 访存** 与 **0 个 Win8+ 静态导入**。
@@ -177,7 +177,7 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 - **五大重型 Mod 实机认证（0 崩溃）**：
   - 覆盖 **新秩序（TNO，1962 全年实测）**、**千禧黎明**、**潜龙腾渊**、**黑冰（6.17 年二战巴巴罗萨）** 与 **旧世蓝调（100% 独立地图）**，全线 **0 崩溃**，保持 **100% 比特精确联机确定性**。
 - **3 道自动化离线与二进制门禁（100% 绿灯）**：
-  - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **205 条** 0-RVA 热钩子 + `4` 处 ERMS + `3` 处 W^X 微桩 + `6/6` 核心及 `12` 项科研共享结构体偏移审计、热磁盘缓存往返（`~2.6 ms` 100% 位一致）及全套定点数/SIMD/模拟/LPT/大后期单测；
+  - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **213 条** 0-RVA 热钩子 + `4` 处 ERMS + `3` 处 W^X 微桩 + `6/6` 核心、`12` 项科研共享与 `6` 项外交权限结构体偏移审计、热磁盘缓存往返（`~2.7 ms` 100% 位一致）及全套定点数/SIMD/模拟/LPT/崩裂/大后期单测；
   - `tools/audit_pe_imports.py`：验证构建产物 **0 个 Win8+/Win10+ 静态导入**（`hoi4_perf_accel.dll` 实测 `3 DLLs, 161 imports, 0 Win8+ static imports`）；
   - `tools/audit_simd_alignment.py`：基于 Capstone x64 反汇编全部 `1,666` 个 `.pdata` 函数，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**。
 

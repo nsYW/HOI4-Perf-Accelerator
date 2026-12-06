@@ -366,6 +366,25 @@ struct ResolvedSigs {
     uint32_t rva_lambda_sup_ctry        = 0; // SupplyPerCountry worker lambda (0x00F50A10)
     uint32_t rva_fn_sup_ctry_body       = 0; // helper: SupplyPerCountry per-country body (0x012C1F30)
 
+    // Scripted event/collapse theatre batching, CArea rebuild & diplomacy target collection
+    uint32_t rva_theatre_begin_bundle    = 0; // CTheatreManager::BeginBundle
+    uint32_t rva_theatre_end_bundle      = 0; // CTheatreManager::EndBundle
+    uint32_t rva_theatre_batch_refcount  = 0; // global int32 CTheatreManager Conquer bundle refcount
+    uint32_t rva_theatre_batch_refcount2 = 0; // global int32 CTheatreManager Relation bundle refcount
+    uint32_t rva_event_exec_immediate   = 0; // CEvent::ExecuteImmediate
+    uint32_t rva_select_event_option    = 0; // CSelectEventOptionCommand::Execute
+    uint32_t rva_carea_add_province     = 0; // CArea::AddProvince
+    uint32_t rva_carea_prov_register    = 0; // helper: register CArea on CProvince
+    uint32_t rva_carea_arr_push         = 0; // helper: CPdxArray<CProvince*>::PushBack
+    uint32_t rva_carea_dirty_guard      = 0; // global uint8 guard for CArea dirty flag
+    uint32_t rva_carea_dirty_flag       = 0; // global uint8 CArea dirty flag
+    uint32_t rva_carea_match_entries    = 0; // CArea 192B-stride match & prune
+    uint32_t rva_carea_resolve_alt      = 0; // helper: alternate area-key resolver
+    uint32_t rva_carea_has_common_pair16= 0; // 16-byte border pair intersection leaf
+    uint32_t rva_diplo_has_special_rel  = 0; // CDiplomacy::HasSpecialRel
+    uint32_t rva_diplo_has_access_to    = 0; // CDiplomacy::HasAccessTo
+    uint32_t rva_diplo_has_wargoal_action = 0; // HasWarGoalOrSpecialAccess
+
     // Dynamically extracted struct offsets (0 = unresolved -> hook disabled safely)
     uint32_t off_task_impl              = 0; // CTask -> task_impl* (0x18)
     uint32_t off_task_state             = 0; // task_impl -> state byte (0x60)
@@ -385,6 +404,8 @@ struct ResolvedSigs {
     uint32_t off_entry_techdef          = 0; // CTechEntry -> CTechnology* (0x160)
     uint32_t off_entry_level            = 0; // CTechEntry -> _nLevel int32 (0x174)
     uint32_t off_techdef_maxlvl         = 0; // CTechnology -> _nMaxLevel int32 (0x3DC)
+    uint32_t off_ctry_access_mgr        = 0; // CCountry -> access/wargoal manager ptr
+    uint32_t off_access_list[5]{};           // 5 CPdxArray offsets inside access/wargoal manager
 
     // Pre-computed safe prologue hook lengths (via sig_x64::AutoComputeNearLen)
     uint8_t  near_task_wait         = 0;
@@ -555,6 +576,14 @@ struct ResolvedSigs {
     uint8_t  near_lambda_ctry_daily      = 0;
     uint8_t  near_parfor_sup_ctry        = 0;
     uint8_t  near_lambda_sup_ctry        = 0;
+    uint8_t  near_event_exec_immediate   = 0;
+    uint8_t  near_select_event_option    = 0;
+    uint8_t  near_carea_add_province     = 0;
+    uint8_t  near_carea_match_entries    = 0;
+    uint8_t  near_carea_has_common_pair16= 0;
+    uint8_t  near_diplo_has_special_rel  = 0;
+    uint8_t  near_diplo_has_access_to    = 0;
+    uint8_t  near_diplo_has_wargoal_action = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;

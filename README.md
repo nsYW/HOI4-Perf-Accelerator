@@ -32,7 +32,7 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 <summary>Measurement methodology</summary>
 
 - Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.17.4.1+`, zero game/mod edits, **0 crashes**), calibrated against the latest live 60-day BlackICE pure OFF vs ON A/B compute ratio.
-- All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** (`205` hot hooks + `4` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 desyncs**.
+- All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** (`213` hot hooks + `4` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 desyncs**.
 
 </details>
 
@@ -65,9 +65,9 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
 2. **Supply Scoring, Motorization, Robin-Hood Tables & `CFixedPoint::Sqrt`**
    - **Paradox Limitation**: Hourly supply workers repeatedly re-scan motorization vectors twice, sum iterative score loops, probe `RH24`/`RH160` supply tables with full stack frames, and recompute identical fixed-point square roots.
    - **Improvement**: Fuses `GetSupplyMotorizationFactor` into single-pass SSE2, replaces iterative supply-score loops with `O(1)` Gauss closed-form series, installs 0-push read-only Robin-Hood probes and 1,024-entry lock-free TLS `CFixedPoint::Sqrt` memoization, and upgrades `rep stosw` fills to ERMS `rep stosb`.
-3. **Peace Conference Quadratic Area-Rebuild Batching**
-   - **Paradox Limitation**: During large peace conferences, every individual `ApplyTreaty` / `ReturnOccupation` / `SetController` state flip triggers a full map-area rebuild (`O(S²)` freeze).
-   - **Improvement**: Coalesces cascading map-area rebuilds into a single `O(1)` batched update (`1,600` redundant full-map rebuilds eliminated in *The Dragon Awakens*, `1,266` in *BlackICE*).
+3. **Peace Conference & Country-Collapse Theatre Batching, `CArea` Rebuild & Diplomacy Target Collection**
+   - **Paradox Limitation**: During large peace conferences and scripted country-collapse events (e.g., civil wars/dissolutions transferring dozens of states via `CEvent::ExecuteImmediate` / `CSelectEventOptionCommand::Execute`), every individual `ApplyTreaty` / `ReturnOccupation` / `SetController` state flip triggers a full `CEnemiesArea` + `CTheatreManager` + `CArea` rebuild (`O(S²)` multi-second freeze), compounded by linear `CArea::AddProvince` / 192B-stride `CArea` matching and unguarded diplomacy target checks.
+   - **Improvement**: Coalesces cascading `CEnemiesArea` rebuilds and wraps scripted event/state-transfer scopes in HOI4's native refcounted `CTheatreManager::BeginBundle`/`EndBundle` with SEH-safe unwind balancing (`1,600` redundant peace area rebuilds eliminated in *The Dragon Awakens*, `1,266` in *BlackICE*); accelerates `CArea::AddProvince`, 192B-stride area matching (`O(N×M)` → `O(N+M)`), and 16-byte pair intersection via SSE2 & generation-stamped hashing; and adds branchless/empty fast paths for `CDiplomacy::HasSpecialRel`, `HasAccessTo`, and `HasWarGoalOrSpecialAccess`.
 4. **Strategic Air, Order Groups, Sub-Unit Stats, Equipment Stockpiles & Unit Sweeps**
    - **Paradox Limitation**: `CStrategicAirManager` and `AirBaseUpdate` suffer cache-thrashing scans; `COrder::GetRootGroup`/`GetParentGroup` incur release-mode `O(N²)` debug asserts and 16-core spin-RWLock contention; `AccumulateSubUnitStats` loops 78 sparse stats scalar-by-scalar; and `CEquipmentStockpile` / `HasWarBetweenProvinces` scan linearly.
    - **Improvement**: Applies S-FOLD loop inversion on strategic air, BSR-fused `AirBaseUpdate`, 64-stripe lock-free SeqLock `COrder::GetRootGroup`/`GetParentGroup` + SSE2 `COrderGroupList::FindOwnerOf`, 4-wide SSE2 zero-skip on 78-stat `AccumulateSubUnitStats`, SSE2 `CEquipmentStockpile::IsAllZero`/`GetAmount`, `O(1)` sparse swap-remove, and SSE2 `HasWarBetweenProvinces`/`SubUnitMatchesList`.
@@ -112,7 +112,7 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
 ### 4. Platform Compatibility, 0-RVA Dynamic Signatures & Safety
 16. **100% Pure 0-RVA Semantic Signature Engine + Warm PE-Header Disk Cache**
     - **Paradox Limitation**: Hardcoded RVAs break across HOI4 patches and updates.
-    - **Improvement**: Resolves all **205 hot hooks** plus `18` dynamic struct offsets (`6/6` core layout audit + `12` tech-sharing offsets) dynamically via semantic string/call-graph/COMDAT anchors (fail-closed per subsystem) and caches validated RVAs keyed by PE timestamp & image size (`~2.6 ms` warm launch).
+    - **Improvement**: Resolves all **213 hot hooks** plus `24` dynamic struct offsets (`6/6` core layout audit + `12` tech-sharing + `6` diplomacy-access offsets) dynamically via semantic string/call-graph/COMDAT anchors (fail-closed per subsystem) and caches validated RVAs keyed by PE timestamp & image size (`~2.7 ms` warm launch).
 17. **W^X Near-5 Hook Pool, `SessionLifecycleBus` & Win7 SP1 x64 Clean Architecture**
     - **Paradox Limitation**: Naive detours leave writable executable pages, leak stale session caches across campaign reloads, or break older CPUs and Windows 7 via stray AVX2 or Win8+ imports.
     - **Improvement**: Installs all hooks atomically inside one transaction, seals trampoline slabs strictly to `PAGE_EXECUTE_READ` (W^X), resets read-only caches cleanly across reloads via `SessionLifecycleBus`, enforces **0 real non-stack aligned SIMD memory operands**, and guarantees **0 Win8+ static imports**.
@@ -177,7 +177,7 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 - **5-Mod Live Certification (0 Crashes)**:
   - Verified hands-off across **The New Order (TNO, full 1-year progression)**, **Millennium Dawn**, **The Dragon Awakens**, **BlackICE (6.17-year WW2 Barbarossa)**, and **Old World Blues (100% custom map)** with **0 crashes** and **100% bit-exact MP determinism**.
 - **3 Automated Offline & Binary Gates (100% Green)**:
-  - `test_hoi4_offline.exe`: Verifies `mimalloc v2.1.9` slab arena, `FrameGovernorCore` invariants, 64-shard `PhysfsVfsCache` negative-open/dir-enum/ancestor-pruning, `AsyncSaveSpool` allowlist, `MpTransfer` AIMD/backpressure/stall-retransmit state machine, all **205** 0-RVA hooks + `4` ERMS + `3` W^X stubs + `6/6` core & `12` tech-sharing struct-offset audits, warm disk-cache round-trip (`~2.6 ms`, 100% bit-identical), and bit-exact math/SIMD/simulation/LPT/late-game unit tests.
+  - `test_hoi4_offline.exe`: Verifies `mimalloc v2.1.9` slab arena, `FrameGovernorCore` invariants, 64-shard `PhysfsVfsCache` negative-open/dir-enum/ancestor-pruning, `AsyncSaveSpool` allowlist, `MpTransfer` AIMD/backpressure/stall-retransmit state machine, all **213** 0-RVA hooks + `4` ERMS + `3` W^X stubs + `6/6` core, `12` tech-sharing & `6` diplomacy-access struct-offset audits, warm disk-cache round-trip (`~2.7 ms`, 100% bit-identical), and bit-exact math/SIMD/simulation/LPT/collapse/late-game unit tests.
   - `tools/audit_pe_imports.py`: Verifies **0 Win8+/Win10+ static imports** (`3 DLLs, 161 imports, 0 Win8+ static imports` on `hoi4_perf_accel.dll`).
   - `tools/audit_simd_alignment.py`: Disassembles all `1,666` `.pdata` functions via Capstone x64 and verifies **0 real non-stack aligned SIMD (`movaps`/`movapd`/`movdqa`/`vmov*`) memory operands**.
 

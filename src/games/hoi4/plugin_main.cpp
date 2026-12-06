@@ -8,6 +8,7 @@
 #include "hoi4_threadpool.h"
 #include "hoi4_frame_gov.h"
 #include "hoi4_sim_accel.h"
+#include "hoi4_collapse_accel.h"
 #include "hoi4_bench.h"
 #include "cpu_features.h"
 #include "os_tune.h"
@@ -30,6 +31,7 @@ uint32_t g_log_ch = eng::log::kInvalidChannel;
 ckit::vfs::PhysfsVfsCache* g_startup_vfs_cache = nullptr;
 
 void ReclaimStartupVfsOnFirstTick() {
+    hoi4_sim::SetCollapseMainThreadId(GetCurrentThreadId());
     hoi4_startup::OnFirstGameplayTick();
     if (g_startup_vfs_cache) {
         g_startup_vfs_cache->ReclaimAfterStartup();
