@@ -18,35 +18,35 @@ Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https:
 
 ## Benchmark & Certification Matrix (`v1.0.0`)
 
-All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter` at `CHourlyTick`, measuring pure simulation work (`work_p50`) alongside wall-clock speed (`days/sec`) across five heavy total-conversion mods (zero gameplay/mod edits, **0 crashes**):
+All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter` at `CHourlyTick` across **independent 365-day unaccelerated (OFF) vs accelerated (ON) runs** on five heavy total-conversion mods (zero gameplay/mod edits, **0 crashes**):
 
-| Mod / Target | Simulated Span | Speed | Median Day (`work_p50`) | Key Highlights |
+| Mod / Target | 365-Day Wall Time (OFF → ON) | Median Day `wall_p50` (OFF → ON) | Speedup | Key Highlights |
 |---|---:|---:|---:|---|
-| **The New Order / TNO (`2438003901`)** | `365 days` (`1962 → 1963`) | **`1.07 → 1.65 d/s`** (**`1.55×`**) | **`637 → 424 ms`** (**`-33.5%`**) | **Full-year wall**: `342.6s → 221.3s` (**`-120.8s` saved**)<br>**Startup**: `69.5s → 41.0s` (**`-41%`**); **`636` Formula + `4,007` Trigger JIT** |
-| **Millennium Dawn** | `414 days` | **`1.38 d/s`** | `569 ms` | **Cold startup**: `55.48s → 40.38s` (**`-27%`**)<br>**`2,025` Formula + `4,091` Trigger JIT**; **0 freezes `>= 500 ms`** |
-| **The Dragon Awakens (潜龙腾渊)** | `594 days` | **`1.93–2.71 d/s`** | `179–394 ms` | **Startup**: `78.9s → 31.9s` (**`2.48×`**, `28.2 GB/s` prefetch, `874K–1.5M` probes blocked)<br>**`peace_area_saved = 1,600`**; **59-day A/B save audit PASS** |
-| **BlackICE (`1137372539`)** | `2,252 days` (`6.17 yrs`, `1936 → 1942`) | **`2.07 d/s`** | `268.61 ms`<br>(`Y1 209 → Y6 330 ms`) | **`860` Formula JIT** + **`4,095` Bool-Trigger JIT**<br>**`peace_area_saved = 1,266`**; peak commit `11.56 GB`; **0 crashes** |
-| **Old World Blues (`2265420196`)** | `370 days` | **`2.27 d/s`** | `298.74 ms` | 100% custom map; **Max hour**: `171.54 ms`<br>**`691` Formula + `4,060` Trigger JIT**; **0 freezes `>= 500 ms`** |
+| **The New Order / TNO (`2438003901`)** | `341.6s → 220.8s` (**`-120.8s`**) | `883 → 508 ms` (**`-42.5%`**) | **`1.55×`** (`1.74×` p50) | **Startup**: `69.5s → 41.0s` (**`1.69×`**)<br>**`636` Formula + `4,007` Trigger JIT**; 0 crashes |
+| **The Dragon Awakens (潜龙腾渊)** | `232.3s → 177.6s` (**`-54.7s`**) | `623 → 455 ms` (**`-26.9%`**) | **`1.31×`** (`1.37×` p50) | **Startup**: `63.3s → 31.9s` (**`1.99×`**, `28.2 GB/s` prefetch)<br>**`peace_area_saved = 1,600`**; **59-day A/B save audit PASS** |
+| **Old World Blues (`2265420196`)** | `199.9s → 160.4s` (**`-39.5s`**) | `538 → 421 ms` (**`-21.6%`**) | **`1.25×`** (`1.28×` p50) | 100% custom map; **Max hour**: `203 → 172 ms`<br>**`691` Formula + `4,060` Trigger JIT**; **0 freezes `>= 500 ms`** |
+| **Millennium Dawn (`2777392649`)** | `325.1s → 262.1s` (**`-63.0s`**) | `830 → 670 ms` (**`-19.2%`**) | **`1.24×`** (`1.24×` p50) | **Startup**: `74.3s → 40.4s` (**`1.84×`**)<br>**Max hour**: `799 → 477 ms` (**`-40%`**); **`2,025` Formula JIT** |
+| **BlackICE (`1851181613`, Y1 + 6.17-Yr)** | `173.5s → 140.6s` (**`-32.9s`** Y1) | `465 → 366 ms` (**`-21.2%`** Y1) | **`1.23×`** (`1.27×` p50) | **Startup**: `71.6s → 49.9s` (**`1.43×`**)<br>**6.17-yr marathon** (`2,252d`, `1,266` peace rebuilds saved, **0 crashes**) |
 
 <details>
 <summary>Measurement methodology</summary>
 
-- Every run records exact simulation work per `CHourlyTick` and per day via `QueryPerformanceCounter` (`hoi4_perf_accel_summary.txt` & `hoi4_perf_accel_days.csv`), cleanly separating true simulation compute (`work_p50`) from frame pacing.
-- All runs executed on `hoi4.exe` (`1.17.4.1+`) using **100% 0-RVA dynamic semantic resolution** (`184` hot hooks + `3` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 crashes** and **0 desyncs**.
+- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.17.4.1+`, zero game/mod edits, **0 crashes**).
+- All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** (`184` hot hooks + `3` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 desyncs**.
 
 </details>
 
-### 5-Mod Overview & Daily Tick Curves
+### 5-Mod Independent A/B Overview & Daily Wall Curves
 
-![5-Mod Certification Dashboard](docs/charts/en/04_five_mods_summary_bars_en.png)
+![5-Mod Independent A/B Performance Summary](docs/charts/en/04_five_mods_summary_bars_en.png)
 
-![5-Mod Daily Tick Curves](docs/charts/en/03_five_mods_daily_curves_en.png)
+![5-Mod Independent Full-Year Daily Wall Curves](docs/charts/en/03_five_mods_daily_curves_en.png)
 
-### The New Order (TNO) Full-Year Savings & BlackICE 6.17-Year Marathon
+### The New Order (TNO) Full-Year Savings & BlackICE OFF vs ON + 6.17-Year Marathon
 
 ![TNO Full-Year Progression & Savings](docs/charts/en/01_tno_1yr_progression_en.png)
 
-![BlackICE 6.17-Year WW2 Marathon Stability](docs/charts/en/02_blackice_6yr_barbarossa_en.png)
+![BlackICE OFF vs ON & 6.17-Year Marathon](docs/charts/en/02_blackice_6yr_barbarossa_en.png)
 
 ### Startup I/O Acceleration & Vanilla-Compatible MP Transfer
 
