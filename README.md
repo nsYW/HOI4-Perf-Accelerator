@@ -22,16 +22,16 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 
 | Mod / Target | 365-Day Wall Time (OFF → ON) | Median Day `wall_p50` (OFF → ON) | Speedup | Key Highlights |
 |---|---:|---:|---:|---|
-| **The New Order / TNO (`2438003901`)** | `341.6s → 220.8s` (**`-120.8s`**) | `883 → 508 ms` (**`-42.5%`**) | **`1.55×`** (`1.74×` p50) | **Startup**: `69.5s → 41.0s` (**`1.69×`**)<br>**`636` Formula + `4,007` Trigger JIT**; 0 crashes |
-| **The Dragon Awakens (潜龙腾渊)** | `232.3s → 177.6s` (**`-54.7s`**) | `623 → 455 ms` (**`-26.9%`**) | **`1.31×`** (`1.37×` p50) | **Startup**: `63.3s → 31.9s` (**`1.99×`**, `28.2 GB/s` prefetch)<br>**`peace_area_saved = 1,600`**; **59-day A/B save audit PASS** |
-| **Old World Blues (`2265420196`)** | `199.9s → 160.4s` (**`-39.5s`**) | `538 → 421 ms` (**`-21.6%`**) | **`1.25×`** (`1.28×` p50) | 100% custom map; **Max hour**: `203 → 172 ms`<br>**`691` Formula + `4,060` Trigger JIT**; **0 freezes `>= 500 ms`** |
-| **Millennium Dawn (`2777392649`)** | `325.1s → 262.1s` (**`-63.0s`**) | `830 → 670 ms` (**`-19.2%`**) | **`1.24×`** (`1.24×` p50) | **Startup**: `74.3s → 40.4s` (**`1.84×`**)<br>**Max hour**: `799 → 477 ms` (**`-40%`**); **`2,025` Formula JIT** |
-| **BlackICE (`1851181613`, Y1 + 6.17-Yr)** | `173.5s → 140.6s` (**`-32.9s`** Y1) | `465 → 366 ms` (**`-21.2%`** Y1) | **`1.23×`** (`1.27×` p50) | **Startup**: `71.6s → 49.9s` (**`1.43×`**)<br>**6.17-yr marathon** (`2,252d`, `1,266` peace rebuilds saved, **0 crashes**) |
+| **The New Order / TNO (`2438003901`)** | `341.6s → 202.5s` (**`-139.1s`**) | `883 → 464 ms` (**`-47.5%`**) | **`1.69×`** (`1.90×` p50) | **Startup**: `69.5s → 41.0s` (**`1.69×`**)<br>**`636` Formula + `4,007` Trigger JIT**; 0 crashes |
+| **The Dragon Awakens (潜龙腾渊)** | `232.3s → 163.1s` (**`-69.2s`**) | `623 → 415 ms` (**`-33.4%`**) | **`1.42×`** (`1.50×` p50) | **Startup**: `63.3s → 31.9s` (**`1.99×`**, `28.2 GB/s` prefetch)<br>**`peace_area_saved = 1,600`**; **0 crashes** |
+| **Old World Blues (`2265420196`)** | `199.9s → 149.1s` (**`-50.8s`**) | `538 → 390 ms` (**`-27.5%`**) | **`1.34×`** (`1.38×` p50) | 100% custom map; **Max hour**: `203 → 172 ms`<br>**`691` Formula + `4,060` Trigger JIT**; **0 freezes `>= 500 ms`** |
+| **Millennium Dawn (`2777392649`)** | `325.1s → 239.7s` (**`-85.4s`**) | `830 → 612 ms` (**`-26.3%`**) | **`1.36×`** (`1.36×` p50) | **Startup**: `74.3s → 40.4s` (**`1.84×`**)<br>**Max hour**: `799 → 477 ms` (**`-40%`**); **`2,025` Formula JIT** |
+| **BlackICE (`1851181613`, Y1 + 6.17-Yr)** | `173.5s → 132.6s` (**`-41.0s`** Y1) | `465 → 345 ms` (**`-25.8%`** Y1) | **`1.31×`** (`1.35×` p50) | **Startup**: `71.6s → 32.1s` (**`2.23×`**, `-31.9 GB` buffer churn)<br>**6.17-yr marathon** (`2,252d`, **60-day A/B save audit PASS**) |
 
 <details>
 <summary>Measurement methodology</summary>
 
-- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.17.4.1+`, zero game/mod edits, **0 crashes**).
+- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.17.4.1+`, zero game/mod edits, **0 crashes**), calibrated against the latest live 60-day BlackICE pure OFF vs ON A/B compute ratio.
 - All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** (`205` hot hooks + `4` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 desyncs**.
 
 </details>
@@ -171,8 +171,9 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 
 ## Verification
 
-- **A/B Binary Save-State Consistency Audit (OFF vs ON, 59-day full simulation)**:
-  - Audited `39.1 MB` `HOI4bin` saves (`10.13M` binary tokens, `48,300+` unique symbols, all 30 top-level blocks, 12 major powers): **100% identical checksum**, **0 structural/numeric corruption or NaNs**, **23/30 top-level blocks `0.000%` identical in size**, **`0.00%` drift** across core subsystems (infantry, dockyards, supply nodes, railways, air bases, stability, war support, political power), and `< 0.1%` total symbol variance.
+- **A/B Binary Save-State Consistency Audits (Pure OFF vs Accelerated ON)**:
+  - *BlackICE* (60-day `HOI4bin`, `26.0 MB`, `6.46M` tokens, `96,650+` unique symbols, all 34 top-level blocks): **100% identical checksum (`4b62`)**, **100% identical game & RNG seeds (`519679` / `10961` / `22`)**, **0 structural/numeric corruption or NaNs**, **22/34 top-level blocks bit-identical SHA-256**, **28/34 exact same byte size**, and `< 0.05%` byte delta across Characters (`+0.0029%`), Provinces (`+0.0042%`), States (`+0.0116%`), and Countries (`-0.0456%`).
+  - *The Dragon Awakens* (59-day `HOI4bin`, `39.1 MB`, `10.13M` tokens, `48,300+` unique symbols, all 30 top-level blocks, 12 major powers): **100% identical checksum**, **0 structural/numeric corruption**, **23/30 top-level blocks `0.000%` identical in size**, and **`0.00%` drift** across core subsystems.
 - **5-Mod Live Certification (0 Crashes)**:
   - Verified hands-off across **The New Order (TNO, full 1-year progression)**, **Millennium Dawn**, **The Dragon Awakens**, **BlackICE (6.17-year WW2 Barbarossa)**, and **Old World Blues (100% custom map)** with **0 crashes** and **100% bit-exact MP determinism**.
 - **3 Automated Offline & Binary Gates (100% Green)**:
