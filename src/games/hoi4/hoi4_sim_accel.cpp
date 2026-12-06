@@ -4618,11 +4618,58 @@ constexpr size_t kFormulaJitSlots = 4096u;
 constexpr size_t kFormulaJitMask  = kFormulaJitSlots - 1u;
 constexpr uint32_t kFormulaJitHotThresh = 16u;
 
+inline bool IsPointerOnCurrentStack(uintptr_t p) noexcept {
+    // Windows x64 TEB: gs:[0x08] = StackBase (high), gs:[0x10] = StackLimit (low).
+    // Rejects stack-allocated temporary triggers/formulas (e.g. CMetaTrigger::Evaluate 0x3FAEA0)
+    // in 2 instructions so they can never poison the Micro-JIT cache after returning!
+    const uintptr_t hi = __readgsqword(0x08);
+    const uintptr_t lo = __readgsqword(0x10);
+    return (p >= lo && p < hi);
+}
+
+inline uint64_t MixJitFp64(uint64_t h, uint64_t v) noexcept {
+    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+inline uint64_t FingerprintFormulaNodes(const uint8_t* const* node_arr, int32_t ncount) noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(ncount);
+    for (int32_t i = 0; i < ncount; ++i) {
+        const uint8_t* node = node_arr[i];
+        const uintptr_t np = reinterpret_cast<uintptr_t>(node);
+        h = MixJitFp64(h, np);
+        if (np < 0x10000ULL) return 0ULL;
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(node);
+        h = MixJitFp64(h, vt);
+        const uint8_t* mul_sv = node + 0x58;
+        const uint8_t* add_sv = node + 0x128;
+        const uint64_t flags_tag = (static_cast<uint64_t>(mul_sv[9] != 0u) << 1) |
+                                   static_cast<uint64_t>(add_sv[9] != 0u);
+        h = MixJitFp64(h, flags_tag);
+        if (mul_sv[9] != 0u) h = MixJitFp64(h, static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(mul_sv + 0x40)));
+        if (add_sv[9] != 0u) h = MixJitFp64(h, static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(add_sv + 0x40)));
+    }
+    return h ? h : 1ULL;
+}
+
+inline uint64_t FingerprintBoolChildren(const uint8_t* const* arr, int32_t count) noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(count);
+    for (int32_t i = 0; i < count; ++i) {
+        const uint8_t* ch = arr[i];
+        const uintptr_t cp = reinterpret_cast<uintptr_t>(ch);
+        h = MixJitFp64(h, cp);
+        if (cp < 0x10000ULL) return 0ULL;
+        h = MixJitFp64(h, *reinterpret_cast<const uintptr_t*>(ch));
+    }
+    return h ? h : 1ULL;
+}
+
 struct FormulaJitSlot {
     std::atomic<uintptr_t> jit_fn{0}; // 0 = empty, 1 = non-compilable sentinel, else JitFormulaFn
     uintptr_t              formula_ptr = 0;
     int64_t                base_val    = 0;
     uintptr_t              nodes_ptr   = 0;
+    uint64_t               nodes_fp    = 0;
     int32_t                node_count  = 0;
     uint32_t               pad_        = 0;
 };
@@ -4694,6 +4741,9 @@ int64_t* __fastcall SvFormulaJitCold(const void* formula, int64_t* out_val, void
 
             uintptr_t compiled_fn = 1u; // non-compilable sentinel
             if (ok) {
+                const uint64_t nfp = (ncount > 0)
+                    ? FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)
+                    : 1ULL;
                 ckit::jit::FormulaDesc fdesc{};
                 fdesc.base_val         = base_val;
                 fdesc.scope_guard_ctor = g_jit_guard_ctor;
@@ -4701,21 +4751,35 @@ int64_t* __fastcall SvFormulaJitCold(const void* formula, int64_t* out_val, void
                 fdesc.eval_sv_fn       = g_jit_eval_sv_fn;
                 fdesc.nodes            = (ncount > 0) ? nodes_desc : nullptr;
                 fdesc.node_count       = static_cast<uint32_t>(ncount);
-                if (auto fn = ckit::jit::CompileFormulaToX64(fdesc)) {
-                    compiled_fn = reinterpret_cast<uintptr_t>(fn);
-                    sl.formula_ptr = reinterpret_cast<uintptr_t>(formula);
-                    sl.base_val    = base_val;
-                    sl.nodes_ptr   = nodes_p;
-                    sl.node_count  = ncount;
-                    g_formula_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
+                if (nfp != 0ULL) {
+                    if (auto fn = ckit::jit::CompileFormulaToX64(fdesc)) {
+                        compiled_fn = reinterpret_cast<uintptr_t>(fn);
+                        sl.formula_ptr = reinterpret_cast<uintptr_t>(formula);
+                        sl.base_val    = base_val;
+                        sl.nodes_ptr   = nodes_p;
+                        sl.nodes_fp    = nfp;
+                        sl.node_count  = ncount;
+                        g_formula_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
+                    }
                 }
             }
             sl.jit_fn.store(compiled_fn, std::memory_order_release);
         }
         ReleaseSRWLockExclusive(&g_formula_jit_lock);
 
-        const uintptr_t fn_now = g_formula_jit_cache[slot_idx].jit_fn.load(std::memory_order_acquire);
-        if (fn_now > 1u && g_formula_jit_cache[slot_idx].formula_ptr == reinterpret_cast<uintptr_t>(formula)) {
+        const auto* f = reinterpret_cast<const uint8_t*>(formula);
+        const uintptr_t fp = reinterpret_cast<uintptr_t>(formula);
+        const int32_t ncount = *reinterpret_cast<const int32_t*>(f + 0x2C);
+        const uintptr_t nodes_p = *reinterpret_cast<const uintptr_t*>(f + 0x20);
+        const FormulaJitSlot& sl_now = g_formula_jit_cache[slot_idx];
+        const uintptr_t fn_now = sl_now.jit_fn.load(std::memory_order_acquire);
+        if (fn_now > 1u &&
+            sl_now.formula_ptr == fp &&
+            sl_now.node_count == ncount &&
+            sl_now.base_val == *reinterpret_cast<const int64_t*>(f + 0x18) &&
+            sl_now.nodes_ptr == nodes_p &&
+            (ncount == 0 || (nodes_p >= 0x10000ULL &&
+             sl_now.nodes_fp == FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)))) {
             return reinterpret_cast<ckit::jit::JitFormulaFn>(fn_now)(formula, out_val, scope_ctx);
         }
     }
@@ -4730,14 +4794,20 @@ int64_t* __fastcall DetourSvFormulaEval(const void* formula, int64_t* out_val, v
         return out_val;
     }
     const uintptr_t fp = reinterpret_cast<uintptr_t>(formula);
-    const size_t idx   = HashFormulaPtr(fp);
+    if (IsPointerOnCurrentStack(fp)) {
+        return g_orig_sv_formula_eval(f, out_val, scope_ctx);
+    }
+    const uintptr_t nodes_p = *reinterpret_cast<const uintptr_t*>(f + 0x20);
+    const size_t idx = HashFormulaPtr(fp);
     const FormulaJitSlot& sl = g_formula_jit_cache[idx];
     const uintptr_t fn = sl.jit_fn.load(std::memory_order_acquire);
     if (fn > 1u &&
         sl.formula_ptr == fp &&
         sl.node_count == ncount &&
         sl.base_val == *reinterpret_cast<const int64_t*>(f + 0x18) &&
-        sl.nodes_ptr == *reinterpret_cast<const uintptr_t*>(f + 0x20)) {
+        sl.nodes_ptr == nodes_p &&
+        nodes_p >= 0x10000ULL &&
+        sl.nodes_fp == FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)) {
         return reinterpret_cast<ckit::jit::JitFormulaFn>(fn)(formula, out_val, scope_ctx);
     }
     if (fn == 0u) {
@@ -4763,10 +4833,11 @@ constexpr uint16_t kBoolTrigHotThresh = 16u;
 
 struct BoolTrigJitSlot {
     std::atomic<uintptr_t> jit_fn{0}; // 0=empty, 1=sentinel, else JitBoolTriggerFn
-    uintptr_t              self_ptr = 0;
-    uintptr_t              arr_ptr  = 0;
-    int32_t                count    = 0;
-    uint8_t                mode     = 0;
+    uintptr_t              self_ptr  = 0;
+    uintptr_t              arr_ptr   = 0;
+    uint64_t               child_fp  = 0;
+    int32_t                count     = 0;
+    uint8_t                mode      = 0;
     uint8_t                pad_[3]{};
 };
 
@@ -4833,21 +4904,32 @@ uint8_t __fastcall BoolTrigJitCold(const void* self, void* scope_ctx, size_t slo
             }
             uintptr_t compiled = 1u;
             if (ok) {
-                if (auto fn = ckit::jit::CompileBoolTriggerToX64(descs, static_cast<uint32_t>(count), Mode)) {
-                    compiled    = reinterpret_cast<uintptr_t>(fn);
-                    sl.self_ptr = reinterpret_cast<uintptr_t>(self);
-                    sl.arr_ptr  = reinterpret_cast<uintptr_t>(arr);
-                    sl.count    = count;
-                    sl.mode     = static_cast<uint8_t>(Mode);
-                    g_bool_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
+                const uint64_t cfp = (count > 0) ? FingerprintBoolChildren(arr, count) : 1ULL;
+                if (cfp != 0ULL) {
+                    if (auto fn = ckit::jit::CompileBoolTriggerToX64(descs, static_cast<uint32_t>(count), Mode)) {
+                        compiled    = reinterpret_cast<uintptr_t>(fn);
+                        sl.self_ptr = reinterpret_cast<uintptr_t>(self);
+                        sl.arr_ptr  = reinterpret_cast<uintptr_t>(arr);
+                        sl.child_fp = cfp;
+                        sl.count    = count;
+                        sl.mode     = static_cast<uint8_t>(Mode);
+                        g_bool_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
+                    }
                 }
             }
             sl.jit_fn.store(compiled, std::memory_order_release);
         }
         ReleaseSRWLockExclusive(&g_bool_trig_lock);
 
-        const uintptr_t fn_now = g_bool_trig_cache[slot_idx].jit_fn.load(std::memory_order_acquire);
-        if (fn_now > 1u && g_bool_trig_cache[slot_idx].self_ptr == reinterpret_cast<uintptr_t>(self)) {
+        const BoolTrigJitSlot& sl_now = g_bool_trig_cache[slot_idx];
+        const uintptr_t fn_now = sl_now.jit_fn.load(std::memory_order_acquire);
+        if (fn_now > 1u &&
+            sl_now.self_ptr == reinterpret_cast<uintptr_t>(self) &&
+            sl_now.arr_ptr == reinterpret_cast<uintptr_t>(arr) &&
+            sl_now.count == count &&
+            sl_now.mode == static_cast<uint8_t>(Mode) &&
+            (count == 0 || (reinterpret_cast<uintptr_t>(arr) >= 0x10000ULL &&
+             sl_now.child_fp == FingerprintBoolChildren(arr, count)))) {
             return reinterpret_cast<ckit::jit::JitBoolTriggerFn>(fn_now)(self, scope_ctx);
         }
     }
@@ -4863,14 +4945,24 @@ uint8_t __fastcall DetourBoolTriggerEval(const void* self, void* scope_ctx) {
     }
     const uintptr_t sp  = reinterpret_cast<uintptr_t>(self);
     const uintptr_t arr = *reinterpret_cast<const uintptr_t*>(s + 0x08);
-    const size_t idx    = static_cast<size_t>(((sp >> 4) * 0x9E3779B97F4A7C15ULL) >> 52) & kBoolTrigJitMask;
+    // Guard 1: Never JIT stack-allocated or dynamic meta-trigger instances (flag 0x800 at +0x24
+    // set by CMetaTrigger::Evaluate 0x3FAEA0) — transient instances are destroyed on return and
+    // stack/mimalloc LIFO reuse would otherwise invoke freed child pointers baked into JIT slabs!
+    if (IsPointerOnCurrentStack(sp) ||
+        (*reinterpret_cast<const uint32_t*>(s + 0x24) & 0x800u) != 0u ||
+        arr < 0x10000ULL) {
+        return EvalBoolTriggerHoisted<Mode>(reinterpret_cast<const uint8_t* const*>(arr), count, scope_ctx);
+    }
+    const size_t idx = static_cast<size_t>(((sp >> 4) * 0x9E3779B97F4A7C15ULL) >> 52) & kBoolTrigJitMask;
     const BoolTrigJitSlot& sl = g_bool_trig_cache[idx];
     const uintptr_t fn = sl.jit_fn.load(std::memory_order_acquire);
+    // Guard 2: Verify full child pointer + vtable fingerprint against mimalloc LIFO heap reuse!
     if (fn > 1u &&
         sl.self_ptr == sp &&
         sl.arr_ptr == arr &&
         sl.count == count &&
-        sl.mode == static_cast<uint8_t>(Mode)) {
+        sl.mode == static_cast<uint8_t>(Mode) &&
+        sl.child_fp == FingerprintBoolChildren(reinterpret_cast<const uint8_t* const*>(arr), count)) {
         return reinterpret_cast<ckit::jit::JitBoolTriggerFn>(fn)(self, scope_ctx);
     }
     if (fn == 0u) {
@@ -13948,8 +14040,58 @@ bool RunSimAccelUnitTests() {
             *reinterpret_cast<float*>(n_gc0 + 0xA4)  == (((0.8f * 0.5f) * 0.5f) * 0.5f);
         delete[] n_root; delete[] n_ch0; delete[] n_ch1; delete[] n_gc0;
         if (!ok_2d) return false;
+
+        // 6. Bool-Trigger Micro-JIT stack-allocated / 0x800 meta-trigger / LIFO child-reuse safety
+        {
+            struct FakeChild {
+                const void* const* vt;
+                int id;
+            };
+            static auto eval_true  = +[](const void* p, void*) -> uint8_t { return (*reinterpret_cast<const FakeChild*>(p)).id == 1 ? 1u : 0u; };
+            static auto eval_false = +[](const void* p, void*) -> uint8_t { return (*reinterpret_cast<const FakeChild*>(p)).id == 2 ? 1u : 0u; };
+            static auto opt_zero   = +[](const void*) -> uint8_t { return 0u; };
+            static const void* vt_a[4] = { nullptr, nullptr, reinterpret_cast<const void*>(opt_zero), reinterpret_cast<const void*>(eval_true) };
+            static const void* vt_b[4] = { nullptr, nullptr, reinterpret_cast<const void*>(opt_zero), reinterpret_cast<const void*>(eval_false) };
+
+            const uint64_t compiled_before = g_bool_trig_compiled.load(std::memory_order_relaxed);
+            // (a) Stack-allocated CAndTrigger must NEVER compile into JIT cache (even after 32 calls)
+            alignas(8) uint8_t stack_trig[0x40]{};
+            FakeChild ch_s{ vt_a, 1 };
+            const void* arr_s[1] = { &ch_s };
+            *reinterpret_cast<const void***>(stack_trig + 0x08) = arr_s;
+            *reinterpret_cast<int32_t*>(stack_trig + 0x14) = 1;
+            for (int jit_i = 0; jit_i < 32; ++jit_i) {
+                if (DetourBoolTriggerEval<ckit::jit::TrigBoolMode::And>(stack_trig, nullptr) != 1u) return false;
+            }
+            if (g_bool_trig_compiled.load(std::memory_order_relaxed) != compiled_before) return false;
+
+            // (b) Heap-allocated meta-trigger (bit 0x800 at +0x24) must NEVER compile into JIT cache
+            auto* meta_trig = new uint8_t[0x40]{};
+            *reinterpret_cast<const void***>(meta_trig + 0x08) = arr_s;
+            *reinterpret_cast<int32_t*>(meta_trig + 0x14) = 1;
+            *reinterpret_cast<uint32_t*>(meta_trig + 0x24) = 0x800u;
+            for (int jit_i = 0; jit_i < 32; ++jit_i) {
+                if (DetourBoolTriggerEval<ckit::jit::TrigBoolMode::And>(meta_trig, nullptr) != 1u) {
+                    delete[] meta_trig;
+                    return false;
+                }
+            }
+            delete[] meta_trig;
+            if (g_bool_trig_compiled.load(std::memory_order_relaxed) != compiled_before) return false;
+
+            // (c) Fingerprint changes when child pointer or vtable mutates at same (self, arr, count)
+            FakeChild ch1{ vt_a, 1 };
+            FakeChild ch2{ vt_b, 2 };
+            const uint8_t* arr_h[1] = { reinterpret_cast<const uint8_t*>(&ch1) };
+            const uint64_t fp1 = FingerprintBoolChildren(arr_h, 1);
+            ch1.vt = vt_b;
+            const uint64_t fp2 = FingerprintBoolChildren(arr_h, 1);
+            arr_h[0] = reinterpret_cast<const uint8_t*>(&ch2);
+            const uint64_t fp3 = FingerprintBoolChildren(arr_h, 1);
+            if (fp1 == 0ULL || fp1 == fp2 || fp1 == fp3 || fp2 == fp3) return false;
+        }
     }
-    printf("[PASS] Wave 27+28 unit tests (SSE2 RemovePtrArr, 64-bit FindSortedEntry12, Inlined AnyCtryRelState2, Iterative 2DTree, SessionLifecycleBus)\n");
+    printf("[PASS] Wave 27+28 unit tests (SSE2 RemovePtrArr, 64-bit FindSortedEntry12, Inlined AnyCtryRelState2, Iterative 2DTree, SessionLifecycleBus, JIT Stack/Meta/LIFO Guard)\n");
     return true;
 }
 
