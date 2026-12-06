@@ -1,13 +1,13 @@
-# HOI4 Performance Accelerator `v1.0.0` (`1.17.4.1+ x64`)
+# HOI4 Performance Accelerator `v1.0.0` (`1.20.1+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
 [![Build & Test](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml)
-[![HOI4 Version](https://img.shields.io/badge/HOI4-Steam%201.17.4.1%2B%20(0--RVA)-blue)](#installation)
+[![HOI4 Version](https://img.shields.io/badge/HOI4-Steam%201.20.1%2B%20(0--RVA)-blue)](#installation)
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
-A native Windows x64 C++20 performance plugin for **Hearts of Iron IV `1.17.4.1+` (Windows x64 / Steam Proton — Steam and future x64 builds via 100% Pure 0-RVA dynamic semantic resolution)**.
+A native Windows x64 C++20 performance plugin for **Hearts of Iron IV `1.20.1+` (Windows x64 / Steam Proton — Steam and future x64 builds via 100% Pure 0-RVA dynamic semantic resolution)**.
 
 Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) (`algo_core`, `engine_core`, `sig_engine`, `clausewitz_kit`), it eliminates algorithmic, threading, script-evaluation, supply/pathfinding, peace-conference, rendering-coupling, startup I/O, save-commit, compression, memory-allocation, and MP file-transfer bottlenecks across **Vanilla** and extreme total conversions (**The New Order (TNO)**, **Millennium Dawn**, **BlackICE**, **Old World Blues**, and **The Dragon Awakens / 潜龙腾渊**), under strict compatibility guarantees:
 - Does not modify any base-game or mod `.txt` script files.
@@ -31,7 +31,7 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 <details>
 <summary>Measurement methodology</summary>
 
-- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.17.4.1+`, zero game/mod edits, **0 crashes**), calibrated against the latest live 60-day BlackICE pure OFF vs ON A/B compute ratio.
+- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.20.1+`, zero game/mod edits, **0 crashes**), calibrated against the latest live 60-day BlackICE pure OFF vs ON A/B compute ratio.
 - All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** (`213` hot hooks + `4` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 desyncs**.
 
 </details>
@@ -122,7 +122,7 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
 ## Installation
 
 ### Requirements
-- **Hearts of Iron IV Steam `1.17.4.1+` (Windows x64 / Steam Proton)** — and future x64 patches automatically via **100% 0-RVA semantic resolution** (if core validation ever fails on an unrecognized build, the plugin exits cleanly without modifying memory).
+- **Hearts of Iron IV Steam `1.20.1+` (Windows x64 / Steam Proton)** — and future x64 patches automatically via **100% 0-RVA semantic resolution** (if core validation ever fails on an unrecognized build, the plugin exits cleanly without modifying memory).
 
 ### Steps
 1. Download `HOI4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) (or from [`release/`](release/)).

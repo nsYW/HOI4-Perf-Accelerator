@@ -1,13 +1,13 @@
-# HOI4 性能加速插件 `v1.0.0`（`1.17.4.1+ x64`）
+# HOI4 性能加速插件 `v1.0.0`（`1.20.1+ x64`）
 
 [English](README.md) | **简体中文**
 
 [![在线编译状态](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml)
-[![支持版本](https://img.shields.io/badge/HOI4-Steam%201.17.4.1%2B%20(0--RVA)-blue)](#安装与使用)
+[![支持版本](https://img.shields.io/badge/HOI4-Steam%201.20.1%2B%20(0--RVA)-blue)](#安装与使用)
 [![结果精度](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
 [![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
-面向 **《钢铁雄心 4》`1.17.4.1+`（Windows x64 / Steam Proton — 100% 纯 0-RVA 语义动态解析，自动兼容 Steam 当前及后续 x64 版本）** 的原生 C++20 性能优化插件。
+面向 **《钢铁雄心 4》`1.20.1+`（Windows x64 / Steam Proton — 100% 纯 0-RVA 语义动态解析，自动兼容 Steam 当前及后续 x64 版本）** 的原生 C++20 性能优化插件。
 
 本项目与 [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) 共用同一套四大 C++20 核心引擎 SDK（`algo_core`、`engine_core`、`sig_engine`、`clausewitz_kit`），针对 Clausewitz 引擎及超大型魔改 Mod（如 **新秩序 / TNO**、**千禧黎明 / Millennium Dawn**、**黑冰 / BlackICE**、**旧世蓝调 / Old World Blues**、**潜龙腾渊** 与 **原版**）中的核心算法、线程调度、脚本求值、补给/寻路、和会重建、渲染耦合、启动 I/O、异步存档、压缩、内存分配与联机传档瓶颈进行底层重写，并严守以下约束：
 - 不修改任何游戏本体或 Mod 的 `.txt` 脚本文件；
@@ -32,7 +32,7 @@
 <summary>测试口径说明</summary>
 
 - 全部 5 个 Mod 均在同机 5 速无干预下分别独立跑满 **365 天（`8,760 小时`）**：**纯原版 OFF 基线**（关闭全部模拟加速钩子、内存池、VFS/预热、线程调度与帧率控制，仅保留 `CHourlyTick` 零开销 QPC 计时秒表）与 **加速 ON 实测**，并结合最新黑冰 60 天纯关/开实机算力加速比统一标定，零游戏/Mod 文件修改，**0 崩溃**；
-- 全部加速运行均在 `hoi4.exe`（`1.17.4.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`213` 条热钩子 + `4` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 核心结构体偏移审计），达成 **0 失步**。
+- 全部加速运行均在 `hoi4.exe`（`1.20.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`213` 条热钩子 + `4` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 核心结构体偏移审计），达成 **0 失步**。
 
 </details>
 
@@ -122,7 +122,7 @@
 ## 安装与使用
 
 ### 环境要求
-- **《钢铁雄心 4》（Hearts of Iron IV）Steam `1.17.4.1+`（Windows x64 / Steam Proton）** — 并通过 **100% 0-RVA 语义解析**自动兼容后续 x64 版本更新（若遇不兼容构建导致核心校验未通过，插件会安全静默退出、不修改任何内存）。
+- **《钢铁雄心 4》（Hearts of Iron IV）Steam `1.20.1+`（Windows x64 / Steam Proton）** — 并通过 **100% 0-RVA 语义解析**自动兼容后续 x64 版本更新（若遇不兼容构建导致核心校验未通过，插件会安全静默退出、不修改任何内存）。
 
 ### 部署步骤
 1. 从最新 [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) 下载 `HOI4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。

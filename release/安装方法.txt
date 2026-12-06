@@ -1,4 +1,4 @@
-HOI4 性能加速插件 v1.0.0（Steam 1.17.4.1+ x64 及后续版本 0-RVA 语义自适应）
+HOI4 性能加速插件 v1.0.0（Steam 1.20.1+ x64 及后续版本 0-RVA 语义自适应）
 
    面向 《钢铁雄心 4》（Hearts of Iron IV）Windows x64 / Steam Proton 的原生 C++20 性能优化插件。
 
@@ -8,7 +8,7 @@ HOI4 性能加速插件 v1.0.0（Steam 1.17.4.1+ x64 及后续版本 0-RVA 语�
    2. 正常启动游戏。运行诊断日志输出在 plugins\hoi4_perf_accel.log 中；如需记录每日/每小时耗时基准（hoi4_perf_accel_summary.txt 与 hoi4_perf_accel_days.csv），将 plugins\hoi4_perf_accel.ini 中的 log_bench 改为 1 即可。
    3. Linux / Steam Deck（Steam Proton）：在 Steam 启动选项中添加 WINEDLLOVERRIDES="version=n,b" %command% ；若在 Wine/Proton 下启动异常，可将 plugins\hoi4_perf_accel.ini 中的 mimalloc_slab 设为 0，其余模块照常生效。
 
-HOI4 Performance Accelerator v1.0.0 (Steam 1.17.4.1+ x64 & Future Patches via 0-RVA)
+HOI4 Performance Accelerator v1.0.0 (Steam 1.20.1+ x64 & Future Patches via 0-RVA)
 
 A native C++20 performance optimization plugin for Hearts of Iron IV (Windows x64 / Steam Proton).
 
