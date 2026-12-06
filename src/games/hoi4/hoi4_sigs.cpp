@@ -16,13 +16,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 32u;
-constexpr uint32_t kRvaSlotCount = 336u;
-constexpr uint32_t kOffSlotCount = 6u;
-constexpr uint32_t kExtraBytes   = 192u;
+constexpr uint32_t kCacheVersion = 33u;
+constexpr uint32_t kRvaSlotCount = 349u;
+constexpr uint32_t kOffSlotCount = 18u;
+constexpr uint32_t kExtraBytes   = 208u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_late_game_v32_20261206";
+    static constexpr char kTag[] = "hoi4_lpt_tshare_rail_v33_20261206";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4571,6 +4571,19 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_order_find_owner);
     rvas.push_back(s.rva_accum_subunit_stats);
     rvas.push_back(s.rva_land_astar_zero_loop);
+    rvas.push_back(s.rva_tshare_v16);
+    rvas.push_back(s.rva_railway_astar);
+    rvas.push_back(s.rva_parfor_ai_update);
+    rvas.push_back(s.rva_lambda_ai_update);
+    rvas.push_back(s.rva_parfor_ctry_hourly);
+    rvas.push_back(s.rva_lambda_ctry_hourly);
+    rvas.push_back(s.rva_fn_ctry_hourly_body);
+    rvas.push_back(s.rva_parfor_ctry_daily);
+    rvas.push_back(s.rva_lambda_ctry_daily);
+    rvas.push_back(s.rva_fn_ctry_daily_body);
+    rvas.push_back(s.rva_parfor_sup_ctry);
+    rvas.push_back(s.rva_lambda_sup_ctry);
+    rvas.push_back(s.rva_fn_sup_ctry_body);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4578,6 +4591,18 @@ void PackToVectors(const ResolvedSigs& s,
         s.off_present_vsync,
         s.off_gs_tag_to_idx,
         s.off_gs_countries,
+        s.off_tshare_members_ptr,
+        s.off_tshare_members_cnt,
+        s.off_country_tech,
+        s.off_tech_id,
+        s.off_ctech_entries_ptr,
+        s.off_ctech_entries_cnt,
+        s.off_entry_excl_ptr,
+        s.off_entry_excl_cnt,
+        s.off_entry_status,
+        s.off_entry_techdef,
+        s.off_entry_level,
+        s.off_techdef_maxlvl,
     };
     std::memset(extra, 0, kExtraBytes);
     extra[0] = s.near_task_wait;
@@ -4746,6 +4771,16 @@ void PackToVectors(const ResolvedSigs& s,
     extra[186] = s.near_order_get_parent;
     extra[187] = s.near_order_find_owner;
     extra[188] = s.near_accum_subunit_stats;
+    extra[189] = s.near_tshare_v16;
+    extra[190] = s.near_railway_astar;
+    extra[191] = s.near_parfor_ai_update;
+    extra[192] = s.near_lambda_ai_update;
+    extra[193] = s.near_parfor_ctry_hourly;
+    extra[194] = s.near_lambda_ctry_hourly;
+    extra[195] = s.near_parfor_ctry_daily;
+    extra[196] = s.near_lambda_ctry_daily;
+    extra[197] = s.near_parfor_sup_ctry;
+    extra[198] = s.near_lambda_sup_ctry;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5066,13 +5101,38 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_order_find_owner       = rvas[333];
     s.rva_accum_subunit_stats    = rvas[334];
     s.rva_land_astar_zero_loop   = rvas[335];
+    s.rva_tshare_v16             = rvas[336];
+    s.rva_railway_astar          = rvas[337];
+    s.rva_parfor_ai_update       = rvas[338];
+    s.rva_lambda_ai_update       = rvas[339];
+    s.rva_parfor_ctry_hourly     = rvas[340];
+    s.rva_lambda_ctry_hourly     = rvas[341];
+    s.rva_fn_ctry_hourly_body    = rvas[342];
+    s.rva_parfor_ctry_daily      = rvas[343];
+    s.rva_lambda_ctry_daily      = rvas[344];
+    s.rva_fn_ctry_daily_body     = rvas[345];
+    s.rva_parfor_sup_ctry        = rvas[346];
+    s.rva_lambda_sup_ctry        = rvas[347];
+    s.rva_fn_sup_ctry_body       = rvas[348];
 
-    s.off_task_impl          = offs[0];
-    s.off_task_state         = offs[1];
-    s.off_worker_priority    = offs[2];
-    s.off_present_vsync      = offs[3];
-    s.off_gs_tag_to_idx      = offs[4];
-    s.off_gs_countries       = offs[5];
+    s.off_task_impl              = offs[0];
+    s.off_task_state             = offs[1];
+    s.off_worker_priority        = offs[2];
+    s.off_present_vsync          = offs[3];
+    s.off_gs_tag_to_idx          = offs[4];
+    s.off_gs_countries           = offs[5];
+    s.off_tshare_members_ptr     = offs[6];
+    s.off_tshare_members_cnt     = offs[7];
+    s.off_country_tech           = offs[8];
+    s.off_tech_id                = offs[9];
+    s.off_ctech_entries_ptr      = offs[10];
+    s.off_ctech_entries_cnt      = offs[11];
+    s.off_entry_excl_ptr         = offs[12];
+    s.off_entry_excl_cnt         = offs[13];
+    s.off_entry_status           = offs[14];
+    s.off_entry_techdef          = offs[15];
+    s.off_entry_level            = offs[16];
+    s.off_techdef_maxlvl         = offs[17];
 
     s.near_task_wait         = extra[0];
     s.near_worker_entry      = extra[1];
@@ -5240,6 +5300,16 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_order_get_parent       = extra[186];
     s.near_order_find_owner       = extra[187];
     s.near_accum_subunit_stats    = extra[188];
+    s.near_tshare_v16             = extra[189];
+    s.near_railway_astar          = extra[190];
+    s.near_parfor_ai_update       = extra[191];
+    s.near_lambda_ai_update       = extra[192];
+    s.near_parfor_ctry_hourly     = extra[193];
+    s.near_lambda_ctry_hourly     = extra[194];
+    s.near_parfor_ctry_daily      = extra[195];
+    s.near_lambda_ctry_daily      = extra[196];
+    s.near_parfor_sup_ctry        = extra[197];
+    s.near_lambda_sup_ctry        = extra[198];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -5870,6 +5940,447 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe, ResolvedSi
             out.rva_land_astar_zero_loop = lz;
         }
     }
+
+    // 12. CTechnologySharing::v[16] (0x00DEF0F0) + dynamic extraction of all 12 struct offsets
+    //     + exhaustive bytecode proof that GetTechStatus (0x00F5EEC0) has exactly ONE `return 4` path.
+    {
+        static constexpr uint8_t kPatTShareCheck[] = {
+            0xEB, 0x05, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x04
+        };
+        if (const uint32_t hit = find_unique_seq(kPatTShareCheck, sizeof(kPatTShareCheck))) {
+            const uint32_t fn = ResolveRootFunctionRva(pe, hit);
+            if (fn && hit > fn && (hit - fn) >= 0x30u && (hit - fn) <= 0x100u) {
+                const uint32_t fb  = fn;
+                const uint32_t fsz = (hit - fn) + 0x40u;
+                const uint8_t* fp  = pe.RvaToPtr(fb, fsz);
+                if (!fp) { /* fall through */ } else {
+                // Decode member array offsets from prologue: `48 8B 79 <u8>` & `48 63 41 <u8>`
+                uint32_t off_mem_ptr = 0u, off_mem_cnt = 0u;
+                for (uint32_t k = 0; k + 4u <= 0x30u && k + 4u <= fsz; ++k) {
+                    if (fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x79u) off_mem_ptr = fp[k + 3u];
+                    if (fp[k] == 0x48u && fp[k + 1u] == 0x63u && fp[k + 2u] == 0x41u) off_mem_cnt = fp[k + 3u];
+                }
+                // Extract the 4 sequential `E8` callees before `hit`: GetCountryByTag, GetTechnology, FindTechEntry, GetTechStatus
+                uint32_t calls[4]{};
+                uint32_t ncalls = 0u;
+                const uint32_t scan_lim = (hit > fb) ? (hit - fb) : 0u;
+                for (uint32_t k = 0x20u; k + 5u <= scan_lim && ncalls < 4u; ++k) {
+                    if (fp[k] == 0xE8u) {
+                        const uint32_t c = decode_call_at(fb, fp, fsz, static_cast<int32_t>(k), 1u);
+                        if (c) {
+                            calls[ncalls++] = c;
+                            k += 4u;
+                        }
+                    }
+                }
+                if (ncalls == 4u && off_mem_ptr && off_mem_cnt == off_mem_ptr + 0x0Cu &&
+                    (!out.rva_tag_get_country || calls[0] == out.rva_tag_get_country)) {
+                    // Callee 1: CCountry::GetTechnology -> `48 8B 81 <u32> C3`
+                    uint32_t off_ctech = 0u;
+                    if (const uint8_t* p1 = pe.RvaToPtr(calls[1], 8u)) {
+                        if (p1[0] == 0x48u && p1[1] == 0x8Bu && p1[2] == 0x81u && p1[7] == 0xC3u) {
+                            std::memcpy(&off_ctech, p1 + 3u, 4u);
+                        }
+                    }
+                    // Callee 2: CCountryTechnology::FindTechEntry -> tech_id, entries_cnt, entries_ptr
+                    uint32_t off_tid = 0u, off_ecnt = 0u, off_eptr = 0u;
+                    if (const uint8_t* p2 = pe.RvaToPtr(calls[2], 0x30u)) {
+                        for (uint32_t k = 0; k + 7u <= 0x30u; ++k) {
+                            if (p2[k] == 0x4Cu && p2[k + 1u] == 0x63u && p2[k + 2u] == 0x42u && !off_tid) {
+                                off_tid = p2[k + 3u];
+                            }
+                            if (p2[k] == 0x3Bu && p2[k + 1u] == 0x81u && !off_ecnt) {
+                                std::memcpy(&off_ecnt, p2 + k + 2u, 4u);
+                            }
+                            if (p2[k] == 0x48u && p2[k + 1u] == 0x8Bu && p2[k + 2u] == 0x81u && !off_eptr) {
+                                std::memcpy(&off_eptr, p2 + k + 3u, 4u);
+                            }
+                        }
+                    }
+                    // Callee 3: GetTechStatus -> decode all 6 offsets + prove unique `return 4` path
+                    uint32_t sb = 0, se = 0;
+                    uint32_t off_xptr = 0u, off_xcnt = 0u, off_st = 0u, off_tdef = 0u, off_lvl = 0u, off_maxl = 0u;
+                    bool ret4_unique = false;
+                    if (pe.LookupFunction(calls[3], sb, se) && sb == calls[3] && (se - sb) >= 0x180u && (se - sb) <= 0x400u) {
+                        const uint32_t ssz = se - sb;
+                        const uint8_t* sp = pe.RvaToPtr(sb, ssz);
+                        static constexpr uint8_t kSeqExclCmp[] = { 0x83, 0xF9, 0x06, 0x74, 0x05, 0x83, 0xF9, 0x01 };
+                        const int32_t o_xc = find_seq_in(sp, ssz, kSeqExclCmp, sizeof(kSeqExclCmp));
+                        if (sp && o_xc >= 6 && static_cast<uint32_t>(o_xc) < 0x80u) {
+                            // `8B 88 <u32>` immediately before kSeqExclCmp
+                            if (sp[o_xc - 6] == 0x8Bu && sp[o_xc - 5] == 0x88u) {
+                                std::memcpy(&off_st, sp + o_xc - 4, 4u);
+                            }
+                            for (uint32_t k = 0; k + 7u <= static_cast<uint32_t>(o_xc); ++k) {
+                                if (sp[k] == 0x48u && sp[k + 1u] == 0x63u && sp[k + 2u] == 0x82u && !off_xcnt) {
+                                    std::memcpy(&off_xcnt, sp + k + 3u, 4u);
+                                }
+                                if (sp[k] == 0x4Cu && sp[k + 1u] == 0x8Bu && sp[k + 2u] == 0x92u && !off_xptr) {
+                                    std::memcpy(&off_xptr, sp + k + 3u, 4u);
+                                }
+                            }
+                            // After excl check: `48 8B 83 <tdef> 8B 88 <maxl> 39 8B <lvl> 0F 8D <rel32>`
+                            uint32_t jge_tgt = 0u;
+                            for (uint32_t k = static_cast<uint32_t>(o_xc); k + 25u <= ssz && k < 0xB0u; ++k) {
+                                if (sp[k] == 0x48u && sp[k + 1u] == 0x8Bu && sp[k + 2u] == 0x83u &&
+                                    sp[k + 7u] == 0x8Bu && sp[k + 8u] == 0x88u &&
+                                    sp[k + 13u] == 0x39u && sp[k + 14u] == 0x8Bu &&
+                                    sp[k + 19u] == 0x0Fu && sp[k + 20u] == 0x8Du) {
+                                    std::memcpy(&off_tdef, sp + k + 3u, 4u);
+                                    std::memcpy(&off_maxl, sp + k + 9u, 4u);
+                                    std::memcpy(&off_lvl, sp + k + 15u, 4u);
+                                    int32_t rel = 0;
+                                    std::memcpy(&rel, sp + k + 21u, 4u);
+                                    const int64_t tgt = static_cast<int64_t>(k + 25u) + rel;
+                                    if (tgt > 0 && static_cast<uint32_t>(tgt) + 5u <= ssz) {
+                                        jge_tgt = static_cast<uint32_t>(tgt);
+                                    }
+                                    break;
+                                }
+                            }
+                            // Verify jge_tgt is `BF 04 00 00 00` and NO other `mov eax/edi/edx, 4` exists in GetTechStatus!
+                            if (jge_tgt && sp[jge_tgt] == 0xBFu && sp[jge_tgt + 1u] == 0x04u &&
+                                sp[jge_tgt + 2u] == 0x00u && sp[jge_tgt + 3u] == 0x00u && sp[jge_tgt + 4u] == 0x00u) {
+                                uint32_t other_ret4 = 0u;
+                                for (uint32_t k = 0; k + 5u <= ssz; ++k) {
+                                    if (k == jge_tgt) continue;
+                                    if ((sp[k] == 0xBFu || sp[k] == 0xB8u || sp[k] == 0xBAu) &&
+                                        sp[k + 1u] == 0x04u && sp[k + 2u] == 0x00u &&
+                                        sp[k + 3u] == 0x00u && sp[k + 4u] == 0x00u) {
+                                        ++other_ret4;
+                                    }
+                                }
+                                ret4_unique = (other_ret4 == 0u);
+                            }
+                        }
+                    }
+
+                    if (ret4_unique &&
+                        off_ctech >= 0x100u && off_ctech <= 0x4000u &&
+                        off_tid >= 0x10u && off_tid <= 0x200u &&
+                        off_eptr >= 0x20u && off_ecnt == off_eptr + 0x0Cu &&
+                        off_xptr >= 0x20u && off_xcnt == off_xptr + 0x0Cu &&
+                        off_st >= 0x40u && off_tdef >= 0x40u && off_lvl >= 0x40u &&
+                        off_maxl >= 0x100u && off_maxl <= 0x1000u) {
+                        out.rva_tshare_v16         = fn;
+                        out.off_tshare_members_ptr = off_mem_ptr;
+                        out.off_tshare_members_cnt = off_mem_cnt;
+                        out.off_country_tech       = off_ctech;
+                        out.off_tech_id            = off_tid;
+                        out.off_ctech_entries_ptr  = off_eptr;
+                        out.off_ctech_entries_cnt  = off_ecnt;
+                        out.off_entry_excl_ptr     = off_xptr;
+                        out.off_entry_excl_cnt     = off_xcnt;
+                        out.off_entry_status       = off_st;
+                        out.off_entry_techdef      = off_tdef;
+                        out.off_entry_level        = off_lvl;
+                        out.off_techdef_maxlvl     = off_maxl;
+                    }
+                }
+                }
+            }
+        }
+    }
+
+    // 13. Monthly Railway A* (0x00F058F0) via unique string in FindRailwayPath (0x00F09760)
+    if (const uint32_t frp = ResolveUniqueStringFn(pe, "Specified path was invalid, fallback not enabled", 49u, false)) {
+        uint32_t fb = 0, fe = 0;
+        if (pe.LookupFunction(frp, fb, fe) && fe > fb) {
+            const uint32_t fsz = fe - fb;
+            const uint8_t* fp = pe.RvaToPtr(fb, fsz);
+            if (fp) {
+                static constexpr uint8_t kRailPrologue[] = {
+                    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x4C, 0x89, 0x48, 0x20,
+                    0x4C, 0x89, 0x40, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+                    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xC1, 0x48, 0x81, 0xEC
+                };
+                static constexpr uint8_t kInfCostImm[] = {
+                    0x48, 0xB8, 0x40, 0xFB, 0x20, 0xD6, 0xE2, 0x53, 0x00, 0x00
+                };
+                uint32_t found_ra = 0u, hits_ra = 0u;
+                for (uint32_t k = 0; k + 5u <= fsz; ) {
+                    const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + k, fsz - k);
+                    if (ins.len == 0u) { ++k; continue; }
+                    if (ins.is_direct_call_rel32) {
+                        const int64_t tgt64 = static_cast<int64_t>(fb + k + ins.len) + ins.rel32;
+                        if (tgt64 > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt64), 16u)) {
+                            const uint32_t tgt = static_cast<uint32_t>(tgt64);
+                            if (tgt != found_ra) {
+                                uint32_t tb = 0, te = 0;
+                                if (pe.LookupFunction(tgt, tb, te) && tb == tgt && (te - tb) >= 0x700u) {
+                                    const uint8_t* tp = pe.RvaToPtr(tb, te - tb);
+                                    if (tp && std::memcmp(tp, kRailPrologue, sizeof(kRailPrologue)) == 0 &&
+                                        find_seq_in(tp, te - tb, kInfCostImm, sizeof(kInfCostImm)) >= 0) {
+                                        found_ra = tgt;
+                                        ++hits_ra;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k += ins.len;
+                }
+                if (hits_ra == 1u && found_ra) {
+                    out.rva_railway_astar = found_ra;
+                }
+            }
+        }
+    }
+
+    // 14. 4 Per-Country ParallelFor LPT + Dual-End P/E Dispatch Sites
+    auto extract_lambda_from_parfor = [&](uint32_t parfor_rva) -> uint32_t {
+        uint32_t pb = 0, pe_end = 0;
+        if (!parfor_rva || !pe.LookupFunction(parfor_rva, pb, pe_end) || pb != parfor_rva || (pe_end - pb) < 0x200u) {
+            return 0u;
+        }
+        const uint32_t psz = pe_end - pb;
+        const uint8_t* pp = pe.RvaToPtr(pb, psz);
+        if (!pp) return 0u;
+        uint32_t submit_rva = 0u;
+        for (uint32_t k = 0; k < psz && k <= 0x210u; ) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(pp + k, psz - k);
+            if (ins.len == 0u) { ++k; continue; }
+            if (k >= 0x1B0u && ins.is_direct_call_rel32) {
+                const int64_t tgt64 = static_cast<int64_t>(pb + k + ins.len) + ins.rel32;
+                if (tgt64 > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt64), 16u)) {
+                    const uint32_t c = static_cast<uint32_t>(tgt64);
+                    uint32_t cb = 0, ce = 0;
+                    if (pe.LookupFunction(c, cb, ce) && cb == c && (ce - cb) >= 0xD0u) {
+                        submit_rva = c;
+                        break;
+                    }
+                }
+            }
+            k += ins.len;
+        }
+        uint32_t sb = 0, se = 0;
+        if (!submit_rva || !pe.LookupFunction(submit_rva, sb, se) || sb != submit_rva || (se - sb) < 0xD0u) {
+            return 0u;
+        }
+        const uint32_t ssz = se - sb;
+        const uint8_t* sp = pe.RvaToPtr(sb, ssz);
+        if (!sp) return 0u;
+        uint32_t spawn_rva = 0u;
+        for (uint32_t k = 0; k < ssz; ) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(sp + k, ssz - k);
+            if (ins.len == 0u) { ++k; continue; }
+            if (k >= 0xC0u && ins.is_direct_call_rel32) {
+                const int64_t tgt64 = static_cast<int64_t>(sb + k + ins.len) + ins.rel32;
+                if (tgt64 > 0 && pe.IsTextRva(static_cast<uint32_t>(tgt64), 16u)) {
+                    spawn_rva = static_cast<uint32_t>(tgt64);
+                    break;
+                }
+            }
+            k += ins.len;
+        }
+        uint32_t wb = 0, we = 0;
+        if (!spawn_rva || !pe.LookupFunction(spawn_rva, wb, we) || wb != spawn_rva || (we - wb) < 0x20u) {
+            return 0u;
+        }
+        const uint32_t wsz = we - wb;
+        const uint8_t* wp = pe.RvaToPtr(wb, wsz);
+        if (!wp) return 0u;
+        for (uint32_t k = 0; k + 7u <= wsz; ) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(wp + k, wsz - k);
+            if (ins.len == 0u) { ++k; continue; }
+            if (ins.len == 7u && (wp[k] == 0x48u || wp[k] == 0x4Cu) && wp[k + 1u] == 0x8Du && (wp[k + 2u] & 0xC7u) == 0x05u) {
+                int32_t disp = 0;
+                std::memcpy(&disp, wp + k + 3u, 4u);
+                const int64_t vt_rva = static_cast<int64_t>(wb + k + 7u) + disp;
+                if (vt_rva >= static_cast<int64_t>(pe.rdata.va) &&
+                    vt_rva + 0x18 <= static_cast<int64_t>(pe.rdata.va + pe.rdata.vsize)) {
+                    const uint8_t* vtp = pe.RvaToPtr(static_cast<uint32_t>(vt_rva), 0x18u);
+                    if (vtp) {
+                        uint64_t slot2 = 0ULL;
+                        std::memcpy(&slot2, vtp + 0x10u, 8u);
+                        if (slot2 > pe.image_base && (slot2 - pe.image_base) < pe.size_of_image) {
+                            const uint32_t lam = static_cast<uint32_t>(slot2 - pe.image_base);
+                            uint32_t lb = 0, le = 0;
+                            if (pe.IsTextRva(lam, 0x40u) && pe.LookupFunction(lam, lb, le) && lb == lam && (le - lb) >= 0x20u) {
+                                const uint8_t* lp = pe.RvaToPtr(lb, 0x40u);
+                                // Verify worker lambda loads ctx from [rcx+8] and contains lock xadd [reg], ebx.
+                                bool has_ctx8 = false, has_lxadd = false;
+                                if (lp) {
+                                    for (uint32_t m = 0; m + 4u <= 0x40u; ++m) {
+                                        if (lp[m] == 0x48u && lp[m + 1u] == 0x8Bu && (lp[m + 2u] & 0xC7u) == 0x41u && lp[m + 3u] == 0x08u) {
+                                            has_ctx8 = true;
+                                        }
+                                        if (lp[m] == 0xF0u && lp[m + 1u] == 0x0Fu && lp[m + 2u] == 0xC1u) {
+                                            has_lxadd = true;
+                                        }
+                                    }
+                                }
+                                if (has_ctx8 && has_lxadd) return lam;
+                            }
+                        }
+                    }
+                }
+            }
+            k += ins.len;
+        }
+        return 0u;
+    };
+
+    auto find_unique_call_caller = [&](uint32_t callee_rva) -> uint32_t {
+        if (!callee_rva) return 0u;
+        uint32_t match = 0u, hits = 0u;
+        for (uint32_t i = 0; i + 5u <= tsz; ++i) {
+            if (t[i] != 0xE8u) continue;
+            int32_t rel = 0;
+            std::memcpy(&rel, t + i + 1u, 4u);
+            const int64_t tgt = static_cast<int64_t>(tva + i + 5u) + rel;
+            if (tgt == static_cast<int64_t>(callee_rva)) {
+                const uint32_t fn = ResolveRootFunctionRva(pe, tva + i);
+                if (fn && fn != match) {
+                    match = fn;
+                    ++hits;
+                }
+            }
+        }
+        return (hits == 1u) ? match : 0u;
+    };
+
+    // 14a. AIUpdate ParallelFor (0x001CDBA0 -> lambda 0x0020CDB0)
+    {
+        static constexpr uint8_t kPatAiLoop[] = {
+            0x48, 0x63, 0xD3, 0x48, 0x8B, 0x06, 0x48, 0x8B, 0x08, 0x48, 0x8B, 0x0C, 0xD1,
+            0x48, 0x8B, 0x01, 0xFF, 0x50, 0x10, 0xFF, 0xC3, 0x3B, 0xDF, 0x75, 0xE7
+        };
+        if (const uint32_t hit = find_unique_seq(kPatAiLoop, sizeof(kPatAiLoop))) {
+            const uint32_t pf = ResolveRootFunctionRva(pe, hit);
+            const uint32_t lam = extract_lambda_from_parfor(pf);
+            if (pf && lam) {
+                out.rva_parfor_ai_update = pf;
+                out.rva_lambda_ai_update = lam;
+            }
+        }
+    }
+
+    // 14b. CountryHourly ParallelFor (0x001CEC70 -> lambda 0x0020D290, callee 0x00746B80)
+    if (const uint32_t hourly_fn = ResolveUniqueStringFn(pe, "countryHourlyUpdateOnlyChangeSafePrivateAndCache", 49u, false)) {
+        uint32_t hb = 0, he = 0;
+        if (pe.LookupFunction(hourly_fn, hb, he) && he > hb) {
+            const uint32_t hsz = he - hb;
+            const uint8_t* hp = pe.RvaToPtr(hb, hsz);
+            const uint32_t str_rva = pe.FindUniqueStringRdata("countryHourlyUpdateOnlyChangeSafePrivateAndCache", 49u);
+            uint32_t start_off = 0u;
+            if (hp && str_rva) {
+                for (uint32_t k = 0; k + 7u <= hsz; ++k) {
+                    if ((hp[k] == 0x48u || hp[k] == 0x4Cu) && hp[k + 1u] == 0x8Du && (hp[k + 2u] & 0xC7u) == 0x05u) {
+                        int32_t d = 0;
+                        std::memcpy(&d, hp + k + 3u, 4u);
+                        if (static_cast<int64_t>(hb + k + 7u) + d == static_cast<int64_t>(str_rva)) {
+                            start_off = k;
+                            break;
+                        }
+                    }
+                }
+            }
+            static constexpr uint8_t kPatCHBody[] = {
+                0x4C, 0x63, 0xC3, 0x48, 0x8B, 0x06, 0x48, 0x8B, 0x08, 0x8B, 0x56, 0x08,
+                0x4A, 0x8B, 0x0C, 0xC1, 0xE8
+            };
+            if (start_off) {
+                for (uint32_t k = start_off; k + 5u <= hsz; ++k) {
+                    if (hp[k] != 0xE8u) continue;
+                    const uint32_t pf = decode_call_at(hb, hp, hsz, static_cast<int32_t>(k), 1u);
+                    if (!pf) continue;
+                    const uint8_t* pfp = pe.RvaToPtr(pf, 0x90u);
+                    if (pfp && find_seq_in(pfp, 0x90u, kPatCHBody, sizeof(kPatCHBody)) >= 0) {
+                        const int32_t bo = find_seq_in(pfp, 0x90u, kPatCHBody, sizeof(kPatCHBody));
+                        const uint32_t body_fn = decode_call_at(pf, pfp, 0x90u, bo, sizeof(kPatCHBody));
+                        const uint32_t lam = extract_lambda_from_parfor(pf);
+                        if (body_fn && lam) {
+                            out.rva_parfor_ctry_hourly  = pf;
+                            out.rva_lambda_ctry_hourly  = lam;
+                            out.rva_fn_ctry_hourly_body = body_fn;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 14c. CountryDaily ParallelFor (0x001D0B70 -> lambda 0x0020DA00, callee 0x0074E8F0)
+    {
+        static constexpr uint8_t kPatCDHead[] = {
+            0x4C, 0x8B, 0x16, 0x4C, 0x63, 0xC3, 0x49, 0x8B, 0x02, 0x48, 0x8B, 0x10,
+            0x49, 0x8B, 0x42, 0x08, 0x4E, 0x63, 0x0C, 0x82, 0x48, 0x8B, 0x88
+        };
+        static constexpr uint8_t kPatCDTail[] = {
+            0x4A, 0x8B, 0x0C, 0xC9, 0xE8
+        };
+        uint32_t cd_st_fn = 0u, cd_body = 0u, cd_hits = 0u;
+        for (uint32_t i = 0; i + 42u <= tsz; ++i) {
+            if (t[i] == 0x4Cu && std::memcmp(t + i, kPatCDHead, sizeof(kPatCDHead)) == 0 &&
+                std::memcmp(t + i + 27u, kPatCDTail, sizeof(kPatCDTail)) == 0 &&
+                t[i + 36u] == 0xFFu && t[i + 37u] == 0xC3u && t[i + 38u] == 0x3Bu && t[i + 39u] == 0xDFu) {
+                uint32_t ctry_off = 0u;
+                std::memcpy(&ctry_off, t + i + 23u, 4u);
+                if (!out.off_gs_countries || ctry_off == out.off_gs_countries) {
+                    const uint32_t fn = ResolveRootFunctionRva(pe, tva + i);
+                    const uint32_t bfn = decode_call_at(tva + i, t + i, 42u, 27, sizeof(kPatCDTail));
+                    if (fn && bfn) {
+                        cd_st_fn = fn;
+                        cd_body  = bfn;
+                        ++cd_hits;
+                    }
+                }
+            }
+        }
+        if (cd_hits == 1u && cd_st_fn && cd_body) {
+            const uint32_t pf = find_unique_call_caller(cd_st_fn);
+            const uint32_t lam = extract_lambda_from_parfor(pf);
+            if (pf && lam) {
+                out.rva_parfor_ctry_daily  = pf;
+                out.rva_lambda_ctry_daily  = lam;
+                out.rva_fn_ctry_daily_body = cd_body;
+            }
+        }
+    }
+
+    // 14d. SupplyPerCountry ParallelFor (0x00F39FB0 -> lambda 0x00F50A10, callee 0x012C1F30)
+    {
+        static constexpr uint8_t kPatSupHead[] = {
+            0x48, 0x8B, 0x06, 0x4C, 0x63, 0xC3, 0x48, 0x8B, 0x10, 0x48, 0x8B, 0x46, 0x08,
+            0x4E, 0x63, 0x0C, 0x82, 0x48, 0x8B, 0x88, 0x08, 0x01, 0x00, 0x00, 0x4A, 0x8D, 0x0C, 0xC9, 0xE8
+        };
+        static constexpr uint8_t kPatSupDisambig[] = { 0x48, 0x8D, 0xA9, 0xA8, 0x00, 0x00, 0x00 }; // lea rbp, [rcx+0xA8]
+        uint32_t sup_st_fn = 0u, sup_body = 0u, sup_hits = 0u;
+        for (uint32_t i = 0; i + 48u <= tsz; ++i) {
+            if (t[i] == 0x48u && std::memcmp(t + i, kPatSupHead, sizeof(kPatSupHead)) == 0 &&
+                t[i + 33u] == 0x48u && t[i + 34u] == 0x8Bu && t[i + 35u] == 0xC8u && t[i + 36u] == 0xE8u &&
+                t[i + 41u] == 0xFFu && t[i + 42u] == 0xC3u && t[i + 43u] == 0x3Bu && t[i + 44u] == 0xDFu) {
+                const uint32_t c1  = decode_call_at(tva + i, t + i, 48u, 28, 1u);
+                const uint32_t c2  = decode_call_at(tva + i, t + i, 48u, 36, 1u);
+                const uint8_t* c1p = c1 ? pe.RvaToPtr(c1, 0x70u) : nullptr;
+                const uint8_t* c2p = c2 ? pe.RvaToPtr(c2, 0xE0u) : nullptr;
+                static constexpr uint8_t kPatScopedPtrDeref[] = { 0x48, 0x83, 0x39, 0x00 }; // cmp qword ptr [rcx], 0
+                static constexpr uint8_t kPatScopedPtrLoad[]  = { 0x48, 0x8B, 0x03 };       // mov rax, [rbx]
+                const bool helper1_ok = c1p &&
+                    find_seq_in(c1p, 0x30u, kPatScopedPtrDeref, sizeof(kPatScopedPtrDeref)) >= 0 &&
+                    find_seq_in(c1p, 0x70u, kPatScopedPtrLoad, sizeof(kPatScopedPtrLoad)) >= 0;
+                if (helper1_ok && c2p && find_seq_in(c2p, 0xE0u, kPatSupDisambig, sizeof(kPatSupDisambig)) >= 0) {
+                    const uint32_t fn = ResolveRootFunctionRva(pe, tva + i);
+                    if (fn) {
+                        sup_st_fn = fn;
+                        sup_body  = c2;
+                        ++sup_hits;
+                    }
+                }
+            }
+        }
+        if (sup_hits == 1u && sup_st_fn && sup_body) {
+            const uint32_t pf = find_unique_call_caller(sup_st_fn);
+            const uint32_t lam = extract_lambda_from_parfor(pf);
+            if (pf && lam) {
+                out.rva_parfor_sup_ctry  = pf;
+                out.rva_lambda_sup_ctry  = lam;
+                out.rva_fn_sup_ctry_body = sup_body;
+            }
+        }
+    }
 }
 
 } // namespace
@@ -6164,6 +6675,16 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_order_get_parent       = ComputeSafeHookLen(pe, out.rva_order_get_parent);
     out.near_order_find_owner       = ComputeSafeHookLen(pe, out.rva_order_find_owner);
     out.near_accum_subunit_stats    = ComputeSafeHookLen(pe, out.rva_accum_subunit_stats);
+    out.near_tshare_v16             = ComputeSafeHookLen(pe, out.rva_tshare_v16);
+    out.near_railway_astar          = ComputeSafeHookLen(pe, out.rva_railway_astar);
+    out.near_parfor_ai_update       = ComputeSafeHookLen(pe, out.rva_parfor_ai_update);
+    out.near_lambda_ai_update       = ComputeSafeHookLen(pe, out.rva_lambda_ai_update);
+    out.near_parfor_ctry_hourly     = ComputeSafeHookLen(pe, out.rva_parfor_ctry_hourly);
+    out.near_lambda_ctry_hourly     = ComputeSafeHookLen(pe, out.rva_lambda_ctry_hourly);
+    out.near_parfor_ctry_daily      = ComputeSafeHookLen(pe, out.rva_parfor_ctry_daily);
+    out.near_lambda_ctry_daily      = ComputeSafeHookLen(pe, out.rva_lambda_ctry_daily);
+    out.near_parfor_sup_ctry        = ComputeSafeHookLen(pe, out.rva_parfor_sup_ctry);
+    out.near_lambda_sup_ctry        = ComputeSafeHookLen(pe, out.rva_lambda_sup_ctry);
 
     QueryPerformanceCounter(&t1);
     out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /

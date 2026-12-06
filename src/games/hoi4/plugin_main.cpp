@@ -290,6 +290,7 @@ void InitPlugin(HMODULE hMod) {
     sim_cfg.wave20_self_and_workers  = GetPrivateProfileIntA("sim_accel", "wave20_self_and_workers", 1, ini) != 0;
     sim_cfg.wave27_stutter_and_workers = GetPrivateProfileIntA("sim_accel", "wave27_stutter_and_workers", 1, ini) != 0;
     sim_cfg.mp_activity_cb          = &hoi4_frame::NotifyMpTransferActive;
+    sim_cfg.is_ecore_fn             = &hoi4_tp::IsCurrentThreadECoreWorker;
     const bool sim_ok = hoi4_sim::InitSimAccel(hoi4_base, sim_cfg);
 
     // SIMD zlib-ng v2.2.4 drop-in bridge over HOI4 legacy scalar zlib 1.2.8 (3-6x save/load/MP!)

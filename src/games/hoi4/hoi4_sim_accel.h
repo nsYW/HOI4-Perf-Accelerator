@@ -48,6 +48,7 @@ struct SimAccelConfig {
     bool wave20_self_and_workers  = true; // TradeEligibleScan per-country cache + BuildingHealthRatio 0-div + SupplyScore Hub-Memo + Naval Static CSR + Dijkstra Active-Port Shrink
     bool wave27_stutter_and_workers = true; // SSE2 Delete2DObject/RemovePtrArr + Inlined IsAnyCountryWithRelState2 + GetProvEdgeTarget + 64-bit FindSortedEntry12
     void (*mp_activity_cb)()     = nullptr;
+    bool (*is_ecore_fn)() noexcept = nullptr;
 };
 
 struct SimAccelStats {
@@ -91,6 +92,7 @@ struct SimAccelStats {
     uint32_t wave26_hooked       = 0;
     uint32_t wave27_hooked       = 0;
     uint32_t late_game_hooked    = 0;
+    uint32_t lpt_sched_hooked    = 0;
     uint64_t cgui_null_rescued   = 0;
     uint64_t lifecycle_world_resets = 0;
 };

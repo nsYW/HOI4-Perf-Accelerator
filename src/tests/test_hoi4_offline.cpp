@@ -922,6 +922,43 @@ int main(int argc, char** argv) {
     check_near("order_find_owner", cold.near_order_find_owner);
     check_near("accum_subunit_stats", cold.near_accum_subunit_stats);
 
+    // TechSharing, Monthly Railway A*, and 4-site Per-Country LPT Dual-End P/E ParallelFor
+    check_nz("rva_tshare_v16", cold.rva_tshare_v16);
+    check_nz("rva_railway_astar", cold.rva_railway_astar);
+    check_nz("rva_parfor_ai_update", cold.rva_parfor_ai_update);
+    check_nz("rva_lambda_ai_update", cold.rva_lambda_ai_update);
+    check_nz("rva_parfor_ctry_hourly", cold.rva_parfor_ctry_hourly);
+    check_nz("rva_lambda_ctry_hourly", cold.rva_lambda_ctry_hourly);
+    check_nz("rva_fn_ctry_hourly_body", cold.rva_fn_ctry_hourly_body);
+    check_nz("rva_parfor_ctry_daily", cold.rva_parfor_ctry_daily);
+    check_nz("rva_lambda_ctry_daily", cold.rva_lambda_ctry_daily);
+    check_nz("rva_fn_ctry_daily_body", cold.rva_fn_ctry_daily_body);
+    check_nz("rva_parfor_sup_ctry", cold.rva_parfor_sup_ctry);
+    check_nz("rva_lambda_sup_ctry", cold.rva_lambda_sup_ctry);
+    check_nz("rva_fn_sup_ctry_body", cold.rva_fn_sup_ctry_body);
+    check_nz("off_tshare_members_ptr", cold.off_tshare_members_ptr);
+    check_nz("off_tshare_members_cnt", cold.off_tshare_members_cnt);
+    check_nz("off_country_tech", cold.off_country_tech);
+    check_nz("off_tech_id", cold.off_tech_id);
+    check_nz("off_ctech_entries_ptr", cold.off_ctech_entries_ptr);
+    check_nz("off_ctech_entries_cnt", cold.off_ctech_entries_cnt);
+    check_nz("off_entry_excl_ptr", cold.off_entry_excl_ptr);
+    check_nz("off_entry_excl_cnt", cold.off_entry_excl_cnt);
+    check_nz("off_entry_status", cold.off_entry_status);
+    check_nz("off_entry_techdef", cold.off_entry_techdef);
+    check_nz("off_entry_level", cold.off_entry_level);
+    check_nz("off_techdef_maxlvl", cold.off_techdef_maxlvl);
+    check_near("tshare_v16", cold.near_tshare_v16);
+    check_near("railway_astar", cold.near_railway_astar);
+    check_near("parfor_ai_update", cold.near_parfor_ai_update);
+    check_near("lambda_ai_update", cold.near_lambda_ai_update);
+    check_near("parfor_ctry_hourly", cold.near_parfor_ctry_hourly);
+    check_near("lambda_ctry_hourly", cold.near_lambda_ctry_hourly);
+    check_near("parfor_ctry_daily", cold.near_parfor_ctry_daily);
+    check_near("lambda_ctry_daily", cold.near_lambda_ctry_daily);
+    check_near("parfor_sup_ctry", cold.near_parfor_sup_ctry);
+    check_near("lambda_sup_ctry", cold.near_lambda_sup_ctry);
+
     if (failures > 0) {
         printf("[FAIL] %d Wave 0-7 semantic checks failed!\n", failures);
         return 4;
@@ -1245,6 +1282,41 @@ int main(int argc, char** argv) {
         warm.near_order_get_parent != cold.near_order_get_parent ||
         warm.near_order_find_owner != cold.near_order_find_owner ||
         warm.near_accum_subunit_stats != cold.near_accum_subunit_stats ||
+        warm.rva_tshare_v16 != cold.rva_tshare_v16 ||
+        warm.rva_railway_astar != cold.rva_railway_astar ||
+        warm.rva_parfor_ai_update != cold.rva_parfor_ai_update ||
+        warm.rva_lambda_ai_update != cold.rva_lambda_ai_update ||
+        warm.rva_parfor_ctry_hourly != cold.rva_parfor_ctry_hourly ||
+        warm.rva_lambda_ctry_hourly != cold.rva_lambda_ctry_hourly ||
+        warm.rva_fn_ctry_hourly_body != cold.rva_fn_ctry_hourly_body ||
+        warm.rva_parfor_ctry_daily != cold.rva_parfor_ctry_daily ||
+        warm.rva_lambda_ctry_daily != cold.rva_lambda_ctry_daily ||
+        warm.rva_fn_ctry_daily_body != cold.rva_fn_ctry_daily_body ||
+        warm.rva_parfor_sup_ctry != cold.rva_parfor_sup_ctry ||
+        warm.rva_lambda_sup_ctry != cold.rva_lambda_sup_ctry ||
+        warm.rva_fn_sup_ctry_body != cold.rva_fn_sup_ctry_body ||
+        warm.off_tshare_members_ptr != cold.off_tshare_members_ptr ||
+        warm.off_tshare_members_cnt != cold.off_tshare_members_cnt ||
+        warm.off_country_tech != cold.off_country_tech ||
+        warm.off_tech_id != cold.off_tech_id ||
+        warm.off_ctech_entries_ptr != cold.off_ctech_entries_ptr ||
+        warm.off_ctech_entries_cnt != cold.off_ctech_entries_cnt ||
+        warm.off_entry_excl_ptr != cold.off_entry_excl_ptr ||
+        warm.off_entry_excl_cnt != cold.off_entry_excl_cnt ||
+        warm.off_entry_status != cold.off_entry_status ||
+        warm.off_entry_techdef != cold.off_entry_techdef ||
+        warm.off_entry_level != cold.off_entry_level ||
+        warm.off_techdef_maxlvl != cold.off_techdef_maxlvl ||
+        warm.near_tshare_v16 != cold.near_tshare_v16 ||
+        warm.near_railway_astar != cold.near_railway_astar ||
+        warm.near_parfor_ai_update != cold.near_parfor_ai_update ||
+        warm.near_lambda_ai_update != cold.near_lambda_ai_update ||
+        warm.near_parfor_ctry_hourly != cold.near_parfor_ctry_hourly ||
+        warm.near_lambda_ctry_hourly != cold.near_lambda_ctry_hourly ||
+        warm.near_parfor_ctry_daily != cold.near_parfor_ctry_daily ||
+        warm.near_lambda_ctry_daily != cold.near_lambda_ctry_daily ||
+        warm.near_parfor_sup_ctry != cold.near_parfor_sup_ctry ||
+        warm.near_lambda_sup_ctry != cold.near_lambda_sup_ctry ||
         !warm.struct_layout_ok ||
         warm.rva_gauss_a_ptr != cold.rva_gauss_a_ptr ||
         warm.rva_score_day_ptr != cold.rva_score_day_ptr ||
@@ -1436,8 +1508,15 @@ int main(int argc, char** argv) {
            cold.rva_order_find_owner, cold.near_order_find_owner,
            cold.rva_accum_subunit_stats, cold.near_accum_subunit_stats,
            cold.rva_land_astar_zero_loop);
+    printf("[INFO] Late-Game 0-RVA (TechShare/RailA*/LPT): tshare=0x%08X(%u) rail_a*=0x%08X(%u) ai_lpt=(0x%08X/%u,0x%08X/%u) ch_lpt=(0x%08X/%u,0x%08X/%u,b=0x%08X) cd_lpt=(0x%08X/%u,0x%08X/%u,b=0x%08X) sup_lpt=(0x%08X/%u,0x%08X/%u,b=0x%08X)\n",
+           cold.rva_tshare_v16, cold.near_tshare_v16,
+           cold.rva_railway_astar, cold.near_railway_astar,
+           cold.rva_parfor_ai_update, cold.near_parfor_ai_update, cold.rva_lambda_ai_update, cold.near_lambda_ai_update,
+           cold.rva_parfor_ctry_hourly, cold.near_parfor_ctry_hourly, cold.rva_lambda_ctry_hourly, cold.near_lambda_ctry_hourly, cold.rva_fn_ctry_hourly_body,
+           cold.rva_parfor_ctry_daily, cold.near_parfor_ctry_daily, cold.rva_lambda_ctry_daily, cold.near_lambda_ctry_daily, cold.rva_fn_ctry_daily_body,
+           cold.rva_parfor_sup_ctry, cold.near_parfor_sup_ctry, cold.rva_lambda_sup_ctry, cold.near_lambda_sup_ctry, cold.rva_fn_sup_ctry_body);
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 3 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
-           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
+           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
     return 0;
 }

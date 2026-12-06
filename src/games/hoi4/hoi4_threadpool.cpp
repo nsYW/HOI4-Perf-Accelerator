@@ -279,7 +279,10 @@ void* __fastcall DetourTaskMgrInit(void* mgr, void* name_str, int32_t num_normal
     return g_orig_task_init(mgr, name_str, num_normal, num_low);
 }
 
+thread_local bool t_is_ecore_worker = false;
+
 uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
+    t_is_ecore_worker = false;
     if (worker_ctx && g_cfg.pin_hybrid_cores && eng::os::IsAsymmetricTopology()) {
         const int32_t prio = *reinterpret_cast<const int32_t*>(
             reinterpret_cast<const uint8_t*>(worker_ctx) + g_off_worker_prio);
@@ -289,10 +292,12 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
                 eng::os::SteerSimThreadToPerfCores(true);
                 g_pinned_perf.fetch_add(1, std::memory_order_relaxed);
             } else {
+                t_is_ecore_worker = true;
                 eng::os::SteerBackgroundThreadToEfficiencyCores();
                 g_pinned_eff.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
+            t_is_ecore_worker = true;
             eng::os::SteerBackgroundThreadToEfficiencyCores();
             g_pinned_eff.fetch_add(1, std::memory_order_relaxed);
         }
@@ -302,6 +307,10 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
 
 } // namespace
 
+bool IsCurrentThreadECoreWorker() noexcept {
+    return t_is_ecore_worker;
+}
+
 bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint32_t log_channel) {
     g_cfg = cfg;
     g_log_ch = log_channel;
@@ -309,6 +318,8 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
 
     bool any = false;
     g_tsc_per_us = CalibrateTscPerUs();
+    g_perf_normal_slots = static_cast<uint32_t>(
+        std::max<int32_t>(eng::os::ComputeSafeNormalWorkerCap(eng::os::GetTopologyInfo()), 2));
 
     // 1. CTask::Wait backoff hook + responsive barrier spin
     if (cfg.task_wait_backoff && s.rva_task_wait && s.near_task_wait >= 5 &&

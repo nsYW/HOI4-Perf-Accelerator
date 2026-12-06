@@ -32,6 +32,7 @@ struct ThreadPoolStats {
 
 bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint32_t log_channel);
 void SetHourlyTickActive(bool active) noexcept;
+bool IsCurrentThreadECoreWorker() noexcept;
 ThreadPoolStats GetThreadPoolStats();
 
 } // namespace hoi4_tp

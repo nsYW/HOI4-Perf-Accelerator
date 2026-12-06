@@ -352,14 +352,39 @@ struct ResolvedSigs {
     uint32_t rva_order_find_owner       = 0; // COrderGroupList::FindOwnerOf (0x00C46E10, SSE2 ptr scan)
     uint32_t rva_accum_subunit_stats    = 0; // AccumulateSubUnitStats (0x014CB050, 78-stat SSE2 zero-skip)
     uint32_t rva_land_astar_zero_loop   = 0; // Land A* 330KB scalar zero loop (0x00E9DC06, 31B -> ERMS patch)
+    uint32_t rva_tshare_v16             = 0; // CTechnologySharing::v[16] (0x00DEF0F0, count researched members)
+    uint32_t rva_railway_astar          = 0; // Monthly Railway A* (0x00F058F0, FindRailwayPath callee)
+    uint32_t rva_parfor_ai_update       = 0; // AIUpdate ParallelFor wrapper (0x001CDBA0)
+    uint32_t rva_lambda_ai_update       = 0; // AIUpdate worker lambda (0x0020CDB0)
+    uint32_t rva_parfor_ctry_hourly     = 0; // CountryHourly ParallelFor wrapper (0x001CEC70)
+    uint32_t rva_lambda_ctry_hourly     = 0; // CountryHourly worker lambda (0x0020D290)
+    uint32_t rva_fn_ctry_hourly_body    = 0; // helper: CountryHourly per-country body (0x00746B80)
+    uint32_t rva_parfor_ctry_daily      = 0; // CountryDaily ParallelFor wrapper (0x001D0B70)
+    uint32_t rva_lambda_ctry_daily      = 0; // CountryDaily worker lambda (0x0020DA00)
+    uint32_t rva_fn_ctry_daily_body     = 0; // helper: CountryDaily per-country body (0x0074E8F0)
+    uint32_t rva_parfor_sup_ctry        = 0; // SupplyPerCountry ParallelFor wrapper (0x00F39FB0)
+    uint32_t rva_lambda_sup_ctry        = 0; // SupplyPerCountry worker lambda (0x00F50A10)
+    uint32_t rva_fn_sup_ctry_body       = 0; // helper: SupplyPerCountry per-country body (0x012C1F30)
 
     // Dynamically extracted struct offsets (0 = unresolved -> hook disabled safely)
-    uint32_t off_task_impl          = 0; // CTask -> task_impl* (0x18)
-    uint32_t off_task_state         = 0; // task_impl -> state byte (0x60)
-    uint32_t off_worker_priority    = 0; // WorkerCtx -> priority int32 (0x3C)
-    uint32_t off_present_vsync      = 0; // CD3D11Device -> bVSync byte (0x50)
-    uint32_t off_gs_tag_to_idx      = 0; // CGameState -> tag_to_index* (0x340)
-    uint32_t off_gs_countries       = 0; // CGameState -> countries** (0x310)
+    uint32_t off_task_impl              = 0; // CTask -> task_impl* (0x18)
+    uint32_t off_task_state             = 0; // task_impl -> state byte (0x60)
+    uint32_t off_worker_priority        = 0; // WorkerCtx -> priority int32 (0x3C)
+    uint32_t off_present_vsync          = 0; // CD3D11Device -> bVSync byte (0x50)
+    uint32_t off_gs_tag_to_idx          = 0; // CGameState -> tag_to_index* (0x340)
+    uint32_t off_gs_countries           = 0; // CGameState -> countries** (0x310)
+    uint32_t off_tshare_members_ptr     = 0; // CTechnologySharing -> _Members.data (0x18)
+    uint32_t off_tshare_members_cnt     = 0; // CTechnologySharing -> _Members.size (0x24)
+    uint32_t off_country_tech           = 0; // CCountry -> CCountryTechnology* (0xF60)
+    uint32_t off_tech_id                = 0; // CTechnology -> 1-based id (0x38)
+    uint32_t off_ctech_entries_ptr      = 0; // CCountryTechnology -> _Entries.data (0x88)
+    uint32_t off_ctech_entries_cnt      = 0; // CCountryTechnology -> _Entries.size (0x94)
+    uint32_t off_entry_excl_ptr         = 0; // CTechEntry -> _ExclusiveTechs.data (0xC8)
+    uint32_t off_entry_excl_cnt         = 0; // CTechEntry -> _ExclusiveTechs.size (0xD4)
+    uint32_t off_entry_status           = 0; // CTechEntry -> status int32 (0x170)
+    uint32_t off_entry_techdef          = 0; // CTechEntry -> CTechnology* (0x160)
+    uint32_t off_entry_level            = 0; // CTechEntry -> _nLevel int32 (0x174)
+    uint32_t off_techdef_maxlvl         = 0; // CTechnology -> _nMaxLevel int32 (0x3DC)
 
     // Pre-computed safe prologue hook lengths (via sig_x64::AutoComputeNearLen)
     uint8_t  near_task_wait         = 0;
@@ -520,6 +545,16 @@ struct ResolvedSigs {
     uint8_t  near_order_get_parent       = 0;
     uint8_t  near_order_find_owner       = 0;
     uint8_t  near_accum_subunit_stats    = 0;
+    uint8_t  near_tshare_v16             = 0;
+    uint8_t  near_railway_astar          = 0;
+    uint8_t  near_parfor_ai_update       = 0;
+    uint8_t  near_lambda_ai_update       = 0;
+    uint8_t  near_parfor_ctry_hourly     = 0;
+    uint8_t  near_lambda_ctry_hourly     = 0;
+    uint8_t  near_parfor_ctry_daily      = 0;
+    uint8_t  near_lambda_ctry_daily      = 0;
+    uint8_t  near_parfor_sup_ctry        = 0;
+    uint8_t  near_lambda_sup_ctry        = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;

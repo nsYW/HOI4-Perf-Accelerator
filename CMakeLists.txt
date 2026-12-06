@@ -52,6 +52,7 @@ add_library(hoi4_perf_accel SHARED
     src/games/hoi4/hoi4_frame_gov.cpp
     src/games/hoi4/hoi4_sim_accel.cpp
     src/games/hoi4/hoi4_late_accel.cpp
+    src/games/hoi4/hoi4_lpt_sched.cpp
     src/games/hoi4/hoi4_bench.cpp
 )
 target_include_directories(hoi4_perf_accel PRIVATE
@@ -79,6 +80,7 @@ add_executable(test_hoi4_offline
     src/games/hoi4/hoi4_mp_accel.cpp
     src/games/hoi4/hoi4_sim_accel.cpp
     src/games/hoi4/hoi4_late_accel.cpp
+    src/games/hoi4/hoi4_lpt_sched.cpp
 )
 target_include_directories(test_hoi4_offline PRIVATE
     "${CMAKE_SOURCE_DIR}/src/games/hoi4"

@@ -28,6 +28,14 @@ using FnEffectCheckScope = uint8_t(__fastcall*)(const uint8_t* eff, void* scope)
 using FnCGuiPostCleanup  = void(__fastcall*)(void* sub_obj);
 using FnRWLockOp         = void(__fastcall*)(void* lock_ptr);
 using FnOrderUpdateCache = void(__fastcall*)(void* order_obj);
+using FnTechSharingV16   = int32_t(__fastcall*)(const uint8_t* self, const uint8_t* tech);
+using FnRailEdgePred     = uint8_t(__fastcall*)(const uint8_t* cur_prov, const uint8_t* next_prov, void* ctx);
+using FnRailEdgeCost     = int64_t*(__fastcall*)(int64_t* out_cost, const uint8_t* cur_prov, const uint8_t* next_prov, void* ctx, int64_t* inout_heur_scale);
+using FnRailOnSuccess    = void(__fastcall*)(void* ctx, int64_t total_g);
+using FnRailwayAStar     = uint8_t(__fastcall*)(
+    void* stack_alloc_slot, const uint8_t* starts_arr, const uint8_t* target_prov, void* out_path,
+    int32_t max_prov_id, int32_t max_depth, void* ctx,
+    FnRailEdgePred edge_pred, FnRailEdgeCost edge_cost, FnRailOnSuccess on_success);
 
 LateAccelContext        g_ctx{};
 const uint8_t* const*   g_country_tag_mgr_slot  = nullptr;
@@ -43,6 +51,24 @@ FnCGuiPostCleanup       g_fn_cgui_post_cleanup  = nullptr;
 FnRWLockOp              g_fn_rwlock_wlock       = nullptr;
 FnRWLockOp              g_fn_rwlock_wunlock     = nullptr;
 FnOrderUpdateCache      g_fn_order_update_cache = nullptr;
+FnTechSharingV16        g_orig_tshare_v16       = nullptr;
+FnRailwayAStar          g_orig_railway_astar    = nullptr;
+
+struct TechSharingOffsets {
+    uint32_t members_ptr = 0u;
+    uint32_t members_cnt = 0u;
+    uint32_t country_tech = 0u;
+    uint32_t tech_id = 0u;
+    uint32_t entries_ptr = 0u;
+    uint32_t entries_cnt = 0u;
+    uint32_t excl_ptr = 0u;
+    uint32_t excl_cnt = 0u;
+    uint32_t entry_status = 0u;
+    uint32_t entry_techdef = 0u;
+    uint32_t entry_level = 0u;
+    uint32_t techdef_maxlvl = 0u;
+};
+TechSharingOffsets      g_ts_off{};
 
 uint32_t                g_hooks_installed       = 0u;
 uint32_t                g_erms_patches          = 0u;
@@ -468,6 +494,396 @@ void __fastcall DetourAccumSubUnitStats(
     }
 }
 
+// -----------------------------------------------------------------------------
+// 9. CTechnologySharing::v[16] — Count Researched Members (0x00DEF0F0)
+//    Inlines tag->country->tech->entry lookup and the unique status==4 check
+//    (non-all-{1,6} exclusives && entry.level >= techDef.maxLevel) using 12
+//    dynamically extracted struct offsets.
+// -----------------------------------------------------------------------------
+int32_t __fastcall DetourTechSharingCountResearched(const uint8_t* self, const uint8_t* tech) noexcept {
+    const int32_t n = *reinterpret_cast<const int32_t*>(self + g_ts_off.members_cnt);
+    if (n <= 0) return 0;
+
+    const uint32_t* const members = *reinterpret_cast<const uint32_t* const*>(self + g_ts_off.members_ptr);
+    const uint8_t* const gs       = g_ctx.gamestate_slot ? *g_ctx.gamestate_slot : nullptr;
+    if (!members || !tech || !gs) {
+        return g_orig_tshare_v16 ? g_orig_tshare_v16(self, tech) : 0;
+    }
+
+    const int32_t slot = *reinterpret_cast<const int32_t*>(tech + g_ts_off.tech_id) - 1;
+    if (slot < 0) return 0;
+
+    const uint32_t* const tag_to_idx      = *reinterpret_cast<const uint32_t* const*>(gs + g_ctx.off_gs_tag_to_idx);
+    const int32_t         t2i_cnt         = *reinterpret_cast<const int32_t*>(gs + g_ctx.off_gs_tag_to_idx + 0x0Cu);
+    const uint8_t* const* const countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_ctx.off_gs_countries);
+    const int32_t         ctry_cnt        = *reinterpret_cast<const int32_t*>(gs + g_ctx.off_gs_countries + 0x0Cu);
+    if (!tag_to_idx || !countries || ctry_cnt <= 0) {
+        return g_orig_tshare_v16 ? g_orig_tshare_v16(self, tech) : 0;
+    }
+
+    const uint32_t off_ctech  = g_ts_off.country_tech;
+    const uint32_t off_eptr   = g_ts_off.entries_ptr;
+    const uint32_t off_ecnt   = g_ts_off.entries_cnt;
+    const uint32_t off_xptr   = g_ts_off.excl_ptr;
+    const uint32_t off_xcnt   = g_ts_off.excl_cnt;
+    const uint32_t off_xst    = g_ts_off.entry_status;
+    const uint32_t off_tdef   = g_ts_off.entry_techdef;
+    const uint32_t off_lvl    = g_ts_off.entry_level;
+    const uint32_t off_maxlvl = g_ts_off.techdef_maxlvl;
+
+    int32_t count = 0;
+    for (int32_t i = 0; i < n; ++i) {
+        const uint32_t raw = members[i];
+        int32_t cidx = 0;
+        if (raw != 0u) {
+            if (t2i_cnt <= 0 || raw >= static_cast<uint32_t>(t2i_cnt)) continue;
+            cidx = static_cast<int32_t>(tag_to_idx[raw]);
+        }
+        if (cidx < 0 || cidx >= ctry_cnt) continue;
+        const uint8_t* const ctry = countries[cidx];
+        if (!ctry) continue;
+        const uint8_t* const ctech = *reinterpret_cast<const uint8_t* const*>(ctry + off_ctech);
+        if (!ctech) continue;
+        if (slot >= *reinterpret_cast<const int32_t*>(ctech + off_ecnt)) continue;
+        const uint8_t* const* const entries = *reinterpret_cast<const uint8_t* const* const*>(ctech + off_eptr);
+        const uint8_t* const entry = entries ? entries[slot] : nullptr;
+        if (!entry) continue;
+
+        const int32_t xcnt = *reinterpret_cast<const int32_t*>(entry + off_xcnt);
+        if (xcnt > 0) {
+            const uint8_t* const* const xarr = *reinterpret_cast<const uint8_t* const* const*>(entry + off_xptr);
+            bool all_blocked = (xarr != nullptr);
+            if (all_blocked) {
+                for (int32_t k = 0; k < xcnt; ++k) {
+                    const uint8_t* const xent = xarr[k];
+                    if (!xent) {
+                        all_blocked = false;
+                        break;
+                    }
+                    const int32_t st = *reinterpret_cast<const int32_t*>(xent + off_xst);
+                    if (st != 6 && st != 1) {
+                        all_blocked = false;
+                        break;
+                    }
+                }
+            }
+            if (all_blocked) continue;
+        }
+
+        const uint8_t* const tdef = *reinterpret_cast<const uint8_t* const*>(entry + off_tdef);
+        if (!tdef) {
+            return g_orig_tshare_v16 ? g_orig_tshare_v16(self, tech) : count;
+        }
+        if (*reinterpret_cast<const int32_t*>(entry + off_lvl) >=
+            *reinterpret_cast<const int32_t*>(tdef + off_maxlvl)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// -----------------------------------------------------------------------------
+// 10. Monthly Railway A* (0x00F058F0)
+//     TLS generation-stamped 40B node buffer + exact tie-breaking binary
+//     min-heap + fast ExactISqrt32 + RAII re-entrancy guard.
+// -----------------------------------------------------------------------------
+struct RailPathNode40 {
+    int64_t         f;
+    int64_t         g;
+    const uint8_t*  prov;
+    RailPathNode40* parent;
+    int32_t         depth;
+    uint32_t        pad;
+};
+static_assert(sizeof(RailPathNode40) == 40);
+
+struct RailHeapEntry16 {
+    int64_t  f;
+    int32_t  id;
+    uint32_t pad;
+};
+static_assert(sizeof(RailHeapEntry16) == 16);
+
+struct RailPathTls {
+    RailPathNode40*  nodes    = nullptr;
+    uint32_t*        node_gen = nullptr;
+    uint32_t*        vis_gen  = nullptr;
+    int32_t          node_cap = 0;
+    uint32_t         gen      = 0u;
+    RailHeapEntry16* heap     = nullptr;
+    int32_t          heap_cap = 0;
+    bool             in_use   = false;
+
+    ~RailPathTls() noexcept {
+        std::free(nodes);
+        std::free(node_gen);
+        std::free(vis_gen);
+        std::free(heap);
+    }
+
+    __declspec(noinline) bool GrowNodes(int32_t need) noexcept {
+        int32_t nc = (node_cap > 0) ? node_cap : 16384;
+        while (nc < need) {
+            if (nc > (1 << 20)) return false;
+            nc <<= 1;
+        }
+        auto* nn = static_cast<RailPathNode40*>(std::malloc(static_cast<size_t>(nc) * sizeof(RailPathNode40)));
+        auto* ng = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(nc), sizeof(uint32_t)));
+        auto* vg = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(nc), sizeof(uint32_t)));
+        if (!nn || !ng || !vg) {
+            std::free(nn);
+            std::free(ng);
+            std::free(vg);
+            return false;
+        }
+        std::free(nodes);
+        std::free(node_gen);
+        std::free(vis_gen);
+        nodes    = nn;
+        node_gen = ng;
+        vis_gen  = vg;
+        node_cap = nc;
+        gen      = 0u;
+        return true;
+    }
+
+    __declspec(noinline) bool GrowHeap(int32_t need) noexcept {
+        int32_t nc = (heap_cap > 0) ? (heap_cap << 1) : 1024;
+        while (nc < need) {
+            if (nc > (1 << 22)) return false;
+            nc <<= 1;
+        }
+        auto* nh = static_cast<RailHeapEntry16*>(
+            std::realloc(heap, static_cast<size_t>(nc) * sizeof(RailHeapEntry16)));
+        if (!nh) return false;
+        heap     = nh;
+        heap_cap = nc;
+        return true;
+    }
+
+    __forceinline uint32_t NextGen() noexcept {
+        if (++gen == 0u) {
+            std::memset(node_gen, 0, static_cast<size_t>(node_cap) * sizeof(uint32_t));
+            std::memset(vis_gen, 0, static_cast<size_t>(node_cap) * sizeof(uint32_t));
+            gen = 1u;
+        }
+        return gen;
+    }
+};
+
+thread_local RailPathTls t_rail_path_tls;
+
+uint8_t __fastcall DetourRailwayAStar(
+    void* stack_alloc_slot,
+    const uint8_t* starts_arr,
+    const uint8_t* target_prov,
+    void* out_path,
+    int32_t max_prov_id,
+    int32_t max_depth,
+    void* ctx,
+    FnRailEdgePred edge_pred,
+    FnRailEdgeCost edge_cost,
+    FnRailOnSuccess on_success) noexcept {
+    if (!starts_arr || !target_prov) return 0u;
+    const int32_t n_starts = *reinterpret_cast<const int32_t*>(starts_arr + 0x0C);
+    if (n_starts <= 0) return 0u;
+
+    auto fallback = [&]() noexcept -> uint8_t {
+        return g_orig_railway_astar
+            ? g_orig_railway_astar(stack_alloc_slot, starts_arr, target_prov, out_path,
+                                   max_prov_id, max_depth, ctx, edge_pred, edge_cost, on_success)
+            : 0u;
+    };
+
+    if (max_prov_id <= 0 || max_prov_id > (1 << 20) ||
+        !edge_pred || !edge_cost ||
+        !g_ctx.sea_dist_slot || !*g_ctx.sea_dist_slot ||
+        !g_ctx.get_prov_edge_target_fn || !g_ctx.state_path_recon_fn) {
+        return fallback();
+    }
+
+    const uint8_t* const tgt_def = *reinterpret_cast<const uint8_t* const*>(target_prov + 0xB8);
+    const uint8_t* const* const st_begin = *reinterpret_cast<const uint8_t* const* const*>(starts_arr);
+    if (!tgt_def) return fallback();
+    if (!st_begin) return 0u;
+
+    RailPathTls& tls = t_rail_path_tls;
+    if (tls.in_use) {
+        return fallback();
+    }
+    struct InUseGuard {
+        bool& flag;
+        ~InUseGuard() noexcept { flag = false; }
+    };
+    tls.in_use = true;
+    InUseGuard guard{ tls.in_use };
+
+    if (max_prov_id > tls.node_cap && !tls.GrowNodes(max_prov_id)) {
+        return fallback();
+    }
+    if (tls.heap_cap < n_starts + 64 && !tls.GrowHeap(n_starts + 64)) {
+        return fallback();
+    }
+
+    const uint32_t cur_gen       = tls.NextGen();
+    RailPathNode40* const nodes  = tls.nodes;
+    uint32_t* const node_gen     = tls.node_gen;
+    uint32_t* const vis_gen      = tls.vis_gen;
+
+    const int32_t map_w          = *reinterpret_cast<const int32_t*>((*g_ctx.sea_dist_slot) + 0x40);
+    const int32_t half_w         = map_w / 2;
+    const int32_t neg_half_w     = -half_w;
+    const int32_t tgt_x          = *reinterpret_cast<const int32_t*>(tgt_def + 0xB8);
+    const int32_t tgt_y          = *reinterpret_cast<const int32_t*>(tgt_def + 0xBC);
+    const int32_t depth_lim      = (max_depth > 0) ? max_depth : 0x7FFFFFFF;
+
+    int32_t heap_sz = 0;
+    for (int32_t i = 0; i < n_starts; ++i) {
+        const uint8_t* const s = st_begin[i];
+        if (!s) continue;
+        const int32_t sid = *reinterpret_cast<const int32_t*>(s + 0xA4);
+        if (sid < 0 || sid >= max_prov_id) return fallback();
+
+        vis_gen[sid]      = cur_gen;
+        node_gen[sid]     = cur_gen;
+        nodes[sid].f      = 0LL;
+        nodes[sid].g      = 0LL;
+        nodes[sid].prov   = s;
+        nodes[sid].parent = nullptr;
+        nodes[sid].depth  = 0;
+
+        if (heap_sz >= tls.heap_cap && !tls.GrowHeap(heap_sz + 1)) {
+            return fallback();
+        }
+        RailHeapEntry16* const h = tls.heap;
+        int32_t cur = heap_sz++;
+        h[cur].f  = 0LL;
+        h[cur].id = sid;
+        // Exact vanilla sift-up: swaps while parent.f >= child.f
+        while (cur > 0) {
+            const int32_t par = (cur - 1) >> 1;
+            if (h[par].f < h[cur].f) break;
+            const RailHeapEntry16 tmp = h[cur];
+            h[cur] = h[par];
+            h[par] = tmp;
+            cur = par;
+        }
+    }
+
+    constexpr int64_t kInfCost = 0x53E2D620FB40LL;
+    while (heap_sz > 0) {
+        RailHeapEntry16* const h = tls.heap;
+        const int32_t cur_id = h[0].id;
+        --heap_sz;
+        if (heap_sz > 0) {
+            // Exact vanilla sift-down tie-breaking: stops iff hf < lf && hf < rf; picks right on tie.
+            const RailHeapEntry16 hole = h[heap_sz];
+            const int64_t hf = hole.f;
+            int32_t p = 0;
+            for (;;) {
+                const int32_t l = (p << 1) + 1;
+                if (l >= heap_sz) break;
+                const int32_t r = l + 1;
+                const int64_t lf = h[l].f;
+                if (r < heap_sz) {
+                    const int64_t rf = h[r].f;
+                    if (hf < lf && hf < rf) break;
+                    const int32_t best = (lf < rf) ? l : r;
+                    h[p] = h[best];
+                    p = best;
+                } else {
+                    if (hf < lf) break;
+                    h[p] = h[l];
+                    p = l;
+                    break;
+                }
+            }
+            h[p] = hole;
+        }
+
+        RailPathNode40* const cur_node = &nodes[cur_id];
+        const uint8_t* const cur_prov  = cur_node->prov;
+        if (!cur_prov) continue;
+        if (cur_prov == target_prov) {
+            if (out_path) g_ctx.state_path_recon_fn(cur_node, out_path, 1);
+            if (on_success) on_success(ctx, cur_node->g);
+            return 1u;
+        }
+        if (cur_node->depth >= depth_lim) continue;
+
+        vis_gen[cur_id] = cur_gen;
+        const uint8_t* const cur_def = *reinterpret_cast<const uint8_t* const*>(cur_prov + 0xB8);
+        if (!cur_def) continue;
+        const int32_t deg            = *reinterpret_cast<const int32_t*>(cur_def + 0x7C);
+        const int32_t depth_next     = cur_node->depth + 1;
+
+        for (int32_t e = 0; e < deg; ++e) {
+            const uint8_t* const next_prov =
+                static_cast<const uint8_t*>(g_ctx.get_prov_edge_target_fn(cur_prov, e));
+            if (!next_prov) continue;
+            const int32_t vid = *reinterpret_cast<const int32_t*>(next_prov + 0xA4);
+            if (vid < 0 || vid >= max_prov_id) return fallback();
+            if (vis_gen[vid] == cur_gen) continue;
+            if (!edge_pred(cur_prov, next_prov, ctx)) continue;
+
+            int64_t heur_scale = 100000LL;
+            int64_t ecost      = 0LL;
+            edge_cost(&ecost, cur_prov, next_prov, ctx, &heur_scale);
+            if (ecost < 0LL) continue;
+
+            RailPathNode40* const vn = &nodes[vid];
+            const bool is_new   = (node_gen[vid] != cur_gen) || (vn->prov == nullptr);
+            const int64_t old_g = is_new ? kInfCost : vn->g;
+            const int64_t g_next = cur_node->g + ecost;
+            if (g_next >= old_g) continue;
+
+            int64_t h_val;
+            if (is_new) {
+                const uint8_t* const ndef = *reinterpret_cast<const uint8_t* const*>(next_prov + 0xB8);
+                if (!ndef) continue;
+                int32_t dx = tgt_x - *reinterpret_cast<const int32_t*>(ndef + 0xB8);
+                int32_t dy = tgt_y - *reinterpret_cast<const int32_t*>(ndef + 0xBC);
+                if (map_w > 0) {
+                    if (dx < neg_half_w) dx += map_w;
+                    if (dx > half_w)     dx -= map_w;
+                }
+                // Unsigned 32-bit multiply/add matches x86 imul/add wrapping without signed-overflow UB.
+                const uint32_t ud2 = static_cast<uint32_t>(dx) * static_cast<uint32_t>(dx) +
+                                     static_cast<uint32_t>(dy) * static_cast<uint32_t>(dy);
+                const int32_t d2   = static_cast<int32_t>(ud2);
+                const int32_t dist = (d2 <= 1) ? d2 : static_cast<int32_t>(algo::ExactISqrt32(ud2));
+                h_val = FixedDiv100k(static_cast<int64_t>(dist) * 100000LL * heur_scale);
+            } else {
+                h_val = vn->f - old_g;
+            }
+
+            node_gen[vid] = cur_gen;
+            vn->parent    = cur_node;
+            vn->g         = g_next;
+            vn->prov      = next_prov;
+            vn->f         = g_next + h_val;
+            vn->depth     = depth_next;
+
+            if (heap_sz >= tls.heap_cap && !tls.GrowHeap(heap_sz + 1)) {
+                return fallback();
+            }
+            RailHeapEntry16* const hp = tls.heap;
+            int32_t cur = heap_sz++;
+            hp[cur].f  = vn->f;
+            hp[cur].id = vid;
+            while (cur > 0) {
+                const int32_t par = (cur - 1) >> 1;
+                if (hp[par].f < hp[cur].f) break;
+                const RailHeapEntry16 tmp = hp[cur];
+                hp[cur] = hp[par];
+                hp[par] = tmp;
+                cur = par;
+            }
+        }
+    }
+    return 0u;
+}
+
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -716,6 +1132,40 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
             ++g_erms_patches;
             any = true;
         }
+    }
+
+    // 9. CTechnologySharing::v[16] — Count Researched Members (0x00DEF0F0)
+    if (g_ctx.gamestate_slot && g_ctx.off_gs_tag_to_idx && g_ctx.off_gs_countries &&
+        s.rva_tshare_v16 && s.near_tshare_v16 >= 5u &&
+        s.off_tshare_members_ptr && s.off_tshare_members_cnt &&
+        s.off_country_tech && s.off_tech_id &&
+        s.off_ctech_entries_ptr && s.off_ctech_entries_cnt &&
+        s.off_entry_excl_ptr && s.off_entry_excl_cnt &&
+        s.off_entry_status && s.off_entry_techdef &&
+        s.off_entry_level && s.off_techdef_maxlvl) {
+        g_ts_off.members_ptr    = s.off_tshare_members_ptr;
+        g_ts_off.members_cnt    = s.off_tshare_members_cnt;
+        g_ts_off.country_tech   = s.off_country_tech;
+        g_ts_off.tech_id        = s.off_tech_id;
+        g_ts_off.entries_ptr    = s.off_ctech_entries_ptr;
+        g_ts_off.entries_cnt    = s.off_ctech_entries_cnt;
+        g_ts_off.excl_ptr       = s.off_entry_excl_ptr;
+        g_ts_off.excl_cnt       = s.off_entry_excl_cnt;
+        g_ts_off.entry_status   = s.off_entry_status;
+        g_ts_off.entry_techdef  = s.off_entry_techdef;
+        g_ts_off.entry_level    = s.off_entry_level;
+        g_ts_off.techdef_maxlvl = s.off_techdef_maxlvl;
+        hook_late("HOI4_TechSharingV16", s.rva_tshare_v16, s.near_tshare_v16,
+                  reinterpret_cast<void*>(&DetourTechSharingCountResearched),
+                  reinterpret_cast<void**>(&g_orig_tshare_v16));
+    }
+
+    // 10. Monthly Railway A* (0x00F058F0)
+    if (g_ctx.sea_dist_slot && g_ctx.state_path_recon_fn && g_ctx.get_prov_edge_target_fn &&
+        s.rva_railway_astar && s.near_railway_astar >= 5u) {
+        hook_late("HOI4_RailwayAStar", s.rva_railway_astar, s.near_railway_astar,
+                  reinterpret_cast<void*>(&DetourRailwayAStar),
+                  reinterpret_cast<void**>(&g_orig_railway_astar));
     }
 
     return any;
@@ -1047,7 +1497,203 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    printf("[PASS] LateAccel SDK unit tests (FormatInt/UInt, @TAG/@STATE/@NUMBER BuildVarName, EquipPool SSE2, CGui NULL Shield, OrderGetRoot/Parent LockFree + FindOwner SSE2, 78-Stat AccumSubUnitStats SSE2)\n");
+    // 7. CTechnologySharing::v[16] count researched members (exclusives, maxLevel, null/bounds)
+    {
+        const auto saved_ctx = g_ctx;
+        const auto saved_off = g_ts_off;
+        g_ts_off.members_ptr    = 0x18u;
+        g_ts_off.members_cnt    = 0x24u;
+        g_ts_off.country_tech   = 0xF60u;
+        g_ts_off.tech_id        = 0x38u;
+        g_ts_off.entries_ptr    = 0x88u;
+        g_ts_off.entries_cnt    = 0x94u;
+        g_ts_off.excl_ptr       = 0xC8u;
+        g_ts_off.excl_cnt       = 0xD4u;
+        g_ts_off.entry_status   = 0x170u;
+        g_ts_off.entry_techdef  = 0x160u;
+        g_ts_off.entry_level    = 0x174u;
+        g_ts_off.techdef_maxlvl = 0x3DCu;
+
+        auto* tech_def = new uint8_t[0x400]{};
+        *reinterpret_cast<int32_t*>(tech_def + 0x38)  = 2; // 1-based -> slot 1
+        *reinterpret_cast<int32_t*>(tech_def + 0x3DC) = 1; // max_level = 1
+
+        auto* excl_1 = new uint8_t[0x180]{}; *reinterpret_cast<int32_t*>(excl_1 + 0x170) = 1;
+        auto* excl_6 = new uint8_t[0x180]{}; *reinterpret_cast<int32_t*>(excl_6 + 0x170) = 6;
+        auto* excl_2 = new uint8_t[0x180]{}; *reinterpret_cast<int32_t*>(excl_2 + 0x170) = 2;
+        const uint8_t* excl_all_blk[2]  = { excl_1, excl_6 };
+        const uint8_t* excl_part_blk[2] = { excl_1, excl_2 };
+
+        auto make_entry = [&](int32_t lvl, const uint8_t* const* xarr, int32_t xcnt) -> uint8_t* {
+            auto* e = new uint8_t[0x180]{};
+            *reinterpret_cast<const uint8_t**>(e + 0x160)        = tech_def;
+            *reinterpret_cast<int32_t*>(e + 0x174)               = lvl;
+            *reinterpret_cast<const uint8_t* const**>(e + 0xC8)  = xarr;
+            *reinterpret_cast<int32_t*>(e + 0xD4)                = xcnt;
+            return e;
+        };
+        uint8_t* e_done      = make_entry(1, nullptr, 0);        // researched -> +1
+        uint8_t* e_not_done  = make_entry(0, nullptr, 0);        // level < max -> +0
+        uint8_t* e_excl_blk  = make_entry(2, excl_all_blk, 2);   // all excl in {1,6} -> status=1 -> +0
+        uint8_t* e_excl_ok   = make_entry(1, excl_part_blk, 2);  // partial excl -> level>=max -> +1
+
+        const uint8_t* ents[4][2] = {
+            { nullptr, e_done },
+            { nullptr, e_not_done },
+            { nullptr, e_excl_blk },
+            { nullptr, e_excl_ok }
+        };
+        uint8_t* ctechs[4]{};
+        uint8_t* ctrys[5]{};
+        for (int i = 0; i < 4; ++i) {
+            ctechs[i] = new uint8_t[0xA0]{};
+            *reinterpret_cast<const uint8_t***>(ctechs[i] + 0x88) = ents[i];
+            *reinterpret_cast<int32_t*>(ctechs[i] + 0x94)         = 2;
+            ctrys[i + 1] = new uint8_t[0xF80]{};
+            *reinterpret_cast<uint8_t**>(ctrys[i + 1] + 0xF60)    = ctechs[i];
+        }
+        uint32_t t2i[8] = { 0, 1, 2, 3, 4, 0, 0, 0 };
+        auto* gs = new uint8_t[0x400]{};
+        *reinterpret_cast<uint8_t***>(gs + 0x310)  = ctrys;
+        *reinterpret_cast<int32_t*>(gs + 0x31C)    = 5;
+        *reinterpret_cast<uint32_t**>(gs + 0x340)  = t2i;
+        *reinterpret_cast<int32_t*>(gs + 0x34C)    = 8;
+        const uint8_t* gs_ptr = gs;
+        g_ctx.gamestate_slot    = &gs_ptr;
+        g_ctx.off_gs_countries  = 0x310u;
+        g_ctx.off_gs_tag_to_idx = 0x340u;
+
+        uint32_t members[6] = { 1u, 2u, 3u, 4u, 0u, 0xFFFFFFFFu }; // tag 0 -> nullptr; 0xFFFFFFFF -> OOB guarded
+        alignas(8) uint8_t tshare[0x40]{};
+        *reinterpret_cast<uint32_t**>(tshare + 0x18) = members;
+        *reinterpret_cast<int32_t*>(tshare + 0x24)   = 6;
+
+        const int32_t got = DetourTechSharingCountResearched(tshare, tech_def);
+        *reinterpret_cast<int32_t*>(tech_def + 0x38) = 0; // slot = -1 -> must return 0
+        const int32_t got_zero = DetourTechSharingCountResearched(tshare, tech_def);
+
+        delete[] tech_def; delete[] excl_1; delete[] excl_6; delete[] excl_2;
+        delete[] e_done; delete[] e_not_done; delete[] e_excl_blk; delete[] e_excl_ok;
+        for (int i = 0; i < 4; ++i) { delete[] ctechs[i]; delete[] ctrys[i + 1]; }
+        delete[] gs;
+        g_ctx    = saved_ctx;
+        g_ts_off = saved_off;
+        if (got != 2 || got_zero != 0) {
+            printf("[FAIL] LateAccel TechSharingV16 mismatch got=%d got_zero=%d\n", got, got_zero);
+            return false;
+        }
+    }
+
+    // 8. Monthly Railway A* (exact tie-breaking, heur_scale mutation, negative cost, depth limit, re-entrancy fallback)
+    {
+        static uint8_t* s_provs[8]{};
+        static int32_t  s_edges[8][4]{};
+        static int32_t  s_recon_path[16]{};
+        static int32_t  s_recon_len = 0;
+        static int64_t  s_total_g = -1LL;
+        static uint32_t s_fallback_calls = 0u;
+        static bool     s_trigger_reent = false;
+
+        auto make_prov = [](int32_t id, int32_t x, int32_t y, int32_t deg) -> uint8_t* {
+            auto* def = new uint8_t[0xD0]{};
+            *reinterpret_cast<int32_t*>(def + 0x7C) = deg;
+            *reinterpret_cast<int32_t*>(def + 0xB8) = x;
+            *reinterpret_cast<int32_t*>(def + 0xBC) = y;
+            auto* p = new uint8_t[0xC8]{};
+            *reinterpret_cast<int32_t*>(p + 0xA4)  = id;
+            *reinterpret_cast<uint8_t**>(p + 0xB8) = def;
+            return p;
+        };
+
+        // Diamond graph: 0 -> {1, 2} -> 3 (equal cost tie-break + wrap-around X + impassable edge 0->4)
+        s_provs[0] = make_prov(0, 10, 0, 3);  // edges: 1, 2, 4
+        s_provs[1] = make_prov(1, 20, 0, 1);  // edge:  3
+        s_provs[2] = make_prov(2, 20, 0, 1);  // edge:  3
+        s_provs[3] = make_prov(3, 990, 0, 0); // wraps across map_w=1000 (dx = -20)
+        s_provs[4] = make_prov(4, 15, 0, 1);  // edge:  3 (blocked by ecost < 0)
+        s_edges[0][0] = 1; s_edges[0][1] = 2; s_edges[0][2] = 4;
+        s_edges[1][0] = 3; s_edges[2][0] = 3; s_edges[4][0] = 3;
+
+        alignas(8) uint8_t fake_sea_mgr[0x60]{};
+        *reinterpret_cast<int32_t*>(fake_sea_mgr + 0x40) = 1000; // map_w
+        const uint8_t* sea_ptr = fake_sea_mgr;
+
+        const auto saved_ctx  = g_ctx;
+        const auto saved_orig = g_orig_railway_astar;
+        g_ctx.sea_dist_slot = &sea_ptr;
+        g_ctx.get_prov_edge_target_fn = +[](const uint8_t* p, int32_t idx) noexcept -> void* {
+            const int32_t id = *reinterpret_cast<const int32_t*>(p + 0xA4);
+            return s_provs[s_edges[id][idx]];
+        };
+        g_ctx.state_path_recon_fn = +[](void* node_v, void*, int32_t) noexcept {
+            s_recon_len = 0;
+            int32_t rev[16]{};
+            int32_t n = 0;
+            for (auto* cur = static_cast<RailPathNode40*>(node_v); cur && n < 16; cur = cur->parent) {
+                rev[n++] = *reinterpret_cast<const int32_t*>(cur->prov + 0xA4);
+            }
+            for (int32_t i = 0; i < n; ++i) s_recon_path[i] = rev[n - 1 - i];
+            s_recon_len = n;
+        };
+        g_orig_railway_astar = +[](void*, const uint8_t*, const uint8_t*, void*, int32_t, int32_t, void*,
+                                   FnRailEdgePred, FnRailEdgeCost, FnRailOnSuccess) noexcept -> uint8_t {
+            ++s_fallback_calls;
+            return 1u;
+        };
+
+        const uint8_t* start_list[1] = { s_provs[0] };
+        alignas(8) uint8_t starts_arr[0x18]{};
+        *reinterpret_cast<const uint8_t***>(starts_arr) = start_list;
+        *reinterpret_cast<int32_t*>(starts_arr + 0x0C)  = 1;
+
+        auto pred_fn = +[](const uint8_t*, const uint8_t*, void* c) noexcept -> uint8_t {
+            if (s_trigger_reent) {
+                s_trigger_reent = false;
+                auto* sa = static_cast<const uint8_t*>(c);
+                // Re-entrant call while TLS is in_use must invoke fallback without corrupting active search!
+                auto dummy_pred = +[](const uint8_t*, const uint8_t*, void*) noexcept -> uint8_t { return 0u; };
+                auto dummy_cost = +[](int64_t* o, const uint8_t*, const uint8_t*, void*, int64_t*) noexcept -> int64_t* { *o = 0; return o; };
+                DetourRailwayAStar(nullptr, sa, s_provs[3], nullptr, 8, 0, nullptr, dummy_pred, dummy_cost, nullptr);
+            }
+            return 1u;
+        };
+        auto cost_fn = +[](int64_t* out, const uint8_t*, const uint8_t* nxt, void*, int64_t* hscale) noexcept -> int64_t* {
+            const int32_t nid = *reinterpret_cast<const int32_t*>(nxt + 0xA4);
+            *hscale = FixedDiv100k((*hscale) * 1000LL); // exact 0xF09400 mutation to 1000
+            *out = (nid == 4) ? -1LL : 100000LL;
+            return out;
+        };
+        auto ok_fn = +[](void*, int64_t total_g) noexcept { s_total_g = total_g; };
+
+        s_recon_len = 0; s_total_g = -1LL; s_fallback_calls = 0u; s_trigger_reent = true;
+        int dummy_out = 1;
+        const uint8_t found = DetourRailwayAStar(
+            nullptr, starts_arr, s_provs[3], &dummy_out, 8, 0, starts_arr, pred_fn, cost_fn, ok_fn);
+        // Depth limit 1 cannot reach 3 (2 hops away)
+        const uint8_t blocked_depth = DetourRailwayAStar(
+            nullptr, starts_arr, s_provs[3], nullptr, 8, 1, starts_arr, pred_fn, cost_fn, ok_fn);
+
+        // Exact vanilla sift-up tie-break: push 1 (f=100k+h), then push 2 (same f) -> swaps with parent 1 -> 2 popped first!
+        const bool rail_ok = (found == 1u) && (blocked_depth == 0u) &&
+                             (s_total_g == 200000LL) && (s_fallback_calls == 1u) &&
+                             (s_recon_len == 3 && s_recon_path[0] == 0 && s_recon_path[1] == 2 && s_recon_path[2] == 3);
+
+        for (int i = 0; i < 5; ++i) {
+            delete[] *reinterpret_cast<uint8_t**>(s_provs[i] + 0xB8);
+            delete[] s_provs[i];
+            s_provs[i] = nullptr;
+        }
+        g_ctx                = saved_ctx;
+        g_orig_railway_astar = saved_orig;
+        if (!rail_ok) {
+            printf("[FAIL] LateAccel RailwayAStar mismatch found=%u depth=%u g=%lld fb=%u len=%d path=%d->%d->%d\n",
+                   found, blocked_depth, static_cast<long long>(s_total_g), s_fallback_calls,
+                   s_recon_len, s_recon_path[0], s_recon_path[1], s_recon_path[2]);
+            return false;
+        }
+    }
+
+    printf("[PASS] LateAccel SDK unit tests (FormatInt/UInt, @TAG/@STATE/@NUMBER BuildVarName, EquipPool SSE2, CGui NULL Shield, OrderGetRoot/Parent LockFree + FindOwner SSE2, 78-Stat AccumSubUnitStats SSE2, TechSharingV16, RailwayAStar)\n");
     return true;
 }
 
