@@ -1,0 +1,19 @@
+HOI4 性能加速插件 v1.0.0（Steam 1.17.4.1+ x64 及后续版本 0-RVA 语义自适应）
+
+   面向 《钢铁雄心 4》（Hearts of Iron IV）Windows x64 / Steam Proton 的原生 C++20 性能优化插件。
+
+   1. 将 plugins 文件夹解压入 HOI4 游戏根目录（含 hoi4.exe 的目录）：
+      - 根目录已有汉化补丁或其他第三方 version.dll 引导器时：【请务必保留原有 version.dll 不要覆盖】，仅将 plugins\hoi4_perf_accel.dll 与 plugins\hoi4_perf_accel.ini 复制进 <HOI4 游戏根目录>\plugins\ 即可；
+      - 根目录无 version.dll 时：将开源透明代理引导器 version.dll 与 plugins 文件夹一并解压至游戏根目录。
+   2. 正常启动游戏。运行诊断日志输出在 plugins\hoi4_perf_accel.log 中；如需记录每日/每小时耗时基准（hoi4_perf_accel_summary.txt 与 hoi4_perf_accel_days.csv），将 plugins\hoi4_perf_accel.ini 中的 log_bench 改为 1 即可。
+   3. Linux / Steam Deck（Steam Proton）：在 Steam 启动选项中添加 WINEDLLOVERRIDES="version=n,b" %command% ；若在 Wine/Proton 下启动异常，可将 plugins\hoi4_perf_accel.ini 中的 mimalloc_slab 设为 0，其余模块照常生效。
+
+HOI4 Performance Accelerator v1.0.0 (Steam 1.17.4.1+ x64 & Future Patches via 0-RVA)
+
+A native C++20 performance optimization plugin for Hearts of Iron IV (Windows x64 / Steam Proton).
+
+   1. Extract into your HOI4 game root directory (where hoi4.exe lives):
+      - If you ALREADY have a third-party version.dll loader (e.g., localization patch): NEVER overwrite your existing version.dll — copy only plugins\hoi4_perf_accel.dll and plugins\hoi4_perf_accel.ini into <HOI4_DIR>\plugins\.
+      - If there is NO existing version.dll in <HOI4_DIR>: extract both version.dll and the plugins\ folder into <HOI4_DIR>.
+   2. Launch HOI4 normally. Startup diagnostics are written to plugins\hoi4_perf_accel.log; set log_bench = 1 in plugins\hoi4_perf_accel.ini to record per-day / per-hour benchmark reports.
+   3. Linux / Steam Deck (Steam Proton): add WINEDLLOVERRIDES="version=n,b" %command% to Steam Launch Options; if it crashes on startup under Wine/Proton, set mimalloc_slab = 0 in plugins\hoi4_perf_accel.ini while keeping all other optimizations active.

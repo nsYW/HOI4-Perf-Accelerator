@@ -1,0 +1,12 @@
+[submodule "sdk/algo_core"]
+	path = sdk/algo_core
+	url = https://github.com/nsYW/algo_core.git
+[submodule "sdk/sig_engine"]
+	path = sdk/sig_engine
+	url = https://github.com/nsYW/sig_engine.git
+[submodule "sdk/engine_core"]
+	path = sdk/engine_core
+	url = https://github.com/nsYW/engine_core.git
+[submodule "sdk/clausewitz_kit"]
+	path = sdk/clausewitz_kit
+	url = https://github.com/nsYW/clausewitz_kit.git

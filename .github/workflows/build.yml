@@ -1,0 +1,48 @@
+name: Build & Verify HOI4-Perf-Accelerator (Win64)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository with SDK submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install audit dependencies
+        run: python -m pip install --upgrade pip pefile capstone
+
+      - name: Configure CMake (MSVC x64 Release)
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build hoi4_perf_accel & test_hoi4_offline
+        run: cmake --build build --config Release -- /m
+
+      - name: Run Offline Unit & Parity Suite
+        run: .\src\build\Release\test_hoi4_offline.exe
+
+      - name: Verify Win7 SP1 x64 Clean Static IAT
+        run: python tools/audit_pe_imports.py .\src\build\Release\hoi4_perf_accel.dll
+
+      - name: Verify 0 Real Non-Stack Aligned SIMD Memory Operands
+        run: python tools/audit_simd_alignment.py .\src\build\Release\hoi4_perf_accel.dll
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HOI4-Perf-Accelerator-win64
+          path: |
+            src/build/Release/hoi4_perf_accel.dll
+            config/hoi4_perf_accel.ini
