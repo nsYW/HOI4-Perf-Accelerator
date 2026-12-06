@@ -1,4 +1,4 @@
-# HOI4 Performance Accelerator `v1.0.0` (`1.17.4.1+ x64`)
+# HOI4 Performance Accelerator `v1.1.0` (`1.17.4.1+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
@@ -32,7 +32,7 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 <summary>Measurement methodology</summary>
 
 - Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.17.4.1+`, zero game/mod edits, **0 crashes**).
-- All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** (`184` hot hooks + `3` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 desyncs**.
+- All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** (`195` hot hooks + `4` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 desyncs**.
 
 </details>
 
@@ -54,9 +54,21 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 
 ---
 
-## Complete Optimization Catalog (`v1.0.0`)
+## Complete Optimization Catalog (`v1.1.0`)
 
 Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% bit-exact** equivalence.
+
+### What's New in `v1.1.0` (Late-Game Effect, Array, Order, Stats & UI Stability Release)
+- **Zero-Alloc Script Effect Engine & Dynamic `@TAG`/`@STATE`/`@NUMBER` Variable/Array Fast-Path**:
+  - Accelerates `CEffect::Execute`, `CScriptedEffectTemplate` list loops, `CScriptedValue::BuildVariableName`, `CScriptedValue::Evaluate`, and `CIsInArrayTrigger` with stack-formatted `@TAG` / `@STATE` / `@NUMBER` dynamic prefixes, `^num`/`^<int>` array indexing, hoisted FNV-1a prefix hashing, and nested effect scope-guard elision (zero temporary `std::string` heap churn).
+- **ABA-Immune Striped SeqLock `COrder::GetRootGroup` / `GetParentGroup` + SSE2 `FindOwnerOf`**:
+  - Eliminates release-mode `O(N²)` debug asserts and 16-core spin-RWLock cache-line bouncing on clean order-group reads via a 64-stripe cacheline-padded monotonic 64-bit SeqLock (`clausewitz_kit::rwlock_cached_ptr.h`), paired with SSE2 pointer scanning in `COrderGroupList::FindOwnerOf`.
+- **Late-Game Equipment Stockpile SSE2, 78-Stat `AccumulateSubUnitStats` SSE2 & Land A\* ERMS**:
+  - Vectorizes `CEquipmentStockpile::IsAllZero` (4-entry/64B SSE2), `CEquipmentStockpile::GetAmount` (2-entry SSE2), and 78-stat sparse `AccumulateSubUnitStats` (4-wide SSE2 zero-skip), and upgrades Land A\*'s 330 KB scalar 24-byte-stride zero loop to hardware ERMS `rep stosb`.
+- **Late-Game Stockpile `CGui::CleanupDeletedGuiObjects` NULL-Crash Shield**:
+  - Intercepts Paradox's late-game UI cleanup pass (`clausewitz_kit::gui_null_shield.h`) with re-entrancy protection and NULL-widget guards, preventing vanilla CTDs when opening massive late-game Stockpile / Equipment windows (`187K+` widgets in 1942–1944 BlackICE saves).
+- **Late-Game BlackICE (`1943 → 1944`, `75.4 MB` Save) Certification**:
+  - Full 366-day hands-off late-game run with **0 crashes**, cutting worst UI/script freeze spikes by **`-40.2%`** (`1,355 ms → 810 ms`, `>= 1,000 ms` freezes eliminated `1 → 0`) and worst hourly tick by **`-23.3%`** (`1,429 ms → 1,096 ms`).
 
 ### 1. Native C++ Simulation, Supply, Pathfinding & AI Hotspots
 1. **4-Ary Indexed Supply Dijkstra, Naval A\* & State A\* Engines**
@@ -112,7 +124,7 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
 ### 4. Platform Compatibility, 0-RVA Dynamic Signatures & Safety
 16. **100% Pure 0-RVA Semantic Signature Engine + Warm PE-Header Disk Cache**
     - **Paradox Limitation**: Hardcoded RVAs break across HOI4 patches and updates.
-    - **Improvement**: Resolves all **184 hot hooks** plus `6/6` struct-offset layout checks dynamically via semantic string/call-graph/COMDAT anchors (fail-closed per subsystem) and caches validated RVAs keyed by PE timestamp & image size (`~2.4–3.6 ms` warm launch).
+    - **Improvement**: Resolves all **195 hot hooks** plus `6/6` struct-offset layout checks dynamically via semantic string/call-graph/COMDAT anchors (fail-closed per subsystem) and caches validated RVAs keyed by PE timestamp & image size (`~2.3–3.6 ms` warm launch).
 17. **W^X Near-5 Hook Pool, `SessionLifecycleBus` & Win7 SP1 x64 Clean Architecture**
     - **Paradox Limitation**: Naive detours leave writable executable pages, leak stale session caches across campaign reloads, or break older CPUs and Windows 7 via stray AVX2 or Win8+ imports.
     - **Improvement**: Installs all hooks atomically inside one transaction, seals trampoline slabs strictly to `PAGE_EXECUTE_READ` (W^X), resets read-only caches cleanly across reloads via `SessionLifecycleBus`, enforces **0 real non-stack aligned SIMD memory operands**, and guarantees **0 Win8+ static imports**.
@@ -176,9 +188,9 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 - **5-Mod Live Certification (0 Crashes)**:
   - Verified hands-off across **The New Order (TNO, full 1-year progression)**, **Millennium Dawn**, **The Dragon Awakens**, **BlackICE (6.17-year WW2 Barbarossa)**, and **Old World Blues (100% custom map)** with **0 crashes** and **100% bit-exact MP determinism**.
 - **3 Automated Offline & Binary Gates (100% Green)**:
-  - `test_hoi4_offline.exe`: Verifies `mimalloc v2.1.9` slab arena, `FrameGovernorCore` invariants, 64-shard `PhysfsVfsCache` negative-open/dir-enum/ancestor-pruning, `AsyncSaveSpool` allowlist, `MpTransfer` AIMD/backpressure/stall-retransmit state machine, all **184** 0-RVA hooks + `3` ERMS + `3` W^X stubs + `6/6` struct-offset layout audit, warm disk-cache round-trip (`~2.6 ms`, 100% bit-identical), and bit-exact math/SIMD/simulation unit tests.
+  - `test_hoi4_offline.exe`: Verifies `mimalloc v2.1.9` slab arena, `FrameGovernorCore` invariants, 64-shard `PhysfsVfsCache` negative-open/dir-enum/ancestor-pruning, `AsyncSaveSpool` allowlist, `MpTransfer` AIMD/backpressure/stall-retransmit state machine, all **195** 0-RVA hooks + `4` ERMS + `3` W^X stubs + `6/6` struct-offset layout audit, warm disk-cache round-trip (`~2.3 ms`, 100% bit-identical), and bit-exact math/SIMD/simulation/late-game unit tests.
   - `tools/audit_pe_imports.py`: Verifies **0 Win8+/Win10+ static imports** (`3 DLLs, 161 imports, 0 Win8+ static imports` on `hoi4_perf_accel.dll`).
-  - `tools/audit_simd_alignment.py`: Disassembles all `1,618` `.pdata` functions via Capstone x64 and verifies **0 real non-stack aligned SIMD (`movaps`/`movapd`/`movdqa`/`vmov*`) memory operands**.
+  - `tools/audit_simd_alignment.py`: Disassembles all `1,637` `.pdata` functions via Capstone x64 and verifies **0 real non-stack aligned SIMD (`movaps`/`movapd`/`movdqa`/`vmov*`) memory operands**.
 
 ---
 

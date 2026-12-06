@@ -1,4 +1,4 @@
-# HOI4 性能加速插件 `v1.0.0`（`1.17.4.1+ x64`）
+# HOI4 性能加速插件 `v1.1.0`（`1.17.4.1+ x64`）
 
 [English](README.md) | **简体中文**
 
@@ -32,7 +32,7 @@
 <summary>测试口径说明</summary>
 
 - 全部 5 个 Mod 均在同机 5 速无干预下分别独立跑满 **365 天（`8,760 小时`）**：**纯原版 OFF 基线**（关闭全部模拟加速钩子、内存池、VFS/预热、线程调度与帧率控制，仅保留 `CHourlyTick` 零开销 QPC 计时秒表）与 **加速 ON 实测**，零游戏/Mod 文件修改，**0 崩溃**；
-- 全部加速运行均在 `hoi4.exe`（`1.17.4.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`184` 条热钩子 + `3` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 结构体偏移审计），达成 **0 失步**。
+- 全部加速运行均在 `hoi4.exe`（`1.17.4.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`195` 条热钩子 + `4` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 结构体偏移审计），达成 **0 失步**。
 
 </details>
 
@@ -54,9 +54,21 @@
 
 ---
 
-## 全部核心优化清单（`v1.0.0`）
+## 全部核心优化清单（`v1.1.0`）
 
 每项优化均针对实测反汇编确认的 `hoi4.exe` 引擎瓶颈，严格保证 **100% 比特精确**。
+
+### `v1.1.0` 核心新增（大后期脚本 Effect / 数组 / 战线命令 / 部队属性与库存防崩）
+- **零堆分配 Effect 脚本引擎与 `@TAG` / `@STATE` / `@NUMBER` 动态前缀变量/数组快路径**：
+  - 加速 `CEffect::Execute`、`CScriptedEffectTemplate` 子效果列表循环、`CScriptedValue::BuildVariableName`、`CScriptedValue::Evaluate` 与 `CIsInArrayTrigger`，在栈上直接完成 `@TAG` / `@STATE` / `@NUMBER` 动态前缀与 `^num`/`^<int>` 数组下标格式化、外提 FNV-1a 前缀哈希，并消除嵌套 Effect 的作用域守卫冗余开销（彻底根除临时 `std::string` 堆分配抖动）。
+- **防 ABA 分片 SeqLock `COrder::GetRootGroup` / `GetParentGroup` + SSE2 `FindOwnerOf`**：
+  - 移除 Release 构建下残留的 `O(N²)` 调试断言，并通过 64 分片缓存行对齐的 64 位单调 SeqLock（`clausewitz_kit::rwlock_cached_ptr.h`）消除 16 核读写自旋锁的缓存行乒乓，同时以 SSE2 向量化 `COrderGroupList::FindOwnerOf` 指针扫描。
+- **大后期装备库存 SSE2、78 项属性 `AccumulateSubUnitStats` SSE2 与陆军 A\* 硬件 ERMS**：
+  - 以基线无对齐 SSE2 加速 `CEquipmentStockpile::IsAllZero`（4 项/64B 批量检测）、`CEquipmentStockpile::GetAmount`（2 项并查）及 78 项稀疏部队属性累加 `AccumulateSubUnitStats`（4 路零块快跳），并将陆军 A\* 的 330 KB 标量 24 字节步进清零循环升级为硬件 ERMS `rep stosb`。
+- **大后期库存界面 `CGui::CleanupDeletedGuiObjects` 空指针防崩护盾**：
+  - 接管原版大后期界面销毁清理循环（`clausewitz_kit::gui_null_shield.h`），内置重入保护与空控件指针拦截，根治黑冰 1942–1944 后期打开超大库存/装备界面（`18.7 万+` 控件）时的原版空指针闪退。
+- **黑冰大后期（`1943 → 1944`，`75.4 MB` 巨型存档）实机认证**：
+  - 连续 366 天无干预大后期长跑 **0 崩溃**，最差脚本/界面单次卡顿峰值直降 **`-40.2%`**（`1,355 ms → 810 ms`，`>= 1,000 ms` 严重冻屏从 `1` 次归零至 `0` 次），最差单小时耗时下降 **`-23.3%`**（`1,429 ms → 1,096 ms`）。
 
 ### 一、原生 C++ 模拟、补给、寻路与 AI 热点
 1. **4 叉索引堆补给 Dijkstra、海军 A\* 与地区 A\* 引擎**
@@ -112,7 +124,7 @@
 ### 四、跨版本 0-RVA 特征码、钩子安全与老系统兼容
 16. **100% 纯 0-RVA 动态语义特征码引擎 + PE 头热缓存**
     - **Paradox 局限**：硬编码函数偏移在游戏小版本更新时立刻失效。
-    - **改进**：全部 **184 条热钩子** 与 `6/6` 核心结构体偏移均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~2.4–3.6 ms` 秒开）。
+    - **改进**：全部 **195 条热钩子** 与 `6/6` 核心结构体偏移均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~2.3–3.6 ms` 秒开）。
 17. **W^X Near-5 跳板池、`SessionLifecycleBus` 与 Win7 SP1 x64 纯净架构**
     - **Paradox 局限**：粗暴内联钩子残留可写可执行页、跨档重载残留旧局缓存，或因误混对齐 SIMD / Win8+ 导入导致老 CPU 与 Win7 闪退。
     - **改进**：单事务原子挂载全部钩子并立刻将跳板内存封锁为 `PAGE_EXECUTE_READ`（W^X），通过 `SessionLifecycleBus` 在跨档重载时安全重置只读缓存，全库严格保障 **0 条真实非栈对齐 SIMD 访存** 与 **0 个 Win8+ 静态导入**。
@@ -176,9 +188,9 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 - **五大重型 Mod 实机认证（0 崩溃）**：
   - 覆盖 **新秩序（TNO，1962 全年实测）**、**千禧黎明**、**潜龙腾渊**、**黑冰（6.17 年二战巴巴罗萨）** 与 **旧世蓝调（100% 独立地图）**，全线 **0 崩溃**，保持 **100% 比特精确联机确定性**。
 - **3 道自动化离线与二进制门禁（100% 绿灯）**：
-  - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **184 条** 0-RVA 热钩子 + `3` 处 ERMS + `3` 处 W^X 微桩 + `6/6` 结构体偏移审计、热磁盘缓存往返（`~2.6 ms` 100% 位一致）及全套定点数/SIMD/模拟单测；
+  - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **195 条** 0-RVA 热钩子 + `4` 处 ERMS + `3` 处 W^X 微桩 + `6/6` 结构体偏移审计、热磁盘缓存往返（`~2.3 ms` 100% 位一致）及全套定点数/SIMD/模拟/大后期单测；
   - `tools/audit_pe_imports.py`：验证构建产物 **0 个 Win8+/Win10+ 静态导入**（`hoi4_perf_accel.dll` 实测 `3 DLLs, 161 imports, 0 Win8+ static imports`）；
-  - `tools/audit_simd_alignment.py`：基于 Capstone x64 反汇编全部 `1,618` 个 `.pdata` 函数，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**。
+  - `tools/audit_simd_alignment.py`：基于 Capstone x64 反汇编全部 `1,637` 个 `.pdata` 函数，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**。
 
 ---
 

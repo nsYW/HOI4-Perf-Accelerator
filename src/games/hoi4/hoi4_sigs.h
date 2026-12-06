@@ -331,6 +331,28 @@ struct ResolvedSigs {
     uint32_t rva_locked_rem_unlock      = 0; // helper: mutex unlock (0x0255A2F0)
     uint32_t rva_locked_rem_mtx         = 0; // helper: global mutex (.data 0x033E49C0)
 
+    // v1.1.0 Effect Script Engine, Array Fast-Path, Late-Game Equipment Pools & CGui Null-Crash Shield
+    uint32_t rva_effect_execute         = 0; // CEffect::Execute / CScriptedEffectTemplate::v[12] (0x00585F50)
+    uint32_t rva_effect_check_scope     = 0; // helper: CEffect::CheckScopeValid (0x00588D80)
+    uint32_t rva_effect_log_slot        = 0; // helper: global effect-log enable byte (0x03697C9B)
+    uint32_t rva_effect_list_exec       = 0; // CScriptedEffectTemplate::v[13] sequential executor (0x005866A0)
+    uint32_t rva_build_var_name         = 0; // CScriptedValue::BuildVariableName (0x0058DB20, ^num / ^i)
+    uint32_t rva_resolve_varmap         = 0; // helper: CScriptedValue::ResolveVarMap (0x0058AB60)
+    uint32_t rva_is_in_array_trig       = 0; // CIsInArrayTrigger::v[22] (0x003F9880)
+    uint32_t rva_cgui_cleanup           = 0; // CGui::CleanupDeletedGuiObjects (0x022C0160, null-safe crash shield)
+    uint32_t rva_cgui_post_cleanup      = 0; // helper: CGui post-cleanup call (0x022A2C10)
+    uint32_t rva_equip_is_all_zero      = 0; // CEquipmentStockpile::IsAllZero (0x0109A290, #18 Main)
+    uint32_t rva_equip_get_amount       = 0; // CEquipmentStockpile::GetAmount (0x010980F0, #19 Main / #11 Spike)
+    uint32_t rva_country_tag_mgr        = 0; // helper: global CCountryTagManager* (0x033E5708, for @TAG fastpath)
+    uint32_t rva_order_get_root         = 0; // COrder::GetRootGroup (0x00C47060, dead O(N^2) assert + RWLock)
+    uint32_t rva_order_get_parent       = 0; // COrder::GetParentGroup (0x00C46A70, twin RWLock cached ptr)
+    uint32_t rva_order_update_cache     = 0; // helper: COrder::UpdateGroupCache (0x00C4B450)
+    uint32_t rva_rwlock_wlock           = 0; // helper: SpinRWLock::WriteLock (0x0256D370)
+    uint32_t rva_rwlock_wunlock         = 0; // helper: SpinRWLock::WriteUnlock (0x0256D460)
+    uint32_t rva_order_find_owner       = 0; // COrderGroupList::FindOwnerOf (0x00C46E10, SSE2 ptr scan)
+    uint32_t rva_accum_subunit_stats    = 0; // AccumulateSubUnitStats (0x014CB050, 78-stat SSE2 zero-skip)
+    uint32_t rva_land_astar_zero_loop   = 0; // Land A* 330KB scalar zero loop (0x00E9DC06, 31B -> ERMS patch)
+
     // Dynamically extracted struct offsets (0 = unresolved -> hook disabled safely)
     uint32_t off_task_impl          = 0; // CTask -> task_impl* (0x18)
     uint32_t off_task_state         = 0; // task_impl -> state byte (0x60)
@@ -487,6 +509,17 @@ struct ResolvedSigs {
     uint8_t  near_mp_transfer_dtor       = 0;
     uint8_t  near_mp_steam_send_pkt      = 0;
     uint8_t  near_locked_remove_ptr      = 0;
+    uint8_t  near_effect_execute         = 0;
+    uint8_t  near_effect_list_exec       = 0;
+    uint8_t  near_build_var_name         = 0;
+    uint8_t  near_is_in_array_trig       = 0;
+    uint8_t  near_cgui_cleanup           = 0;
+    uint8_t  near_equip_is_all_zero      = 0;
+    uint8_t  near_equip_get_amount       = 0;
+    uint8_t  near_order_get_root         = 0;
+    uint8_t  near_order_get_parent       = 0;
+    uint8_t  near_order_find_owner       = 0;
+    uint8_t  near_accum_subunit_stats    = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;

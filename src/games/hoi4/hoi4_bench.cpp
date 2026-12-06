@@ -269,7 +269,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(mp.timeout_retransmits),
             static_cast<unsigned long long>(mp.backpressure_pauses),
             static_cast<unsigned long long>(mp.steam_packets_sent));
-    fprintf(fp, "SimAccel  : mod=%d arr8=%u varmap=%d/%d/%d sift=%d+%d air=%d sparse=%d leaf=%u frustum=%d script=%d trade=%d gauss=%u sup=%u w6=%u w7=%u w9=%u w10=%u w11=%u w12=%u w14=%u w15=%u w16_17=%u erms=%u w18_19=%u stubs=%u w20=%u w22=%u w23=%u w25=%u w26=%u w27=%u resets=%llu (0-atomic)\n",
+    fprintf(fp, "SimAccel  : mod=%d arr8=%u varmap=%d/%d/%d sift=%d+%d air=%d sparse=%d leaf=%u frustum=%d script=%d trade=%d gauss=%u sup=%u w6=%u w7=%u w9=%u w10=%u w11=%u w12=%u w14=%u w15=%u w16_17=%u erms=%u w18_19=%u stubs=%u w20=%u w22=%u w23=%u w25=%u w26=%u w27=%u late=%u gui_null_rescued=%llu resets=%llu (0-atomic)\n",
             sim.mod_get_hooked ? 1 : 0,
             sim.array_insert_hooked,
             sim.varmap_find_hooked ? 1 : 0,
@@ -303,6 +303,8 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             sim.wave25_hooked,
             sim.wave26_hooked,
             sim.wave27_hooked,
+            sim.late_game_hooked,
+            static_cast<unsigned long long>(sim.cgui_null_rescued),
             static_cast<unsigned long long>(sim.lifecycle_world_resets));
     fprintf(fp, "JIT/Par   : formula_jit=%d (compiled=%llu) | bool_trig_jit=%u (compiled=%llu) | par_render_sort=%d | peace_area_saved=%llu\n",
             sim.formula_jit_hooked ? 1 : 0,

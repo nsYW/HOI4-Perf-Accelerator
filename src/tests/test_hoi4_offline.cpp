@@ -887,6 +887,41 @@ int main(int argc, char** argv) {
         check_near("find_hash_str", cold.near_find_hash_str[i]);
     }
 
+    // v1.1.0 0-RVA Effect Script Engine, Array/Variable Fast-Path, Dynamic @TAG/@STATE Prefix,
+    // COrder Lock-Free Root/Parent + SSE2 FindOwner, SSE2 AccumulateSubUnitStats, Land A* ERMS,
+    // Equipment Pools & CGui Null-Crash Shield
+    check_nz("rva_effect_execute", cold.rva_effect_execute);
+    check_nz("rva_effect_check_scope", cold.rva_effect_check_scope);
+    check_nz("rva_effect_log_slot", cold.rva_effect_log_slot);
+    check_nz("rva_effect_list_exec", cold.rva_effect_list_exec);
+    check_nz("rva_build_var_name", cold.rva_build_var_name);
+    check_nz("rva_resolve_varmap", cold.rva_resolve_varmap);
+    check_nz("rva_is_in_array_trig", cold.rva_is_in_array_trig);
+    check_nz("rva_cgui_cleanup", cold.rva_cgui_cleanup);
+    check_nz("rva_cgui_post_cleanup", cold.rva_cgui_post_cleanup);
+    check_nz("rva_equip_is_all_zero", cold.rva_equip_is_all_zero);
+    check_nz("rva_equip_get_amount", cold.rva_equip_get_amount);
+    check_nz("rva_country_tag_mgr", cold.rva_country_tag_mgr);
+    check_nz("rva_order_get_root", cold.rva_order_get_root);
+    check_nz("rva_order_get_parent", cold.rva_order_get_parent);
+    check_nz("rva_order_update_cache", cold.rva_order_update_cache);
+    check_nz("rva_rwlock_wlock", cold.rva_rwlock_wlock);
+    check_nz("rva_rwlock_wunlock", cold.rva_rwlock_wunlock);
+    check_nz("rva_order_find_owner", cold.rva_order_find_owner);
+    check_nz("rva_accum_subunit_stats", cold.rva_accum_subunit_stats);
+    check_nz("rva_land_astar_zero_loop", cold.rva_land_astar_zero_loop);
+    check_near("effect_execute", cold.near_effect_execute);
+    check_near("effect_list_exec", cold.near_effect_list_exec);
+    check_near("build_var_name", cold.near_build_var_name);
+    check_near("is_in_array_trig", cold.near_is_in_array_trig);
+    check_near("cgui_cleanup", cold.near_cgui_cleanup);
+    check_near("equip_is_all_zero", cold.near_equip_is_all_zero);
+    check_near("equip_get_amount", cold.near_equip_get_amount);
+    check_near("order_get_root", cold.near_order_get_root);
+    check_near("order_get_parent", cold.near_order_get_parent);
+    check_near("order_find_owner", cold.near_order_find_owner);
+    check_near("accum_subunit_stats", cold.near_accum_subunit_stats);
+
     if (failures > 0) {
         printf("[FAIL] %d Wave 0-7 semantic checks failed!\n", failures);
         return 4;
@@ -1179,6 +1214,37 @@ int main(int argc, char** argv) {
         warm.rva_locked_rem_unlock != cold.rva_locked_rem_unlock ||
         warm.rva_locked_rem_mtx != cold.rva_locked_rem_mtx ||
         warm.near_locked_remove_ptr != cold.near_locked_remove_ptr ||
+        warm.rva_effect_execute != cold.rva_effect_execute ||
+        warm.rva_effect_check_scope != cold.rva_effect_check_scope ||
+        warm.rva_effect_log_slot != cold.rva_effect_log_slot ||
+        warm.rva_effect_list_exec != cold.rva_effect_list_exec ||
+        warm.rva_build_var_name != cold.rva_build_var_name ||
+        warm.rva_resolve_varmap != cold.rva_resolve_varmap ||
+        warm.rva_is_in_array_trig != cold.rva_is_in_array_trig ||
+        warm.rva_cgui_cleanup != cold.rva_cgui_cleanup ||
+        warm.rva_cgui_post_cleanup != cold.rva_cgui_post_cleanup ||
+        warm.rva_equip_is_all_zero != cold.rva_equip_is_all_zero ||
+        warm.rva_equip_get_amount != cold.rva_equip_get_amount ||
+        warm.rva_country_tag_mgr != cold.rva_country_tag_mgr ||
+        warm.rva_order_get_root != cold.rva_order_get_root ||
+        warm.rva_order_get_parent != cold.rva_order_get_parent ||
+        warm.rva_order_update_cache != cold.rva_order_update_cache ||
+        warm.rva_rwlock_wlock != cold.rva_rwlock_wlock ||
+        warm.rva_rwlock_wunlock != cold.rva_rwlock_wunlock ||
+        warm.rva_order_find_owner != cold.rva_order_find_owner ||
+        warm.rva_accum_subunit_stats != cold.rva_accum_subunit_stats ||
+        warm.rva_land_astar_zero_loop != cold.rva_land_astar_zero_loop ||
+        warm.near_effect_execute != cold.near_effect_execute ||
+        warm.near_effect_list_exec != cold.near_effect_list_exec ||
+        warm.near_build_var_name != cold.near_build_var_name ||
+        warm.near_is_in_array_trig != cold.near_is_in_array_trig ||
+        warm.near_cgui_cleanup != cold.near_cgui_cleanup ||
+        warm.near_equip_is_all_zero != cold.near_equip_is_all_zero ||
+        warm.near_equip_get_amount != cold.near_equip_get_amount ||
+        warm.near_order_get_root != cold.near_order_get_root ||
+        warm.near_order_get_parent != cold.near_order_get_parent ||
+        warm.near_order_find_owner != cold.near_order_find_owner ||
+        warm.near_accum_subunit_stats != cold.near_accum_subunit_stats ||
         !warm.struct_layout_ok ||
         warm.rva_gauss_a_ptr != cold.rva_gauss_a_ptr ||
         warm.rva_score_day_ptr != cold.rva_score_day_ptr ||
@@ -1355,7 +1421,23 @@ int main(int argc, char** argv) {
            cold.rva_get_or_load_shader, cold.near_get_or_load_shader,
            cold.rva_open_texture_file, cold.near_open_texture_file, cold.rva_msvc_str_dtor,
            cold.struct_offsets_resolved);
-    printf("[ALL PASS] HOI4 Wave 0..30 ALL %u 0-RVA hooks + 3 ERMS patches + 3 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus verified!\n",
-           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
+    printf("[INFO] v1.1.0 0-RVA: eff_exec=0x%08X(%u,sc=0x%08X,log=0x%08X) eff_list=0x%08X(%u) bvar=0x%08X(%u,rvm=0x%08X,ctag=0x%08X) in_arr=0x%08X(%u) cgui=0x%08X(%u,post=0x%08X) eq_zero=0x%08X(%u) eq_amt=0x%08X(%u)\n",
+           cold.rva_effect_execute, cold.near_effect_execute, cold.rva_effect_check_scope, cold.rva_effect_log_slot,
+           cold.rva_effect_list_exec, cold.near_effect_list_exec,
+           cold.rva_build_var_name, cold.near_build_var_name, cold.rva_resolve_varmap, cold.rva_country_tag_mgr,
+           cold.rva_is_in_array_trig, cold.near_is_in_array_trig,
+           cold.rva_cgui_cleanup, cold.near_cgui_cleanup, cold.rva_cgui_post_cleanup,
+           cold.rva_equip_is_all_zero, cold.near_equip_is_all_zero,
+           cold.rva_equip_get_amount, cold.near_equip_get_amount);
+    printf("[INFO] v1.1.0 Late-Game 0-RVA: ord_root=0x%08X(%u) ord_par=0x%08X(%u,upd=0x%08X,wl=0x%08X,wu=0x%08X) ord_own=0x%08X(%u) sub_stats=0x%08X(%u) land_erms=0x%08X\n",
+           cold.rva_order_get_root, cold.near_order_get_root,
+           cold.rva_order_get_parent, cold.near_order_get_parent,
+           cold.rva_order_update_cache, cold.rva_rwlock_wlock, cold.rva_rwlock_wunlock,
+           cold.rva_order_find_owner, cold.near_order_find_owner,
+           cold.rva_accum_subunit_stats, cold.near_accum_subunit_stats,
+           cold.rva_land_astar_zero_loop);
+    printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 3 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
+           HOI4_PERF_VERSION_STR,
+           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
     return 0;
 }

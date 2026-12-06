@@ -4,6 +4,7 @@
 #include <emmintrin.h>
 #include <intrin.h>
 #include "hoi4_sim_accel.h"
+#include "hoi4_late_accel.h"
 #include "hoi4_save_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
@@ -17,6 +18,7 @@
 #include "tls_verified_cache.h"
 #include "exact_fixed_math.h"
 #include "robin_hood_flat.h"
+#include "script_var_fast.h"
 #include "par_pool.h"
 #include "os_tune.h"
 #include "session_lifecycle.h"
@@ -211,16 +213,14 @@ __forceinline bool FastMemEq(const char* a, const char* b, size_t len) noexcept 
     return algo::SwarStrEq(a, b, len);
 }
 
-__forceinline uint8_t* VarMapProbeInline(const RobinHoodMap* map, const char* key_ptr, uint64_t key_len64) noexcept {
-    const int32_t hash_len = static_cast<int32_t>(key_len64);
-    const uint32_t h = (hash_len > 0) ? Fnv1a32Exact(key_ptr, hash_len) : 0x811c9dc5u;
-
+__forceinline uint8_t* VarMapProbeWithHash(
+    const RobinHoodMap* map, const char* key_ptr, uint64_t key_len64, uint32_t h) noexcept {
     const int64_t mask = static_cast<int64_t>(map->mask);
     const int64_t idx  = mask & static_cast<int64_t>(static_cast<int32_t>(h));
     uint8_t* b = map->buckets + idx * 0x30;
 
-    uint8_t psl = 1;
-    if (b[4] >= psl) {
+    uint32_t psl = 1u;
+    if (static_cast<uint32_t>(b[4]) >= psl) {
         do {
             const uint64_t blen = *reinterpret_cast<const uint64_t*>(b + 0x18);
             if (blen == key_len64) {
@@ -235,9 +235,15 @@ __forceinline uint8_t* VarMapProbeInline(const RobinHoodMap* map, const char* ke
             }
             b += 0x30;
             ++psl;
-        } while (psl <= b[4]);
+        } while (psl <= static_cast<uint32_t>(b[4]));
     }
     return nullptr;
+}
+
+__forceinline uint8_t* VarMapProbeInline(const RobinHoodMap* map, const char* key_ptr, uint64_t key_len64) noexcept {
+    const int32_t hash_len = static_cast<int32_t>(key_len64);
+    const uint32_t h = (hash_len > 0) ? Fnv1a32Exact(key_ptr, hash_len) : 0x811c9dc5u;
+    return VarMapProbeWithHash(map, key_ptr, key_len64, h);
 }
 
 uint8_t** __fastcall DetourVarMapFind(const RobinHoodMap* map, uint8_t** out_it, const StringViewArg* key) noexcept {
@@ -891,7 +897,24 @@ FnScriptValFormulaEval g_sv_formula_eval      = nullptr;
 bool g_script_val_hooked = false;
 
 using FnGetTempVarMap = const uint8_t*(__fastcall*)();
-FnGetTempVarMap g_get_temp_varmap = nullptr;
+using FnResolveVarMap = const uint8_t*(__fastcall*)(
+    const uint8_t* sv, void* scope_ctx, int32_t* out_a, int32_t* out_b,
+    void* p1, void* p2, void* p3, void* p4, void* p5, void* p6);
+FnGetTempVarMap g_get_temp_varmap     = nullptr;
+FnResolveVarMap g_fn_resolve_varmap   = nullptr;
+const uint32_t* g_hoi4_tls_index_slot = nullptr;
+
+// Fast TLS check for temp CVariableMap (inlines GetTempVarMap 0x597B90 when initialized!).
+__forceinline const uint8_t* GetTempVarMapFast() noexcept {
+    if (g_hoi4_tls_index_slot != nullptr) {
+        const uint8_t* const tls_base =
+            reinterpret_cast<const uint8_t* const*>(__readgsqword(0x58))[*g_hoi4_tls_index_slot];
+        if (tls_base && tls_base[0x20E8] != 0u) {
+            return tls_base + 0x30;
+        }
+    }
+    return g_get_temp_varmap ? g_get_temp_varmap() : nullptr;
+}
 
 int64_t* __fastcall DetourScriptValEval(
     const uint8_t* sv, int64_t* out, void* a3, void* a4, uint8_t a5) noexcept {
@@ -910,33 +933,115 @@ int64_t* __fastcall DetourScriptValEval(
                 return g_sv_formula_eval(formula, out, a3);
             }
         }
-        // Zero-malloc fastpath for temp_variable (sv[0x0E]!=0) and unscoped temp-var hit
-        // (sv[0x64]==0 && sv[0x0A]==0) when there is no dynamic ^index suffix (sv[0x90]==0 && !a4 && sv[0xA0]==0)!
-        // Eliminates 233M std::string heap copies inside ExpandVarName (0x0058DB20) + double VarMap lookup!
-        if (g_get_temp_varmap != nullptr &&
+        // Zero-malloc fastpath for ALL simple variables, @TAG/@STATE/@NUMBER dynamic-prefix
+        // variables, and ^num/^i array reads across Temp, Country, State, Global, and Character scopes!
+        if (a5 == 0u && sv[0x0A] == 0u &&
+            *reinterpret_cast<const uint64_t*>(sv + 0x48) == 0ULL &&
             *reinterpret_cast<const uint32_t*>(sv + 0x34) == 0x4C17u &&
-            *reinterpret_cast<const uint32_t*>(sv + 0x38) == 0x4C17u &&
-            *reinterpret_cast<const uint64_t*>(sv + 0x90) == 0ULL &&
-            a4 == nullptr &&
-            *reinterpret_cast<const uint64_t*>(sv + 0xA0) == 0ULL) {
-            const uint64_t nlen = *reinterpret_cast<const uint64_t*>(sv + 0x80);
-            if (nlen != 0ULL) {
-                const bool is_temp_only = (sv[0x0E] != 0);
-                const bool check_temp   = is_temp_only || (*reinterpret_cast<const int32_t*>(sv + 0x64) == 0 && sv[0x0A] == 0);
-                if (check_temp) {
-                    const uint64_t ncap = *reinterpret_cast<const uint64_t*>(sv + 0x88);
-                    const char* nptr = (ncap > 0xFu)
+            *reinterpret_cast<const uint32_t*>(sv + 0x38) == 0x4C17u) {
+            const uint64_t base_len = *reinterpret_cast<const uint64_t*>(sv + 0x80);
+            if (base_len != 0ULL && base_len <= 108ULL) {
+                const bool is_temp_only = (sv[0x0E] != 0u);
+                const bool check_temp   = is_temp_only || (*reinterpret_cast<const int32_t*>(sv + 0x64) == 0);
+                const bool can_scope    = (!is_temp_only && g_fn_resolve_varmap != nullptr);
+                if (check_temp || can_scope) {
+                    const uint64_t base_cap = *reinterpret_cast<const uint64_t*>(sv + 0x88);
+                    const char* const base_ptr = (base_cap > 0xFu)
                         ? *reinterpret_cast<const char* const*>(sv + 0x70)
                         : reinterpret_cast<const char*>(sv + 0x70);
-                    const uint8_t* tmap = g_get_temp_varmap();
-                    const uint8_t* hit = VarMapProbeInline(reinterpret_cast<const RobinHoodMap*>(tmap + 0x10), nptr, nlen);
-                    if (hit != nullptr) {
-                        *out = *reinterpret_cast<const int64_t*>(hit + 0x28);
-                        return out;
+                    const uint8_t* const prefix_sv = *reinterpret_cast<const uint8_t* const*>(sv + 0x90);
+                    const uint8_t* const idx_sv = a4
+                        ? reinterpret_cast<const uint8_t*>(a4)
+                        : *reinterpret_cast<const uint8_t* const*>(sv + 0xA0);
+
+                    char name_buf[160];
+                    const char* nptr = base_ptr;
+                    uint64_t    nlen = base_len;
+                    bool name_ok = true;
+                    if (prefix_sv != nullptr || idx_sv != nullptr) {
+                        size_t pos = static_cast<size_t>(base_len);
+                        std::memcpy(name_buf, base_ptr, pos);
+                        if (prefix_sv != nullptr) {
+                            size_t pfx_len = 0u;
+                            if (!TryFormatDynamicVarPrefix(prefix_sv, a3, name_buf + pos, sizeof(name_buf) - pos - 24u, pfx_len)) {
+                                name_ok = false;
+                            } else {
+                                pos += pfx_len;
+                            }
+                        }
+                        if (name_ok && idx_sv != nullptr) {
+                            name_buf[pos++] = '^';
+                            if (idx_sv[0x98] != 0u) {
+                                name_buf[pos++] = 'n';
+                                name_buf[pos++] = 'u';
+                                name_buf[pos++] = 'm';
+                            } else {
+                                int64_t idx_fp = 0LL;
+                                if (idx_sv[9] != 0u) {
+                                    idx_fp = *reinterpret_cast<const int64_t*>(idx_sv + 0x40);
+                                } else {
+                                    DetourScriptValEval(idx_sv, &idx_fp, a3, nullptr, 0u);
+                                }
+                                pos += algo::FormatInt32Decimal(name_buf + pos, static_cast<int32_t>(idx_fp / 100000LL));
+                            }
+                        }
+                        nptr = name_buf;
+                        nlen = static_cast<uint64_t>(pos);
                     }
-                    if (is_temp_only) {
-                        *out = 0LL;
-                        return out;
+
+                    if (name_ok) {
+                        uint32_t hash_val = 0u;
+                        bool has_hash = false;
+                        bool temp_ok = true;
+                        if (check_temp) {
+                            const uint8_t* const tmap = GetTempVarMapFast();
+                            if (tmap == nullptr) {
+                                temp_ok = false; // never silently skip temp vars when tmap unavailable!
+                            } else {
+                                if (*reinterpret_cast<const int32_t*>(tmap + 0x20) > 0) {
+                                    hash_val = Fnv1a32Exact(nptr, static_cast<int32_t>(nlen));
+                                    has_hash = true;
+                                    const uint8_t* const hit = VarMapProbeWithHash(
+                                        reinterpret_cast<const RobinHoodMap*>(tmap + 0x10), nptr, nlen, hash_val);
+                                    if (hit != nullptr) {
+                                        *out = *reinterpret_cast<const int64_t*>(hit + 0x28);
+                                        return out;
+                                    }
+                                }
+                                if (is_temp_only) {
+                                    *out = 0LL;
+                                    return out;
+                                }
+                            }
+                        }
+
+                        if (temp_ok && can_scope) {
+                            int32_t out_a = 0, out_b = 0;
+                            uint64_t p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0;
+                            const uint8_t* const vm = g_fn_resolve_varmap(
+                                sv, a3, &out_a, &out_b, &p1, &p2, &p3, &p4, &p5, &p6);
+                            if (vm == nullptr) {
+                                *out = 0LL;
+                                return out;
+                            }
+                            const uint8_t* const dyn_map = *reinterpret_cast<const uint8_t* const*>(vm + 0x30);
+                            // Disassembly-verified (hoi4+0x0058D693): vanilla probes dyn_map with [sv+0x70] base_ptr/base_len.
+                            if (algo::MsvcUnorderedMapFindFnv1a(dyn_map, base_ptr, base_len) == nullptr) {
+                                if (*reinterpret_cast<const int32_t*>(vm + 0x20) > 0) {
+                                    if (!has_hash) {
+                                        hash_val = Fnv1a32Exact(nptr, static_cast<int32_t>(nlen));
+                                    }
+                                    const uint8_t* const hit = VarMapProbeWithHash(
+                                        reinterpret_cast<const RobinHoodMap*>(vm + 0x10), nptr, nlen, hash_val);
+                                    if (hit != nullptr) {
+                                        *out = *reinterpret_cast<const int64_t*>(hit + 0x28);
+                                        return out;
+                                    }
+                                }
+                                *out = 0LL;
+                                return out;
+                            }
+                        }
                     }
                 }
             }
@@ -7967,7 +8072,6 @@ FnScopeSetCtryW25   g_fn_scope_set_ctry_w25    = nullptr;
 FnScopeDtorW25      g_fn_scope_dtor_w25        = nullptr;
 const uint8_t*      g_prof_enabled_slot        = nullptr;
 const uint8_t*      g_trig_log_slot            = nullptr;
-const uint32_t*     g_hoi4_tls_index_slot      = nullptr;
 const uint8_t*      g_decision_nochecks_slot   = nullptr;
 uint32_t            g_wave25_hooked            = 0;
 
@@ -8536,18 +8640,9 @@ void __fastcall DetourUpdate2DTreeTransform(uint8_t* root,
     }
 }
 
-// Helper: SSE2 2x64-bit unaligned pointer linear scan (returns index or count if absent).
+// Helper: SSE2 2x64-bit unaligned pointer linear scan (delegated to algo_core::script_var_fast.h).
 __forceinline int32_t FindPtrSse2(void* const* data, int32_t count, void* needle) noexcept {
-    int32_t i = 0;
-    const __m128i v_needle = _mm_set1_epi64x(static_cast<long long>(reinterpret_cast<uintptr_t>(needle)));
-    for (; i + 2 <= count; i += 2) {
-        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-        const int mask = _mm_movemask_epi8(_mm_cmpeq_epi32(v, v_needle));
-        if ((mask & 0x00FF) == 0x00FF) return i;
-        if ((mask & 0xFF00) == 0xFF00) return i + 1;
-    }
-    if (i < count && data[i] == needle) return i;
-    return count;
+    return algo::SimdFindPtr64_SSE2(data, count, needle);
 }
 
 // W27A-1: CPdxArray<void*>::RemoveAll (0x001D23A0) — SSE2 fast-reject + single-pass compaction
@@ -9037,6 +9132,39 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
+    // Pre-publish all helper slots & LateAccelContext BEFORE HOI4_ScriptVal_Eval goes live
+    // (prevents any init-order race with active worker threads calling DetourScriptValEval!).
+    if (s.rva_get_temp_varmap) {
+        g_get_temp_varmap = reinterpret_cast<FnGetTempVarMap>(host_base + s.rva_get_temp_varmap);
+    }
+    if (s.rva_resolve_varmap) {
+        g_fn_resolve_varmap = reinterpret_cast<FnResolveVarMap>(host_base + s.rva_resolve_varmap);
+    }
+    if (s.rva_hoi4_tls_index) {
+        g_hoi4_tls_index_slot = reinterpret_cast<const uint32_t*>(host_base + s.rva_hoi4_tls_index);
+    }
+    if (s.rva_hoi4_op_new) {
+        g_hoi4_op_new = reinterpret_cast<FnHoi4OpNew>(host_base + s.rva_hoi4_op_new);
+    }
+    if (s.rva_prof_enabled_flag) {
+        g_prof_enabled_slot = reinterpret_cast<const uint8_t*>(host_base + s.rva_prof_enabled_flag);
+    }
+    {
+        LateAccelContext pre_lctx{};
+        pre_lctx.eval_sv_fn        = s.rva_script_val_eval
+            ? reinterpret_cast<LateAccelContext::FnScriptValEval>(host_base + s.rva_script_val_eval)
+            : nullptr;
+        pre_lctx.get_temp_vm_fn    = g_get_temp_varmap;
+        pre_lctx.resolve_vm_fn     = g_fn_resolve_varmap;
+        pre_lctx.op_new_fn         = g_hoi4_op_new;
+        pre_lctx.tls_index_slot    = g_hoi4_tls_index_slot;
+        pre_lctx.prof_enabled_slot = g_prof_enabled_slot;
+        pre_lctx.gamestate_slot    = g_gamestate_slot;
+        pre_lctx.off_gs_tag_to_idx = g_off_gs_tag_to_idx;
+        pre_lctx.off_gs_countries  = g_off_gs_countries;
+        PrepareLateAccelContext(host_base, pre_lctx);
+    }
+
     // CScriptedValue::Evaluate constant-literal + formula 0-push fastpath (#1 Spike-Self!)
     if (cfg.script_const_fastpath && s.rva_script_val_eval && s.near_script_val_eval >= 5) {
         if (s.rva_sv_formula_eval) {
@@ -9044,14 +9172,12 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
         const uintptr_t addr = host_base + s.rva_script_val_eval;
         const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
-        void* orig = nullptr;
         if (eng::patch::InstallInlineAuto("HOI4_ScriptVal_Eval",
                                           addr,
                                           s.near_script_val_eval,
                                           abs_len ? abs_len : 14,
                                           reinterpret_cast<void*>(&DetourScriptValEval),
-                                          &orig)) {
-            g_orig_script_val_eval = reinterpret_cast<FnScriptValEval>(orig);
+                                          reinterpret_cast<void**>(&g_orig_script_val_eval))) {
             g_script_val_hooked = true;
             any = true;
         }
@@ -10656,10 +10782,43 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
+    // v1.1.0 modular late-game accelerator (hoi4_late_accel.cpp) — independent of Wave 27 flag!
+    // Dynamic @TAG/@STATE/@NUMBER prefix zero-alloc, Effect Engine, Array/Variable Fast-Path,
+    // COrder ABA-immune SeqLock GetRootGroup/GetParentGroup + SSE2 FindOwnerOf, SSE2 AccumulateSubUnitStats,
+    // EquipPool SSE2, Land A* ERMS, and CGui::CleanupDeletedGuiObjects Null-Crash Shield.
+    {
+        if (!g_fn_sv_guard_ctor_w25 && s.rva_sv_guard_ctor) {
+            g_fn_sv_guard_ctor_w25 = reinterpret_cast<FnSvGuardCtorW25>(host_base + s.rva_sv_guard_ctor);
+        }
+        if (!g_fn_sv_guard_dtor_w25 && s.rva_sv_guard_dtor) {
+            g_fn_sv_guard_dtor_w25 = reinterpret_cast<FnSvGuardDtorW25>(host_base + s.rva_sv_guard_dtor);
+        }
+        LateAccelContext lctx{};
+        lctx.eval_sv_fn        = g_script_val_hooked
+            ? &DetourScriptValEval
+            : (s.rva_script_val_eval
+                ? reinterpret_cast<LateAccelContext::FnScriptValEval>(host_base + s.rva_script_val_eval)
+                : nullptr);
+        lctx.get_temp_vm_fn    = g_get_temp_varmap;
+        lctx.resolve_vm_fn     = g_fn_resolve_varmap;
+        lctx.op_new_fn         = g_hoi4_op_new;
+        lctx.sv_guard_ctor_fn  = g_orig_sv_guard_ctor_w26 ? g_orig_sv_guard_ctor_w26 : g_fn_sv_guard_ctor_w25;
+        lctx.sv_guard_dtor_fn  = g_orig_sv_guard_dtor_w26 ? g_orig_sv_guard_dtor_w26 : g_fn_sv_guard_dtor_w25;
+        lctx.tls_index_slot    = g_hoi4_tls_index_slot;
+        lctx.prof_enabled_slot = g_prof_enabled_slot;
+        lctx.gamestate_slot    = g_gamestate_slot;
+        lctx.off_gs_tag_to_idx = g_off_gs_tag_to_idx;
+        lctx.off_gs_countries  = g_off_gs_countries;
+        if (InitLateAccel(host_base, lctx)) {
+            any = true;
+        }
+    }
+
     return any;
 }
 
 SimAccelStats GetSimAccelStats() {
+    const LateAccelStats late_st = GetLateAccelStats();
     SimAccelStats st{};
     st.mod_get_hooked      = g_mod_hooked;
     st.varmap_find_hooked  = g_varmap_hooked;
@@ -10691,7 +10850,7 @@ SimAccelStats GetSimAccelStats() {
     st.wave15_hooked       = g_wave15_hooked;
     st.peace_area_rebuilds_saved = g_peace_area_rebuilds_saved;
     st.wave16_17_hooked    = g_wave16_17_hooked;
-    st.erms_patches        = g_erms_patches;
+    st.erms_patches        = g_erms_patches + late_st.erms_patches;
     st.wave18_19_hooked    = g_wave18_19_hooked;
     st.wx_micro_stubs      = g_wx_micro_stubs;
     st.wave20_hooked       = g_wave20_hooked;
@@ -10700,6 +10859,8 @@ SimAccelStats GetSimAccelStats() {
     st.wave25_hooked       = g_wave25_hooked;
     st.wave26_hooked       = g_wave26_hooked;
     st.wave27_hooked       = g_wave27_hooked;
+    st.late_game_hooked    = late_st.hooks_installed;
+    st.cgui_null_rescued   = late_st.cgui_null_rescued;
     st.lifecycle_world_resets = g_lifecycle_world_resets.load(std::memory_order_relaxed);
     return st;
 }
@@ -13315,7 +13476,7 @@ bool RunSimAccelUnitTests() {
         alignas(64) uint8_t vm_buckets[16 * 0x30]{};
         alignas(16) uint8_t fake_vmap[0x40]{};
         auto* rm = reinterpret_cast<RobinHoodMap*>(fake_vmap + 0x10);
-        rm->buckets = vm_buckets; rm->mask = 7; rm->max_psl = 1;
+        rm->buckets = vm_buckets; rm->pad10 = 1u; rm->mask = 7; rm->max_psl = 1;
         const char* kname = "GER_industrial_mobilization_var_2026";
         const uint64_t klen = std::strlen(kname);
         const uint32_t kh = Fnv1a32Exact(kname, static_cast<int32_t>(klen));
@@ -14092,6 +14253,10 @@ bool RunSimAccelUnitTests() {
         }
     }
     printf("[PASS] Wave 27+28 unit tests (SSE2 RemovePtrArr, 64-bit FindSortedEntry12, Inlined AnyCtryRelState2, Iterative 2DTree, SessionLifecycleBus, JIT Stack/Meta/LIFO Guard)\n");
+
+    if (!RunLateAccelUnitTests()) {
+        return false;
+    }
     return true;
 }
 

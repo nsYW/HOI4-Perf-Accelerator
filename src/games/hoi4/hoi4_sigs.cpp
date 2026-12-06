@@ -16,13 +16,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 30u;
-constexpr uint32_t kRvaSlotCount = 316u;
+constexpr uint32_t kCacheVersion = 32u;
+constexpr uint32_t kRvaSlotCount = 336u;
 constexpr uint32_t kOffSlotCount = 6u;
-constexpr uint32_t kExtraBytes   = 184u;
+constexpr uint32_t kExtraBytes   = 192u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_mp_and_locked_rem_v30_20261206";
+    static constexpr char kTag[] = "hoi4_late_game_v32_20261206";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4551,6 +4551,26 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_locked_rem_lock);
     rvas.push_back(s.rva_locked_rem_unlock);
     rvas.push_back(s.rva_locked_rem_mtx);
+    rvas.push_back(s.rva_effect_execute);
+    rvas.push_back(s.rva_effect_check_scope);
+    rvas.push_back(s.rva_effect_log_slot);
+    rvas.push_back(s.rva_effect_list_exec);
+    rvas.push_back(s.rva_build_var_name);
+    rvas.push_back(s.rva_resolve_varmap);
+    rvas.push_back(s.rva_is_in_array_trig);
+    rvas.push_back(s.rva_cgui_cleanup);
+    rvas.push_back(s.rva_cgui_post_cleanup);
+    rvas.push_back(s.rva_equip_is_all_zero);
+    rvas.push_back(s.rva_equip_get_amount);
+    rvas.push_back(s.rva_country_tag_mgr);
+    rvas.push_back(s.rva_order_get_root);
+    rvas.push_back(s.rva_order_get_parent);
+    rvas.push_back(s.rva_order_update_cache);
+    rvas.push_back(s.rva_rwlock_wlock);
+    rvas.push_back(s.rva_rwlock_wunlock);
+    rvas.push_back(s.rva_order_find_owner);
+    rvas.push_back(s.rva_accum_subunit_stats);
+    rvas.push_back(s.rva_land_astar_zero_loop);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4715,6 +4735,17 @@ void PackToVectors(const ResolvedSigs& s,
     extra[175] = s.near_mp_transfer_dtor;
     extra[176] = s.near_mp_steam_send_pkt;
     extra[177] = s.near_locked_remove_ptr;
+    extra[178] = s.near_effect_execute;
+    extra[179] = s.near_effect_list_exec;
+    extra[180] = s.near_build_var_name;
+    extra[181] = s.near_is_in_array_trig;
+    extra[182] = s.near_cgui_cleanup;
+    extra[183] = s.near_equip_is_all_zero;
+    extra[184] = s.near_equip_get_amount;
+    extra[185] = s.near_order_get_root;
+    extra[186] = s.near_order_get_parent;
+    extra[187] = s.near_order_find_owner;
+    extra[188] = s.near_accum_subunit_stats;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5015,6 +5046,26 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_locked_rem_lock        = rvas[313];
     s.rva_locked_rem_unlock      = rvas[314];
     s.rva_locked_rem_mtx         = rvas[315];
+    s.rva_effect_execute         = rvas[316];
+    s.rva_effect_check_scope     = rvas[317];
+    s.rva_effect_log_slot        = rvas[318];
+    s.rva_effect_list_exec       = rvas[319];
+    s.rva_build_var_name         = rvas[320];
+    s.rva_resolve_varmap         = rvas[321];
+    s.rva_is_in_array_trig       = rvas[322];
+    s.rva_cgui_cleanup           = rvas[323];
+    s.rva_cgui_post_cleanup      = rvas[324];
+    s.rva_equip_is_all_zero      = rvas[325];
+    s.rva_equip_get_amount       = rvas[326];
+    s.rva_country_tag_mgr        = rvas[327];
+    s.rva_order_get_root         = rvas[328];
+    s.rva_order_get_parent       = rvas[329];
+    s.rva_order_update_cache     = rvas[330];
+    s.rva_rwlock_wlock           = rvas[331];
+    s.rva_rwlock_wunlock         = rvas[332];
+    s.rva_order_find_owner       = rvas[333];
+    s.rva_accum_subunit_stats    = rvas[334];
+    s.rva_land_astar_zero_loop   = rvas[335];
 
     s.off_task_impl          = offs[0];
     s.off_task_state         = offs[1];
@@ -5178,6 +5229,17 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_mp_transfer_dtor       = extra[175];
     s.near_mp_steam_send_pkt      = extra[176];
     s.near_locked_remove_ptr      = extra[177];
+    s.near_effect_execute         = extra[178];
+    s.near_effect_list_exec       = extra[179];
+    s.near_build_var_name         = extra[180];
+    s.near_is_in_array_trig       = extra[181];
+    s.near_cgui_cleanup           = extra[182];
+    s.near_equip_is_all_zero      = extra[183];
+    s.near_equip_get_amount       = extra[184];
+    s.near_order_get_root         = extra[185];
+    s.near_order_get_parent       = extra[186];
+    s.near_order_find_owner       = extra[187];
+    s.near_accum_subunit_stats    = extra[188];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -5522,6 +5584,294 @@ void ResolveMpTransferTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
     out.rva_mp_post_command    = post_cmd;
 }
 
+// v1.1.0 100% 0-RVA semantic resolver: Effect Engine, BuildVariableName, IsInArrayTrigger,
+// Late-Game Equipment Pools, and CGui::CleanupDeletedGuiObjects Null-Crash Shield.
+void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
+    const uint8_t* t = pe.text.ptr;
+    const uint32_t tsz = pe.text.SpanSize();
+    const uint32_t tva = pe.text.va;
+    if (!t || tsz < 128u) return;
+
+    auto find_unique_seq = [&](const uint8_t* pat, size_t plen) -> uint32_t {
+        uint32_t found = 0u, hits = 0u;
+        for (uint32_t i = 0; i + plen <= tsz; ++i) {
+            if (t[i] == pat[0] && std::memcmp(t + i, pat, plen) == 0) {
+                found = tva + i;
+                if (++hits > 1u) return 0u;
+            }
+        }
+        return (hits == 1u) ? found : 0u;
+    };
+
+    auto find_seq_in = [](const uint8_t* buf, size_t bsz, const uint8_t* seq, size_t slen) -> int32_t {
+        if (!buf || bsz < slen) return -1;
+        for (size_t i = 0; i + slen <= bsz; ++i) {
+            if (buf[i] == seq[0] && std::memcmp(buf + i, seq, slen) == 0) return static_cast<int32_t>(i);
+        }
+        return -1;
+    };
+
+    auto decode_call_at = [&](uint32_t fn_rva, const uint8_t* fn_ptr, uint32_t fn_sz, int32_t seq_off, size_t seq_len) -> uint32_t {
+        if (seq_off < 0) return 0u;
+        const uint32_t call_off = static_cast<uint32_t>(seq_off) + static_cast<uint32_t>(seq_len) - 1u;
+        if (call_off + 5u > fn_sz) return 0u;
+        int32_t rel = 0;
+        std::memcpy(&rel, fn_ptr + call_off + 1u, 4u);
+        const int64_t dst = static_cast<int64_t>(fn_rva + call_off + 5u) + rel;
+        if (dst <= 0 || !pe.IsTextRva(static_cast<uint32_t>(dst), 5u)) return 0u;
+        return static_cast<uint32_t>(dst);
+    };
+
+    // 1. CEffect::Execute (0x00585F50) + CEffect::CheckScopeValid (0x00588D80) + g_effect_log_slot (0x03697C9B)
+    static constexpr uint8_t kPatEffectExec[] = {
+        0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48, 0x89, 0x70, 0x10,
+        0x55, 0x57, 0x41, 0x56, 0x48, 0x8D, 0xA8, 0x78, 0xFE, 0xFF, 0xFF,
+        0x48, 0x81, 0xEC, 0x70, 0x02, 0x00, 0x00, 0x0F, 0x29, 0x70
+    };
+    if (const uint32_t eff_fn = find_unique_seq(kPatEffectExec, sizeof(kPatEffectExec))) {
+        uint32_t eb = 0, ee = 0;
+        if (pe.LookupFunction(eff_fn, eb, ee) && eb == eff_fn && (ee - eb) >= 0x280u) {
+            const uint32_t esz = ee - eb;
+            const uint8_t* ep = pe.RvaToPtr(eb, esz);
+            // Inside CEffect::Execute: `mov rdx, rdi; mov rcx, rbx; call CheckScope; test al, al; je ...; mov r8b, 1; mov rdx, rdi; lea rcx, [rbp+0x28]; call sv_guard_ctor; nop; cmp byte [rip+rel32], 0`
+            static constexpr uint8_t kSeqEffScope[] = { 0x48, 0x8B, 0xD7, 0x48, 0x8B, 0xCB, 0xE8 };
+            static constexpr uint8_t kSeqEffGuard[] = { 0x41, 0xB0, 0x01, 0x48, 0x8B, 0xD7, 0x48, 0x8D, 0x4D, 0x28, 0xE8 };
+            const int32_t off_sc = find_seq_in(ep, esz, kSeqEffScope, sizeof(kSeqEffScope));
+            const int32_t off_gd = find_seq_in(ep, esz, kSeqEffGuard, sizeof(kSeqEffGuard));
+            const uint32_t fn_sc = decode_call_at(eb, ep, esz, off_sc, sizeof(kSeqEffScope));
+            const uint32_t fn_gd = decode_call_at(eb, ep, esz, off_gd, sizeof(kSeqEffGuard));
+            uint32_t eff_log = 0u;
+            if (off_gd >= 0) {
+                const uint32_t cmp_off = static_cast<uint32_t>(off_gd) + static_cast<uint32_t>(sizeof(kSeqEffGuard)) + 4u;
+                // Skip optional 1-byte nop (0x90) then check `80 3D <rel32> 00`
+                for (uint32_t d = 0u; d <= 2u; ++d) {
+                    const uint32_t p = cmp_off + d;
+                    if (p + 7u <= esz && ep[p] == 0x80u && ep[p + 1u] == 0x3Du && ep[p + 6u] == 0x00u) {
+                        int32_t rel = 0;
+                        std::memcpy(&rel, ep + p + 2u, 4u);
+                        const int64_t g = static_cast<int64_t>(eb + p + 7u) + rel;
+                        if (IsDataVirtualRva(pe, g, 1u)) {
+                            eff_log = static_cast<uint32_t>(g);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (fn_sc && fn_gd && fn_gd == out.rva_sv_guard_ctor && eff_log) {
+                out.rva_effect_execute     = eff_fn;
+                out.rva_effect_check_scope = fn_sc;
+                out.rva_effect_log_slot    = eff_log;
+            }
+        }
+    }
+
+    // 2. CScriptedEffectTemplate::v[13] sequential effect list executor (0x005866A0)
+    static constexpr uint8_t kPatEffList[] = {
+        0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18,
+        0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x63, 0x71, 0x14, 0x48,
+        0x8B, 0xEA, 0x48, 0x8B, 0xF9, 0x48, 0x85, 0xF6, 0x7E, 0x30,
+        0x48, 0x89, 0x5C, 0x24, 0x30, 0x33, 0xDB
+    };
+    out.rva_effect_list_exec = find_unique_seq(kPatEffList, sizeof(kPatEffList));
+
+    // 3. CScriptedValue::BuildVariableName (0x0058DB20) & ResolveVarMap (0x0058AB60) from rva_script_val_eval
+    if (out.rva_script_val_eval) {
+        uint32_t sb = 0, se = 0;
+        if (pe.LookupFunction(out.rva_script_val_eval, sb, se) && se > sb) {
+            const uint32_t ssz = se - sb;
+            const uint8_t* sp = pe.RvaToPtr(sb, ssz);
+            static constexpr uint8_t kSeqBuildVar[] = { 0x48, 0x8D, 0x54, 0x24, 0x78, 0x48, 0x8B, 0xCF, 0xE8 };
+            // Full 12-byte 10-arg ResolveVarMap callsite: lea r8, [rsp+0x50]; mov rdx, r13; mov rcx, rdi; call
+            static constexpr uint8_t kSeqResVm[]    = { 0x4C, 0x8D, 0x44, 0x24, 0x50, 0x49, 0x8B, 0xD5, 0x48, 0x8B, 0xCF, 0xE8 };
+            const uint32_t fn_bv = decode_call_at(sb, sp, ssz, find_seq_in(sp, ssz, kSeqBuildVar, sizeof(kSeqBuildVar)), sizeof(kSeqBuildVar));
+            const uint32_t fn_rv = decode_call_at(sb, sp, ssz, find_seq_in(sp, ssz, kSeqResVm, sizeof(kSeqResVm)), sizeof(kSeqResVm));
+            // Verify BuildVariableName contains literal "^num" imm32 (5E 6E 75 6D)
+            if (fn_bv) {
+                uint32_t bb = 0, be = 0;
+                if (pe.LookupFunction(fn_bv, bb, be) && bb == fn_bv && (be - bb) >= 0x300u) {
+                    static constexpr uint8_t kSeqNum[] = { 0x5E, 0x6E, 0x75, 0x6D };
+                    if (find_seq_in(pe.RvaToPtr(bb, be - bb), be - bb, kSeqNum, sizeof(kSeqNum)) >= 0) {
+                        out.rva_build_var_name = fn_bv;
+                    }
+                }
+            }
+            if (fn_rv) {
+                uint32_t rb = 0, re = 0;
+                if (pe.LookupFunction(fn_rv, rb, re) && rb == fn_rv && (re - rb) >= 0x80u) {
+                    out.rva_resolve_varmap = fn_rv;
+                }
+            }
+        }
+    }
+
+    // 4. CIsInArrayTrigger::v[22] (0x003F9880)
+    static constexpr uint8_t kPatIsInArr[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57,
+        0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00,
+        0x48, 0x8B, 0xEA, 0x48, 0x8B, 0xF1,
+        0x48, 0x81, 0xC1, 0x28, 0x01, 0x00, 0x00
+    };
+    out.rva_is_in_array_trig = find_unique_seq(kPatIsInArr, sizeof(kPatIsInArr));
+
+    // 5. CGui::CleanupDeletedGuiObjects (0x022C0160) + PostCleanup (0x022A2C10) — Null-Crash Shield
+    static constexpr uint8_t kPatCGuiHead[] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0x62, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9
+    };
+    static constexpr uint8_t kPatCGuiBody[] = {
+        0x48, 0x89, 0x7C, 0x24, 0x40, 0x33, 0xFF, 0x66, 0xC7, 0x81, 0x61, 0x01, 0x00, 0x00, 0x01, 0x00
+    };
+    {
+        uint32_t cg_fn = 0u, cg_hits = 0u;
+        for (uint32_t i = 0; i + 0x30u <= tsz; ++i) {
+            if (t[i] == 0x40u && std::memcmp(t + i, kPatCGuiHead, sizeof(kPatCGuiHead)) == 0 &&
+                std::memcmp(t + i + 0x16u, kPatCGuiBody, sizeof(kPatCGuiBody)) == 0) {
+                cg_fn = tva + i;
+                ++cg_hits;
+            }
+        }
+        if (cg_hits == 1u && cg_fn && pe.IsTextRva(cg_fn, 0x1E0u)) {
+            const uint32_t csz = 0x1E0u;
+            const uint8_t* cp = pe.RvaToPtr(cg_fn, csz);
+            static constexpr uint8_t kSeqPost[] = { 0x48, 0x8B, 0x8B, 0xB8, 0x00, 0x00, 0x00, 0xE8 };
+            const int32_t off_post = find_seq_in(cp, csz, kSeqPost, sizeof(kSeqPost));
+            const uint32_t fn_post = decode_call_at(cg_fn, cp, csz, off_post, sizeof(kSeqPost));
+            if (fn_post && off_post >= 0 && static_cast<uint32_t>(off_post) + 19u <= csz &&
+                cp[off_post + 12] == 0xC6u && cp[off_post + 13] == 0x83u &&
+                cp[off_post + 14] == 0x61u && cp[off_post + 15] == 0x01u) {
+                out.rva_cgui_cleanup      = cg_fn;
+                out.rva_cgui_post_cleanup = fn_post;
+            }
+        }
+    }
+
+    // 6. CEquipmentStockpile::IsAllZero (0x0109A290) & GetAmount (0x010980F0)
+    static constexpr uint8_t kPatEqZero[] = {
+        0x48, 0x63, 0x41, 0x14, 0x85, 0xC0, 0x7E, 0x1F,
+        0x4C, 0x8B, 0xC0, 0x33, 0xD2, 0x48, 0x8B, 0x41, 0x08,
+        0x48, 0x83, 0xC0, 0x08, 0x48, 0x83, 0x38, 0x00, 0x75, 0x0F,
+        0x48, 0xFF, 0xC2, 0x48, 0x83, 0xC0, 0x10, 0x49, 0x3B, 0xD0, 0x7C, 0xEE,
+        0xB0, 0x01, 0xC3
+    };
+    out.rva_equip_is_all_zero = find_unique_seq(kPatEqZero, sizeof(kPatEqZero));
+
+    static constexpr uint8_t kPatEqAmt[] = {
+        0x4D, 0x8B, 0x88, 0x38, 0x05, 0x00, 0x00,
+        0x41, 0x80, 0x79, 0x10, 0x00, 0x74, 0x2B,
+        0x48, 0x63, 0x41, 0x14, 0x45, 0x33, 0xC0, 0x85, 0xC0, 0x7E, 0x20,
+        0x4C, 0x8B, 0x59, 0x08, 0x4C, 0x8B, 0xD0, 0x49, 0x8B, 0xC3, 0x33, 0xC9,
+        0x4C, 0x39, 0x08, 0x74, 0x1A
+    };
+    out.rva_equip_get_amount = find_unique_seq(kPatEqAmt, sizeof(kPatEqAmt));
+
+    // 7. Global CCountryTagManager* (0x033E5708) from TagFromString (0x00C09690)
+    static constexpr uint8_t kPatTagFromStr[] = {
+        0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x30,
+        0x33, 0xDB, 0x48, 0x8B, 0xF9, 0x89, 0x19, 0x48,
+        0x8B, 0xF2, 0x48, 0x8B, 0x0D
+    };
+    if (const uint32_t tfs = find_unique_seq(kPatTagFromStr, sizeof(kPatTagFromStr))) {
+        uint32_t tb = 0, te = 0;
+        const uint8_t* tp = (pe.LookupFunction(tfs, tb, te) && tb == tfs && (te - tb) >= 0x20u)
+            ? pe.RvaToPtr(tfs, 32u)
+            : nullptr;
+        if (tp && tp[18] == 0x48u && tp[19] == 0x8Bu && tp[20] == 0x0Du &&
+            tp[25] == 0x48u && tp[26] == 0x85u && tp[27] == 0xC9u) {
+            int32_t rel = 0;
+            std::memcpy(&rel, tp + 21u, 4u);
+            const int64_t mgr = static_cast<int64_t>(tfs + 25u) + rel;
+            if (IsDataVirtualRva(pe, mgr, 8u)) {
+                out.rva_country_tag_mgr = static_cast<uint32_t>(mgr);
+            }
+        }
+    }
+
+    // 8. COrder::GetRootGroup (0x00C47060) + COrder::GetParentGroup (0x00C46A70) + RWLock/UpdateCache helpers
+    static constexpr uint8_t kPatOrderRoot[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,
+        0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x41, 0x56, 0x41, 0x57,
+        0x48, 0x83, 0xEC, 0x60, 0x48, 0x8B, 0xD9, 0x4C, 0x8D, 0x71, 0x10, 0x80
+    };
+    if (const uint32_t ogr = find_unique_seq(kPatOrderRoot, sizeof(kPatOrderRoot))) {
+        const uint8_t* op = pe.RvaToPtr(ogr, 0x50u);
+        // Verify exact layout: +0x28: call wlock; +0x30: call update_cache; +0x3E: call wunlock
+        if (op && op[0x28] == 0xE8u && op[0x30] == 0xE8u && op[0x3E] == 0xE8u) {
+            const uint32_t fn_wlock = decode_call_at(ogr, op, 0x50u, 0x28, 1u);
+            const uint32_t fn_upd   = decode_call_at(ogr, op, 0x50u, 0x30, 1u);
+            const uint32_t fn_wunl  = decode_call_at(ogr, op, 0x50u, 0x3E, 1u);
+            if (fn_wlock && fn_upd && fn_wunl) {
+                out.rva_order_get_root     = ogr;
+                out.rva_order_update_cache = fn_upd;
+                out.rva_rwlock_wlock       = fn_wlock;
+                out.rva_rwlock_wunlock     = fn_wunl;
+            }
+        }
+    }
+    static constexpr uint8_t kPatOrderParent[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20,
+        0x48, 0x8B, 0xF9, 0x48, 0x8D, 0x59, 0x10, 0x80, 0x79, 0x28, 0x00, 0x74, 0x1F, 0x48, 0x8B, 0xCB
+    };
+    if (const uint32_t ogp = find_unique_seq(kPatOrderParent, sizeof(kPatOrderParent))) {
+        const uint8_t* pp = pe.RvaToPtr(ogp, 0x40u);
+        if (pp && pp[0x1A] == 0xE8u && pp[0x22] == 0xE8u &&
+            decode_call_at(ogp, pp, 0x40u, 0x1A, 1u) == out.rva_rwlock_wlock &&
+            decode_call_at(ogp, pp, 0x40u, 0x22, 1u) == out.rva_order_update_cache) {
+            out.rva_order_get_parent = ogp;
+        }
+    }
+
+    // 9. COrderGroupList::FindOwnerOf (0x00C46E10)
+    static constexpr uint8_t kPatOrderFind[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x4C, 0x8B, 0x01, 0x4C, 0x8B, 0xD2,
+        0x48, 0x63, 0x41, 0x0C, 0x49, 0x8D, 0x1C, 0xC0, 0x4C, 0x3B, 0xC3,
+        0x74, 0x4B, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4D, 0x8B, 0x18, 0x33
+    };
+    out.rva_order_find_owner = find_unique_seq(kPatOrderFind, sizeof(kPatOrderFind));
+
+    // 10. AccumulateSubUnitStats (0x014CB050, 78-stat sparse fixed-point accumulator)
+    static constexpr uint8_t kPatAccumStats[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,
+        0x48, 0x89, 0x74, 0x24, 0x20, 0x57, 0x41, 0x54, 0x41, 0x55,
+        0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x10,
+        0x4C, 0x63, 0xBC, 0x24, 0x80, 0x00, 0x00, 0x00
+    };
+    if (const uint32_t acc = find_unique_seq(kPatAccumStats, sizeof(kPatAccumStats))) {
+        uint32_t ab = 0, ae = 0;
+        if (pe.LookupFunction(acc, ab, ae) && ab == acc && (ae - ab) >= 0x300u) {
+            static constexpr uint8_t kSeq100k[] = { 0xA0, 0x86, 0x01, 0x00 }; // fixed-point 100000
+            if (find_seq_in(pe.RvaToPtr(ab, ae - ab), ae - ab, kSeq100k, sizeof(kSeq100k)) >= 0) {
+                out.rva_accum_subunit_stats = acc;
+            }
+        }
+    }
+
+    // 11. Land A* 330KB scalar 24B-stride zero loop (0x00E9DC06, 31 bytes -> ERMS rep stosb)
+    //     Fail-closed semantic proof:
+    //     (a) Pre-loop -6B is `xor esi, esi; test edi, edi; jle` (proves rsi==0 & edi>0).
+    //     (b) Post-loop +42B `call` target begins by overwriting `edx` (`mov edx, [rip+...]`), proving rdx is dead!
+    static constexpr uint8_t kPatLandAStarZero[] = {
+        0x8B, 0xCF, 0x49, 0x8D, 0x45, 0x10, 0x0F, 0x1F, 0x40, 0x00,
+        0x48, 0x89, 0x70, 0xF0, 0x48, 0x89, 0x70, 0xF8, 0x48, 0x89, 0x30,
+        0x48, 0x8D, 0x40, 0x18, 0xFF, 0xC9, 0x85, 0xC9, 0x7F, 0xEB
+    };
+    if (const uint32_t lz = find_unique_seq(kPatLandAStarZero, sizeof(kPatLandAStarZero))) {
+        static constexpr uint8_t kPreGuard[] = { 0x33, 0xF6, 0x85, 0xFF, 0x7E }; // xor esi,esi; test edi,edi; jle
+        const uint8_t* pre = (lz >= 6u) ? pe.RvaToPtr(lz - 6u, 6u) : nullptr;
+        const uint8_t* post = pe.RvaToPtr(lz + 31u, 20u);
+        bool rdx_dead_verified = false;
+        if (post && post[11] == 0xE8u) {
+            const uint32_t post_call = decode_call_at(lz + 31u, post, 20u, 11, 1u);
+            const uint8_t* pc_bytes = post_call ? pe.RvaToPtr(post_call, 16u) : nullptr;
+            static constexpr uint8_t kMovEdxRip[] = { 0x8B, 0x15 }; // mov edx, [rip+...]
+            if (pc_bytes && find_seq_in(pc_bytes, 16u, kMovEdxRip, sizeof(kMovEdxRip)) >= 0) {
+                rdx_dead_verified = true;
+            }
+        }
+        if (pre && std::memcmp(pre, kPreGuard, sizeof(kPreGuard)) == 0 && rdx_dead_verified) {
+            out.rva_land_astar_zero_loop = lz;
+        }
+    }
+}
+
 } // namespace
 
 bool ResolveHoi4Sigs(uintptr_t module_base,
@@ -5647,6 +5997,7 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     ResolveWave20Targets(pe, out);
     ResolveWave27Targets(pe, out);
     ResolveMpTransferTargets(pe, out);
+    ResolveLateGameEffectAndGuiTargets(pe, out);
     AuditCoreStructOffsets(out);
 
     // Exact instruction-aligned relocatable hook prologue lengths
@@ -5802,6 +6153,17 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_mp_transfer_dtor       = ComputeSafeHookLen(pe, out.rva_mp_transfer_dtor);
     out.near_mp_steam_send_pkt      = ComputeSafeHookLen(pe, out.rva_mp_steam_send_pkt);
     out.near_locked_remove_ptr      = ComputeSafeHookLen(pe, out.rva_locked_remove_ptr);
+    out.near_effect_execute         = ComputeSafeHookLen(pe, out.rva_effect_execute);
+    out.near_effect_list_exec       = ComputeSafeHookLen(pe, out.rva_effect_list_exec);
+    out.near_build_var_name         = ComputeSafeHookLen(pe, out.rva_build_var_name);
+    out.near_is_in_array_trig       = ComputeSafeHookLen(pe, out.rva_is_in_array_trig);
+    out.near_cgui_cleanup           = ComputeSafeHookLen(pe, out.rva_cgui_cleanup);
+    out.near_equip_is_all_zero      = ComputeSafeHookLen(pe, out.rva_equip_is_all_zero);
+    out.near_equip_get_amount       = ComputeSafeHookLen(pe, out.rva_equip_get_amount);
+    out.near_order_get_root         = ComputeSafeHookLen(pe, out.rva_order_get_root);
+    out.near_order_get_parent       = ComputeSafeHookLen(pe, out.rva_order_get_parent);
+    out.near_order_find_owner       = ComputeSafeHookLen(pe, out.rva_order_find_owner);
+    out.near_accum_subunit_stats    = ComputeSafeHookLen(pe, out.rva_accum_subunit_stats);
 
     QueryPerformanceCounter(&t1);
     out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
