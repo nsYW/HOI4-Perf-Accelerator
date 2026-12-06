@@ -730,7 +730,7 @@ LateAccelStats GetLateAccelStats() noexcept {
 }
 
 // -----------------------------------------------------------------------------
-// Bit-Exact Offline Unit Tests for All v1.1.0+ Late-Game Accelerators & SDKs
+// Bit-Exact Offline Unit Tests for Late-Game Accelerators & SDK Primitives
 // -----------------------------------------------------------------------------
 bool RunLateAccelUnitTests() {
     // 1. FormatInt32Decimal & FormatUInt32Decimal exact parity
@@ -856,8 +856,8 @@ bool RunLateAccelUnitTests() {
                  std::strcmp(heap_ptr, "bice_late_game_equipment_array@ger^num") == 0;
         std::free(const_cast<char*>(heap_ptr));
 
-        // Red-Team Regression Checks:
-        // (a) Bits 24..27 non-zero in 0x40000000 tag space must be rejected (0x41524547 != "GER")!
+        // Edge-case guards:
+        // (a) Bits 24..27 non-zero in 0x40000000 tag space must be rejected (0x41524547 != "GER").
         char rbuf[32]{};
         size_t rlen = 0u;
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = static_cast<int64_t>(0x41000000ULL | 'G' | ('E' << 8) | ('R' << 16));
@@ -934,7 +934,7 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<int32_t*>(fake_gui + 0xF4)    = 4;
         const uint64_t rescued_before = g_cgui_null_rescued.load(std::memory_order_relaxed);
         DetourCleanupDeletedGuiObjects(fake_gui);
-        // Red-Team Regression: re-entrant call while busy_flag==1 must be safely ignored (zero double-free!)
+        // Re-entrant call while busy_flag==1 must be ignored.
         fake_gui[0x161] = 1u;
         fake_gui[0x162] = 1u;
         DetourCleanupDeletedGuiObjects(fake_gui);

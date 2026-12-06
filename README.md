@@ -1,4 +1,4 @@
-# HOI4 Performance Accelerator `v1.1.0` (`1.17.4.1+ x64`)
+# HOI4 Performance Accelerator `v1.0.0` (`1.17.4.1+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
@@ -54,46 +54,34 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 
 ---
 
-## Complete Optimization Catalog (`v1.1.0`)
+## Complete Optimization Catalog (`v1.0.0`)
 
 Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% bit-exact** equivalence.
 
-### What's New in `v1.1.0` (Late-Game Effect, Array, Order, Stats & UI Stability Release)
-- **Zero-Alloc Script Effect Engine & Dynamic `@TAG`/`@STATE`/`@NUMBER` Variable/Array Fast-Path**:
-  - Accelerates `CEffect::Execute`, `CScriptedEffectTemplate` list loops, `CScriptedValue::BuildVariableName`, `CScriptedValue::Evaluate`, and `CIsInArrayTrigger` with stack-formatted `@TAG` / `@STATE` / `@NUMBER` dynamic prefixes, `^num`/`^<int>` array indexing, hoisted FNV-1a prefix hashing, and nested effect scope-guard elision (zero temporary `std::string` heap churn).
-- **ABA-Immune Striped SeqLock `COrder::GetRootGroup` / `GetParentGroup` + SSE2 `FindOwnerOf`**:
-  - Eliminates release-mode `O(N²)` debug asserts and 16-core spin-RWLock cache-line bouncing on clean order-group reads via a 64-stripe cacheline-padded monotonic 64-bit SeqLock (`clausewitz_kit::rwlock_cached_ptr.h`), paired with SSE2 pointer scanning in `COrderGroupList::FindOwnerOf`.
-- **Late-Game Equipment Stockpile SSE2, 78-Stat `AccumulateSubUnitStats` SSE2 & Land A\* ERMS**:
-  - Vectorizes `CEquipmentStockpile::IsAllZero` (4-entry/64B SSE2), `CEquipmentStockpile::GetAmount` (2-entry SSE2), and 78-stat sparse `AccumulateSubUnitStats` (4-wide SSE2 zero-skip), and upgrades Land A\*'s 330 KB scalar 24-byte-stride zero loop to hardware ERMS `rep stosb`.
-- **Late-Game Stockpile `CGui::CleanupDeletedGuiObjects` NULL-Crash Shield**:
-  - Intercepts Paradox's late-game UI cleanup pass (`clausewitz_kit::gui_null_shield.h`) with re-entrancy protection and NULL-widget guards, preventing vanilla CTDs when opening massive late-game Stockpile / Equipment windows (`187K+` widgets in 1942–1944 BlackICE saves).
-- **Late-Game BlackICE (`1943 → 1944`, `75.4 MB` Save) Certification**:
-  - Full 366-day hands-off late-game run with **0 crashes**, cutting worst UI/script freeze spikes by **`-40.2%`** (`1,355 ms → 810 ms`, `>= 1,000 ms` freezes eliminated `1 → 0`) and worst hourly tick by **`-23.3%`** (`1,429 ms → 1,096 ms`).
-
 ### 1. Native C++ Simulation, Supply, Pathfinding & AI Hotspots
-1. **4-Ary Indexed Supply Dijkstra, Naval A\* & State A\* Engines**
-   - **Paradox Limitation**: Supply distribution, naval routing, and state pathfinding rely on scalar binary heaps, `338 KB` / `528 KB` per-call heap zero-fills, repeated port/sea-region scans, and slow `idiv` distance loops.
-   - **Improvement**: Replaces scalar sifts with Floyd's Hole-Sift and 4-ary indexed heaps over 16-byte packed keys, static sea-region CSR graphs, active-port shrinking, and generation-stamped zero-alloc TLS A\* workspaces with 6-cycle `sqrtsd`.
+1. **4-Ary Indexed Supply Dijkstra, Land/Naval/State A\* & ERMS Zero-Fills**
+   - **Paradox Limitation**: Supply distribution, land/naval routing, and state pathfinding rely on scalar binary heaps, `330 KB–528 KB` per-call scalar heap zero-fills, repeated port/sea-region scans, and slow `idiv` distance loops.
+   - **Improvement**: Replaces scalar sifts with Floyd's Hole-Sift and 4-ary indexed heaps over 16-byte packed keys, static sea-region CSR graphs, active-port shrinking, generation-stamped zero-alloc TLS A\* workspaces with 6-cycle `sqrtsd`, and hardware ERMS `rep stosb` zero-fills (including Land A\*'s 330 KB 24-byte-stride loop).
 2. **Supply Scoring, Motorization, Robin-Hood Tables & `CFixedPoint::Sqrt`**
    - **Paradox Limitation**: Hourly supply workers repeatedly re-scan motorization vectors twice, sum iterative score loops, probe `RH24`/`RH160` supply tables with full stack frames, and recompute identical fixed-point square roots.
    - **Improvement**: Fuses `GetSupplyMotorizationFactor` into single-pass SSE2, replaces iterative supply-score loops with `O(1)` Gauss closed-form series, installs 0-push read-only Robin-Hood probes and 1,024-entry lock-free TLS `CFixedPoint::Sqrt` memoization, and upgrades `rep stosw` fills to ERMS `rep stosb`.
 3. **Peace Conference Quadratic Area-Rebuild Batching**
    - **Paradox Limitation**: During large peace conferences, every individual `ApplyTreaty` / `ReturnOccupation` / `SetController` state flip triggers a full map-area rebuild (`O(S²)` freeze).
    - **Improvement**: Coalesces cascading map-area rebuilds into a single `O(1)` batched update (`1,600` redundant full-map rebuilds eliminated in *The Dragon Awakens*, `1,266` in *BlackICE*).
-4. **Strategic Air, AirBase, Frontline, War-Check & Unit-Controller Sweeps**
-   - **Paradox Limitation**: `CStrategicAirManager::HourlyUpdateThreadedInternal` and `AirBaseUpdate` suffer cache-thrashing loop order and double scans, `HasWarBetweenProvinces` walks nested unit/country lists, and sparse removals run in `O(N)`.
-   - **Improvement**: Applies S-FOLD loop inversion on strategic air updates, fuses `AirBaseUpdate` with BSR bit-scanning, turns sparse removals into `O(1)` swap-remove, accelerates `HasWarBetweenProvinces` and `SubUnitMatchesList` with SSE2, and optimizes `UpdateFrontFlags`, sorted equipment ratios, and leaf destructors.
+4. **Strategic Air, Order Groups, Sub-Unit Stats, Equipment Stockpiles & Unit Sweeps**
+   - **Paradox Limitation**: `CStrategicAirManager` and `AirBaseUpdate` suffer cache-thrashing scans; `COrder::GetRootGroup`/`GetParentGroup` incur release-mode `O(N²)` debug asserts and 16-core spin-RWLock contention; `AccumulateSubUnitStats` loops 78 sparse stats scalar-by-scalar; and `CEquipmentStockpile` / `HasWarBetweenProvinces` scan linearly.
+   - **Improvement**: Applies S-FOLD loop inversion on strategic air, BSR-fused `AirBaseUpdate`, 64-stripe lock-free SeqLock `COrder::GetRootGroup`/`GetParentGroup` + SSE2 `COrderGroupList::FindOwnerOf`, 4-wide SSE2 zero-skip on 78-stat `AccumulateSubUnitStats`, SSE2 `CEquipmentStockpile::IsAllZero`/`GetAmount`, `O(1)` sparse swap-remove, and SSE2 `HasWarBetweenProvinces`/`SubUnitMatchesList`.
 5. **Country / State / Resource / Trade & Overlord Fast Paths**
    - **Paradox Limitation**: `ResourceCalc` suffers a missing-`&` heap deep-copy bug, `StateTradeSync` scans `O(S²)`, `FindWarOverlord`/`FindAllyOverlord` allocate heap `CPdxArray`s per call, and `BuildingHealthRatio` / `Weather` execute high-latency `idiv` loops.
    - **Improvement**: Eliminates the missing-`&` deep copy, upgrades `StateTradeSync` to `O(S)` hash-set sync, caches `RelCanTrade` eligibility, replaces overlord heap arrays with zero-alloc stack chains, and deploys 0-`idiv` / 0-frame leaf fast paths for `Tag`, `IsAtWarWith`, `State::GetResourceAmount/Export`, `BuildingHealthRatio`, and `Weather`.
-6. **Main-Thread Stutter, 2D GUI Tree & SSE2 Pointer-Removal Sweep**
-   - **Paradox Limitation**: `Delete2DObject`, `CPdxArray<void*>::RemoveAll`, and `LockedSwapRemovePtr` linearly scan pointer arrays one pointer at a time, while `Update2DTreeTransform` recurses deeply across UI trees.
-   - **Improvement**: Vectorizes all three pointer-removal paths with baseline unaligned SSE2 scans, converts `Update2DTreeTransform` into a prefetching iterative stack DFS, inlines `CCountryTag::GetIndex` inside `IsAnyCountryWithRelState2`, and fuses `FindSortedEntry12` into a 64-bit lower-bound search.
+6. **Main-Thread Stutter, 2D GUI Tree, SSE2 Pointer Removal & Late-Game UI Null-Crash Shield**
+   - **Paradox Limitation**: `Delete2DObject`, `CPdxArray<void*>::RemoveAll`, and `LockedSwapRemovePtr` scan pointer arrays linearly, `Update2DTreeTransform` recurses deeply across UI trees, and `CGui::CleanupDeletedGuiObjects` dereferences NULL widget entries during massive late-game Stockpile teardowns (`187K+` widgets).
+   - **Improvement**: Vectorizes all three pointer-removal paths with baseline unaligned SSE2 scans, converts `Update2DTreeTransform` into a prefetching iterative stack DFS, protects `CGui::CleanupDeletedGuiObjects` with re-entrant NULL-widget shielding, inlines `CCountryTag::GetIndex` inside `IsAnyCountryWithRelState2`, and fuses `FindSortedEntry12` into a 64-bit lower-bound search.
 
-### 2. Script Engine, x64 JIT, Modifiers & Trigger Acceleration
-7. **W^X x86-64 Formula Micro-JIT & Bool-Trigger Micro-JIT**
-   - **Paradox Limitation**: Evaluating nested `CScriptedValueFormula::Evaluate` expressions and `CAndTrigger` / `CNorTrigger` / `COrTrigger` AST trees incurs massive virtual-dispatch overhead across thousands of mod triggers and decisions.
-   - **Improvement**: Compiles hot formula and boolean-trigger ASTs onto `PAGE_EXECUTE_READ` native x86-64 slabs with constant folding and devirtualized dispatch (`860` Formula JIT + `4,095` Bool-Trigger JIT compiled live in *BlackICE*).
+### 2. Script Engine, x64 JIT, Modifiers, Effects & Trigger Acceleration
+7. **W^X x86-64 Formula Micro-JIT, Bool-Trigger Micro-JIT & Zero-Alloc Effect/Array Engine**
+   - **Paradox Limitation**: Evaluating nested `CScriptedValueFormula::Evaluate` expressions, `CAndTrigger`/`CNorTrigger`/`COrTrigger` ASTs, `CEffect::Execute` chains, `CIsInArrayTrigger` loops, and `@TAG`/`@STATE`/`@NUMBER` dynamic-prefix variable names incurs heavy virtual-dispatch and temporary `std::string` heap churn.
+   - **Improvement**: Compiles hot formula and boolean-trigger ASTs onto `PAGE_EXECUTE_READ` native x86-64 slabs (`860` Formula JIT + `4,095` Bool-Trigger JIT in *BlackICE*), accelerates `CEffect::Execute` and `CScriptedEffectTemplate` list loops with nested scope-guard elision, and resolves `@TAG`/`@STATE`/`@NUMBER` + `^num`/`^<int>` variable/array lookups directly on the stack with hoisted FNV-1a hashing and zero temporary heap allocations.
 8. **Modifier L1 Flag Shadow, `CVariableMap` SWAR & SeqLock `GetTokenString`**
    - **Paradox Limitation**: `CModifier::GetValue` linearly scans modifier vectors across all mods, `CVariableMap` hashes/compares keys byte-by-byte, `GetTokenString` suffers severe multi-thread RW-lock contention, and 23 duplicated `FindByHashedStr` clones scatter hot lookups.
    - **Improvement**: Adds an L1 2-bit flag shadow + SSE2 scan on `CModifier::GetValue`, unrolled FNV-1a + inline SWAR comparisons on `CVariableMap` (`Find` / `InsertOrGetValue` / `TryEmplace` / SSO `Clear`), lock-free **SeqLock** `GetTokenString`, zero-frame `CScriptedValue` constant fast paths, and simultaneous optimization across all 23 `FindByHashedStr` COMDAT clones.

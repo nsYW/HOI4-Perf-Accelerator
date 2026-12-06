@@ -10782,9 +10782,9 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    // v1.1.0 modular late-game accelerator (hoi4_late_accel.cpp) — independent of Wave 27 flag!
+    // Modular late-game accelerator (hoi4_late_accel.cpp):
     // Dynamic @TAG/@STATE/@NUMBER prefix zero-alloc, Effect Engine, Array/Variable Fast-Path,
-    // COrder ABA-immune SeqLock GetRootGroup/GetParentGroup + SSE2 FindOwnerOf, SSE2 AccumulateSubUnitStats,
+    // COrder striped SeqLock GetRootGroup/GetParentGroup + SSE2 FindOwnerOf, SSE2 AccumulateSubUnitStats,
     // EquipPool SSE2, Land A* ERMS, and CGui::CleanupDeletedGuiObjects Null-Crash Shield.
     {
         if (!g_fn_sv_guard_ctor_w25 && s.rva_sv_guard_ctor) {

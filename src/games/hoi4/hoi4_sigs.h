@@ -331,7 +331,7 @@ struct ResolvedSigs {
     uint32_t rva_locked_rem_unlock      = 0; // helper: mutex unlock (0x0255A2F0)
     uint32_t rva_locked_rem_mtx         = 0; // helper: global mutex (.data 0x033E49C0)
 
-    // v1.1.0 Effect Script Engine, Array Fast-Path, Late-Game Equipment Pools & CGui Null-Crash Shield
+    // Effect Script Engine, Array Fast-Path, Late-Game Equipment Pools & CGui Null-Crash Shield
     uint32_t rva_effect_execute         = 0; // CEffect::Execute / CScriptedEffectTemplate::v[12] (0x00585F50)
     uint32_t rva_effect_check_scope     = 0; // helper: CEffect::CheckScopeValid (0x00588D80)
     uint32_t rva_effect_log_slot        = 0; // helper: global effect-log enable byte (0x03697C9B)

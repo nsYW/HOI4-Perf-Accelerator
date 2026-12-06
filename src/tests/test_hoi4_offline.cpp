@@ -887,7 +887,7 @@ int main(int argc, char** argv) {
         check_near("find_hash_str", cold.near_find_hash_str[i]);
     }
 
-    // v1.1.0 0-RVA Effect Script Engine, Array/Variable Fast-Path, Dynamic @TAG/@STATE Prefix,
+    // Late-Game 0-RVA: Effect Script Engine, Array/Variable Fast-Path, Dynamic @TAG/@STATE Prefix,
     // COrder Lock-Free Root/Parent + SSE2 FindOwner, SSE2 AccumulateSubUnitStats, Land A* ERMS,
     // Equipment Pools & CGui Null-Crash Shield
     check_nz("rva_effect_execute", cold.rva_effect_execute);
@@ -1421,7 +1421,7 @@ int main(int argc, char** argv) {
            cold.rva_get_or_load_shader, cold.near_get_or_load_shader,
            cold.rva_open_texture_file, cold.near_open_texture_file, cold.rva_msvc_str_dtor,
            cold.struct_offsets_resolved);
-    printf("[INFO] v1.1.0 0-RVA: eff_exec=0x%08X(%u,sc=0x%08X,log=0x%08X) eff_list=0x%08X(%u) bvar=0x%08X(%u,rvm=0x%08X,ctag=0x%08X) in_arr=0x%08X(%u) cgui=0x%08X(%u,post=0x%08X) eq_zero=0x%08X(%u) eq_amt=0x%08X(%u)\n",
+    printf("[INFO] Late-Game 0-RVA (Effect/Var/Gui/Equip): eff_exec=0x%08X(%u,sc=0x%08X,log=0x%08X) eff_list=0x%08X(%u) bvar=0x%08X(%u,rvm=0x%08X,ctag=0x%08X) in_arr=0x%08X(%u) cgui=0x%08X(%u,post=0x%08X) eq_zero=0x%08X(%u) eq_amt=0x%08X(%u)\n",
            cold.rva_effect_execute, cold.near_effect_execute, cold.rva_effect_check_scope, cold.rva_effect_log_slot,
            cold.rva_effect_list_exec, cold.near_effect_list_exec,
            cold.rva_build_var_name, cold.near_build_var_name, cold.rva_resolve_varmap, cold.rva_country_tag_mgr,
@@ -1429,7 +1429,7 @@ int main(int argc, char** argv) {
            cold.rva_cgui_cleanup, cold.near_cgui_cleanup, cold.rva_cgui_post_cleanup,
            cold.rva_equip_is_all_zero, cold.near_equip_is_all_zero,
            cold.rva_equip_get_amount, cold.near_equip_get_amount);
-    printf("[INFO] v1.1.0 Late-Game 0-RVA: ord_root=0x%08X(%u) ord_par=0x%08X(%u,upd=0x%08X,wl=0x%08X,wu=0x%08X) ord_own=0x%08X(%u) sub_stats=0x%08X(%u) land_erms=0x%08X\n",
+    printf("[INFO] Late-Game 0-RVA (Order/Stats/LandA*): ord_root=0x%08X(%u) ord_par=0x%08X(%u,upd=0x%08X,wl=0x%08X,wu=0x%08X) ord_own=0x%08X(%u) sub_stats=0x%08X(%u) land_erms=0x%08X\n",
            cold.rva_order_get_root, cold.near_order_get_root,
            cold.rva_order_get_parent, cold.near_order_get_parent,
            cold.rva_order_update_cache, cold.rva_rwlock_wlock, cold.rva_rwlock_wunlock,

@@ -1,4 +1,4 @@
-# HOI4 性能加速插件 `v1.1.0`（`1.17.4.1+ x64`）
+# HOI4 性能加速插件 `v1.0.0`（`1.17.4.1+ x64`）
 
 [English](README.md) | **简体中文**
 
@@ -54,46 +54,34 @@
 
 ---
 
-## 全部核心优化清单（`v1.1.0`）
+## 全部核心优化清单（`v1.0.0`）
 
 每项优化均针对实测反汇编确认的 `hoi4.exe` 引擎瓶颈，严格保证 **100% 比特精确**。
 
-### `v1.1.0` 核心新增（大后期脚本 Effect / 数组 / 战线命令 / 部队属性与库存防崩）
-- **零堆分配 Effect 脚本引擎与 `@TAG` / `@STATE` / `@NUMBER` 动态前缀变量/数组快路径**：
-  - 加速 `CEffect::Execute`、`CScriptedEffectTemplate` 子效果列表循环、`CScriptedValue::BuildVariableName`、`CScriptedValue::Evaluate` 与 `CIsInArrayTrigger`，在栈上直接完成 `@TAG` / `@STATE` / `@NUMBER` 动态前缀与 `^num`/`^<int>` 数组下标格式化、外提 FNV-1a 前缀哈希，并消除嵌套 Effect 的作用域守卫冗余开销（彻底根除临时 `std::string` 堆分配抖动）。
-- **防 ABA 分片 SeqLock `COrder::GetRootGroup` / `GetParentGroup` + SSE2 `FindOwnerOf`**：
-  - 移除 Release 构建下残留的 `O(N²)` 调试断言，并通过 64 分片缓存行对齐的 64 位单调 SeqLock（`clausewitz_kit::rwlock_cached_ptr.h`）消除 16 核读写自旋锁的缓存行乒乓，同时以 SSE2 向量化 `COrderGroupList::FindOwnerOf` 指针扫描。
-- **大后期装备库存 SSE2、78 项属性 `AccumulateSubUnitStats` SSE2 与陆军 A\* 硬件 ERMS**：
-  - 以基线无对齐 SSE2 加速 `CEquipmentStockpile::IsAllZero`（4 项/64B 批量检测）、`CEquipmentStockpile::GetAmount`（2 项并查）及 78 项稀疏部队属性累加 `AccumulateSubUnitStats`（4 路零块快跳），并将陆军 A\* 的 330 KB 标量 24 字节步进清零循环升级为硬件 ERMS `rep stosb`。
-- **大后期库存界面 `CGui::CleanupDeletedGuiObjects` 空指针防崩护盾**：
-  - 接管原版大后期界面销毁清理循环（`clausewitz_kit::gui_null_shield.h`），内置重入保护与空控件指针拦截，根治黑冰 1942–1944 后期打开超大库存/装备界面（`18.7 万+` 控件）时的原版空指针闪退。
-- **黑冰大后期（`1943 → 1944`，`75.4 MB` 巨型存档）实机认证**：
-  - 连续 366 天无干预大后期长跑 **0 崩溃**，最差脚本/界面单次卡顿峰值直降 **`-40.2%`**（`1,355 ms → 810 ms`，`>= 1,000 ms` 严重冻屏从 `1` 次归零至 `0` 次），最差单小时耗时下降 **`-23.3%`**（`1,429 ms → 1,096 ms`）。
-
 ### 一、原生 C++ 模拟、补给、寻路与 AI 热点
-1. **4 叉索引堆补给 Dijkstra、海军 A\* 与地区 A\* 引擎**
-   - **Paradox 局限**：补给分发、海军航线与地区寻路依赖标量二叉堆、单次调用 `338 KB` / `528 KB` 堆内存归零、重复港口/海域扫描与慢速 `idiv` 距离循环。
-   - **改进**：以 Floyd 空洞下滤和 16 字节紧致键 4 叉索引堆取代标量堆，引入静态海域 CSR 图、活跃港口收缩与世代戳零分配 TLS A\* 工作区（配合 6 周期 `sqrtsd`）。
+1. **4 叉索引堆补给 Dijkstra、陆/海/地区 A\* 与硬件 ERMS 归零**
+   - **Paradox 局限**：补给分发、陆海航线与地区寻路依赖标量二叉堆、单次调用 `330 KB–528 KB` 标量堆内存归零、重复港口/海域扫描与慢速 `idiv` 距离循环。
+   - **改进**：以 Floyd 空洞下滤和 16 字节紧致键 4 叉索引堆取代标量堆，引入静态海域 CSR 图、活跃港口收缩、世代戳零分配 TLS A\* 工作区（配合 6 周期 `sqrtsd`），并将陆军 A\* 的 330 KB 24 字节步进清零升级为硬件 ERMS `rep stosb`。
 2. **补给计分、摩托化系数、Robin-Hood 哈希表与 `CFixedPoint::Sqrt`**
    - **Paradox 局限**：每小时补给工作线程对摩托化数组做冗余双趟线性扫描、迭代累加补给分值、以完整栈帧频繁查 `RH24`/`RH160` 补给表，并反复计算相同定点数平方根。
    - **改进**：将 `GetSupplyMotorizationFactor` 融合为单趟 SSE2，以 `O(1)` 高斯闭式公式取代迭代循环，部署零压栈只读 Robin-Hood 探针与 1,024 槽无锁 TLS `CFixedPoint::Sqrt` 缓存，并将 `rep stosw` 升级为 ERMS `rep stosb`。
 3. **和会二次方区域重建批处理**
    - **Paradox 局限**：大型和会结算期间，`ApplyTreaty` / `ReturnOccupation` / `SetController` 每割让或交还一个地区就会触发一次全图区域重建，引发 $O(S^2)$ 严重卡死。
    - **改进**：将级联触发的地图区域重建合并为单次 `O(1)` 批处理（《潜龙腾渊》累计省去 `1,600` 次冗余全图重建，《黑冰》省去 `1,266` 次）。
-4. **战略空军、空军基地、战线、交战判定与单位控制器扫清**
-   - **Paradox 局限**：`CStrategicAirManager::HourlyUpdateThreadedInternal` 与 `AirBaseUpdate` 存在严重缓存抖动与双趟冗余扫描，`HasWarBetweenProvinces` 嵌套遍历单位/国家列表，稀疏集合删除为 `O(N)`。
-   - **改进**：对战略空军更新实施 S-FOLD 循环反转，以 BSR 位扫描融合 `AirBaseUpdate`，将稀疏删除降为 `O(1)` 交换删除，用 SSE2 加速 `HasWarBetweenProvinces` 与 `SubUnitMatchesList`，并优化 `UpdateFrontFlags`、有序装备比例查找及高频叶子析构器。
+4. **战略空军、战线命令组、部队属性、装备库存与单位扫清**
+   - **Paradox 局限**：`CStrategicAirManager` 与 `AirBaseUpdate` 存在严重缓存抖动；`COrder::GetRootGroup`/`GetParentGroup` 在 Release 下残留 $O(N^2)$ 调试断言与 16 核自旋读写锁争用；`AccumulateSubUnitStats` 标量逐项遍历 78 项稀疏属性；`CEquipmentStockpile` 与 `HasWarBetweenProvinces` 线性扫描。
+   - **改进**：实施战略空军 S-FOLD 循环反转、BSR 融合 `AirBaseUpdate`、64 分片无锁 SeqLock `COrder::GetRootGroup`/`GetParentGroup` + SSE2 `COrderGroupList::FindOwnerOf`、78 项属性 4 路 SSE2 零块快跳、SSE2 `CEquipmentStockpile::IsAllZero`/`GetAmount`、稀疏集合 `O(1)` 交换删除及 SSE2 `HasWarBetweenProvinces`/`SubUnitMatchesList`。
 5. **国家 / 地区 / 资源 / 贸易与宗主链快路径**
    - **Paradox 局限**：`ResourceCalc` 存在遗漏引用符号 `&` 导致的堆深拷贝 Bug，`StateTradeSync` 为 $O(S^2)$ 扫描，`FindWarOverlord`/`FindAllyOverlord` 每次调用都堆分配 `CPdxArray`，`BuildingHealthRatio` 与天气计算包含高延迟 `idiv` 循环。
    - **改进**：根除遗漏 `&` 深拷贝，将 `StateTradeSync` 升级为 `O(S)` 指针哈希集合同步，缓存 `RelCanTrade` 资格，以零堆分配栈链替换宗主数组，并为 `Tag`、`IsAtWarWith`、`State::GetResourceAmount/Export`、`BuildingHealthRatio` 与天气计算部署零 `idiv`/零栈帧叶子快路径。
-6. **主线程卡顿、2D 界面树与 SSE2 指针移除扫清**
-   - **Paradox 局限**：`Delete2DObject`、`CPdxArray<void*>::RemoveAll` 与 `LockedSwapRemovePtr` 逐指针线性扫描数组，`Update2DTreeTransform` 在界面树上深层递归。
-   - **改进**：用无对齐要求的基线 SSE2 向量化全部三处指针移除热点，将 `Update2DTreeTransform` 改写为带预取的迭代栈遍历，在 `IsAnyCountryWithRelState2` 内联 `CCountryTag::GetIndex`，并将 `FindSortedEntry12` 融合为 64 位无符号键二分查找。
+6. **主线程卡顿、2D 界面树、SSE2 指针移除与大后期库存防崩护盾**
+   - **Paradox 局限**：`Delete2DObject`、`CPdxArray<void*>::RemoveAll` 与 `LockedSwapRemovePtr` 逐指针线性扫描数组，`Update2DTreeTransform` 在界面树上深层递归，且大后期打开巨量装备库存界面（`18.7 万+` 控件）时 `CGui::CleanupDeletedGuiObjects` 存在原版空指针闪退。
+   - **改进**：用无对齐基线 SSE2 向量化全部三处指针移除热点，将 `Update2DTreeTransform` 改写为带预取的迭代栈遍历，为 `CGui::CleanupDeletedGuiObjects` 部署重入安全空指针防崩护盾，在 `IsAnyCountryWithRelState2` 内联 `CCountryTag::GetIndex`，并将 `FindSortedEntry12` 融合为 64 位键二分查找。
 
-### 二、脚本引擎、x64 JIT、修正与触发器加速
-7. **W^X x86-64 公式 Micro-JIT 与布尔触发器 Micro-JIT**
-   - **Paradox 局限**：深层嵌套的 `CScriptedValueFormula::Evaluate` 脚本公式与 `CAndTrigger` / `CNorTrigger` / `COrTrigger` 逻辑树在海量 Mod 触发器与决议中产生密集虚函数分发开销。
-   - **改进**：将热点公式与布尔触发器 AST 编译至 `PAGE_EXECUTE_READ` 原生 x86-64 机器码页，执行常量折叠与去虚化直调（《黑冰》实机实时编译 `860` 个公式 JIT + `4,095` 个布尔触发器 JIT）。
+### 二、脚本引擎、x64 JIT、修正、Effect 与触发器加速
+7. **W^X x86-64 公式/布尔触发器 Micro-JIT 与零堆分配 Effect/数组引擎**
+   - **Paradox 局限**：深层嵌套的 `CScriptedValueFormula::Evaluate`、`CAndTrigger`/`CNorTrigger`/`COrTrigger` 逻辑树、`CEffect::Execute` 执行链、`CIsInArrayTrigger` 循环及 `@TAG`/`@STATE`/`@NUMBER` 动态前缀变量名拼接产生密集虚函数分发与临时 `std::string` 堆分配抖动。
+   - **改进**：将热点公式与布尔触发器 AST 编译至 `PAGE_EXECUTE_READ` 原生 x86-64 机器码页（《黑冰》实机编译 `860` 个公式 JIT + `4,095` 个布尔触发器 JIT）；为 `CEffect::Execute` 与 `CScriptedEffectTemplate` 子列表消除嵌套作用域守卫冗余开销；并在栈上直接完成 `@TAG`/`@STATE`/`@NUMBER` 动态前缀与 `^num`/`^<int>` 数组下标格式化及外提 FNV-1a 查表，彻底消除临时堆分配。
 8. **修正 L1 位图影子、`CVariableMap` SWAR 检索与无锁 SeqLock `GetTokenString`**
    - **Paradox 局限**：`CModifier::GetValue` 跨所有 Mod 线性扫描修正表，`CVariableMap` 逐字节哈希比对键名，`GetTokenString` 存在严重多线程读写锁争用，且 23 份重复的 `FindByHashedStr` 模板克隆分散热点。
    - **改进**：为 `CModifier::GetValue` 引入 L1 2-bit 标记影子 + SSE2 检索；为 `CVariableMap`（`Find` / `InsertOrGetValue` / `TryEmplace` / SSO `Clear`）实现展开 FNV-1a 与内联 SWAR 比对；以无锁 **SeqLock** 根治 `GetTokenString` 锁争用；部署 `CScriptedValue` 零栈帧常量直通并同步覆盖全部 23 份 `FindByHashedStr` 克隆。

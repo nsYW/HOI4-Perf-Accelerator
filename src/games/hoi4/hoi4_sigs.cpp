@@ -5584,7 +5584,7 @@ void ResolveMpTransferTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
     out.rva_mp_post_command    = post_cmd;
 }
 
-// v1.1.0 100% 0-RVA semantic resolver: Effect Engine, BuildVariableName, IsInArrayTrigger,
+// 100% 0-RVA semantic resolver: Effect Engine, BuildVariableName, IsInArrayTrigger,
 // Late-Game Equipment Pools, and CGui::CleanupDeletedGuiObjects Null-Crash Shield.
 void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
     const uint8_t* t = pe.text.ptr;
