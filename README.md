@@ -9,7 +9,7 @@
 
 A native Windows x64 C++20 performance plugin for **Hearts of Iron IV `1.17.4.1+` (Windows x64 / Steam Proton — Steam and future x64 builds via 100% Pure 0-RVA dynamic semantic resolution)**.
 
-Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) (`algo_core`, `engine_core`, `sig_engine`, `clausewitz_kit`), it eliminates algorithmic, threading, script-evaluation, supply/pathfinding, peace-conference, rendering-coupling, startup I/O, save-commit, compression, memory-allocation, and MP file-transfer bottlenecks across **Vanilla** and extreme total conversions (**Millennium Dawn**, **BlackICE**, **Old World Blues**, and **The Dragon Awakens / 潜龙腾渊**), under strict compatibility guarantees:
+Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) (`algo_core`, `engine_core`, `sig_engine`, `clausewitz_kit`), it eliminates algorithmic, threading, script-evaluation, supply/pathfinding, peace-conference, rendering-coupling, startup I/O, save-commit, compression, memory-allocation, and MP file-transfer bottlenecks across **Vanilla** and extreme total conversions (**The New Order (TNO)**, **Millennium Dawn**, **BlackICE**, **Old World Blues**, and **The Dragon Awakens / 潜龙腾渊**), under strict compatibility guarantees:
 - Does not modify any base-game or mod `.txt` script files.
 - Does not skip hourly/daily simulation ticks, simplify AI evaluation, or alter save formats / MP checksums.
 - Preserves **100% deterministic, bit-exact execution**, verified via multi-month OFF vs ON full binary save-consistency audits (**100% identical checksum, 0 structural/numeric corruption, `0.00%` drift across core subsystems**) and 5-mod live certification with **0 crashes**.
@@ -18,15 +18,15 @@ Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https:
 
 ## Benchmark & Certification Matrix (`v1.0.0`)
 
-All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter` at `CHourlyTick`, measuring pure simulation work (`work_p50`) alongside wall-clock speed (`days/sec`) across Vanilla and four heavy total-conversion mods (zero gameplay/mod edits, **0 crashes**):
+All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter` at `CHourlyTick`, measuring pure simulation work (`work_p50`) alongside wall-clock speed (`days/sec`) across five heavy total-conversion mods (zero gameplay/mod edits, **0 crashes**):
 
 | Mod / Target | Simulated Span | Speed | Median Day (`work_p50`) | Key Highlights |
 |---|---:|---:|---:|---|
-| **Vanilla 1941 (`1.17.4.1+`)** | `365 days` (1 yr) | **`~2.0 d/s`** | `423 ms` | **0 freezes `>= 500 ms`**; 0 crashes |
-| **Millennium Dawn** | `414 days` | **`1.38 d/s`** | `569 ms` | **Cold startup**: `55.48s → 40.38s`<br>**Max stutter**: `444 ms`; **0 freezes `>= 500 ms`** |
-| **The Dragon Awakens (潜龙腾渊)** | `594 days` | **`2.0–2.7 d/s`** | `179–394 ms` | **Startup**: `62.6s → 31.9s` (`28.2 GB/s` prefetch, `874K–1.5M` probes blocked)<br>**`peace_area_saved = 1,600`**; **0 freezes `>= 1 s`** |
+| **The New Order / TNO (`2438003901`)** | `365 days` (`1962 → 1963`) | **`1.07 → 1.65 d/s`** (**`1.55×`**) | **`637 → 424 ms`** (**`-33.5%`**) | **Full-year wall**: `342.6s → 221.3s` (**`-120.8s` saved**)<br>**Startup**: `69.5s → 41.0s` (**`-41%`**); **`636` Formula + `4,007` Trigger JIT** |
+| **Millennium Dawn** | `414 days` | **`1.38 d/s`** | `569 ms` | **Cold startup**: `55.48s → 40.38s` (**`-27%`**)<br>**`2,025` Formula + `4,091` Trigger JIT**; **0 freezes `>= 500 ms`** |
+| **The Dragon Awakens (潜龙腾渊)** | `594 days` | **`1.93–2.71 d/s`** | `179–394 ms` | **Startup**: `78.9s → 31.9s` (**`2.48×`**, `28.2 GB/s` prefetch, `874K–1.5M` probes blocked)<br>**`peace_area_saved = 1,600`**; **59-day A/B save audit PASS** |
 | **BlackICE (`1137372539`)** | `2,252 days` (`6.17 yrs`, `1936 → 1942`) | **`2.07 d/s`** | `268.61 ms`<br>(`Y1 209 → Y6 330 ms`) | **`860` Formula JIT** + **`4,095` Bool-Trigger JIT**<br>**`peace_area_saved = 1,266`**; peak commit `11.56 GB`; **0 crashes** |
-| **Old World Blues (`2265420196`)** | `370 days` | **`2.27 d/s`** | `298.74 ms` | 100% custom map; **Max hour**: `171.54 ms`<br>**Max stutter**: `294 ms`; **0 freezes `>= 500 ms`** |
+| **Old World Blues (`2265420196`)** | `370 days` | **`2.27 d/s`** | `298.74 ms` | 100% custom map; **Max hour**: `171.54 ms`<br>**`691` Formula + `4,060` Trigger JIT**; **0 freezes `>= 500 ms`** |
 
 <details>
 <summary>Measurement methodology</summary>
@@ -35,6 +35,22 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 - All runs executed on `hoi4.exe` (`1.17.4.1+`) using **100% 0-RVA dynamic semantic resolution** (`184` hot hooks + `3` ERMS patches + `3` W^X stubs + `6/6` struct-offset layout audit) with **0 crashes** and **0 desyncs**.
 
 </details>
+
+### 5-Mod Overview & Daily Tick Curves
+
+![5-Mod Certification Dashboard](docs/charts/en/04_five_mods_summary_bars_en.png)
+
+![5-Mod Daily Tick Curves](docs/charts/en/03_five_mods_daily_curves_en.png)
+
+### The New Order (TNO) Full-Year Savings & BlackICE 6.17-Year Marathon
+
+![TNO Full-Year Progression & Savings](docs/charts/en/01_tno_1yr_progression_en.png)
+
+![BlackICE 6.17-Year WW2 Marathon Stability](docs/charts/en/02_blackice_6yr_barbarossa_en.png)
+
+### Startup I/O Acceleration & Vanilla-Compatible MP Transfer
+
+![Startup I/O & MP Transfer Throughput](docs/charts/en/05_startup_io_and_mp_window_en.png)
 
 ---
 
@@ -158,7 +174,7 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 - **A/B Binary Save-State Consistency Audit (OFF vs ON, 59-day full simulation)**:
   - Audited `39.1 MB` `HOI4bin` saves (`10.13M` binary tokens, `48,300+` unique symbols, all 30 top-level blocks, 12 major powers): **100% identical checksum**, **0 structural/numeric corruption or NaNs**, **23/30 top-level blocks `0.000%` identical in size**, **`0.00%` drift** across core subsystems (infantry, dockyards, supply nodes, railways, air bases, stability, war support, political power), and `< 0.1%` total symbol variance.
 - **5-Mod Live Certification (0 Crashes)**:
-  - Verified hands-off across **Vanilla 1941**, **Millennium Dawn**, **The Dragon Awakens**, **BlackICE (6.17-year WW2 Barbarossa)**, and **Old World Blues (100% custom map)** with **0 crashes** and **100% bit-exact MP determinism**.
+  - Verified hands-off across **The New Order (TNO, full 1-year progression)**, **Millennium Dawn**, **The Dragon Awakens**, **BlackICE (6.17-year WW2 Barbarossa)**, and **Old World Blues (100% custom map)** with **0 crashes** and **100% bit-exact MP determinism**.
 - **3 Automated Offline & Binary Gates (100% Green)**:
   - `test_hoi4_offline.exe`: Verifies `mimalloc v2.1.9` slab arena, `FrameGovernorCore` invariants, 64-shard `PhysfsVfsCache` negative-open/dir-enum/ancestor-pruning, `AsyncSaveSpool` allowlist, `MpTransfer` AIMD/backpressure/stall-retransmit state machine, all **184** 0-RVA hooks + `3` ERMS + `3` W^X stubs + `6/6` struct-offset layout audit, warm disk-cache round-trip (`~2.6 ms`, 100% bit-identical), and bit-exact math/SIMD/simulation unit tests.
   - `tools/audit_pe_imports.py`: Verifies **0 Win8+/Win10+ static imports** (`3 DLLs, 161 imports, 0 Win8+ static imports` on `hoi4_perf_accel.dll`).
