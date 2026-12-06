@@ -128,13 +128,13 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
 1. Download `HOI4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) (or from [`release/`](release/)).
 2. Extract into your HOI4 installation directory (`<HOI4_DIR>`, where `hoi4.exe` lives):
    - **Standard HOI4 (no existing `version.dll` in `<HOI4_DIR>`)**: Extract both `version.dll` and the `plugins/` folder directly into `<HOI4_DIR>`. The bundled `version.dll` is a minimal open-source proxy loader that forwards all 17 Windows `System32\version.dll` APIs transparently and loads `<HOI4_DIR>\plugins\*.dll` only inside `hoi4.exe`.
-   - **Already using a `version.dll` plugin loader** (e.g., Chinese double-byte localization patch): **Keep your existing `version.dll` without overwriting it**, and copy only `plugins\hoi4_perf_accel.dll` and `plugins\hoi4_perf_accel.ini` into `<HOI4_DIR>\plugins\`.
+   - **Already using a third-party `version.dll` plugin loader**: **Keep your existing `version.dll` without overwriting it**, and copy only `plugins\hoi4_perf_accel.dll` and `plugins\hoi4_perf_accel.ini` into `<HOI4_DIR>\plugins\`.
 
    Expected layout:
    ```text
    <HOI4_DIR>/
    ├── hoi4.exe
-   ├── version.dll                 (bundled loader, or your existing localization loader)
+   ├── version.dll                 (bundled loader, or your existing plugin loader)
    └── plugins/
        ├── hoi4_perf_accel.dll
        └── hoi4_perf_accel.ini

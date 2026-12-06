@@ -128,13 +128,13 @@
 1. 从最新 [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) 下载 `HOI4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
 2. 按游戏环境二选一解压至 `<HOI4 游戏根目录>`（含 `hoi4.exe` 的目录）：
    - **未装过插件引导器（根目录无 `version.dll`）**：将 `version.dll` 与 `plugins\` 文件夹一起解压到 `<HOI4 游戏根目录>`。内置的 `version.dll` 为极简开源透明代理加载器，无损转发系统 `System32\version.dll` 的 17 个导出接口，且仅在宿主为 `hoi4.exe` 时加载 `plugins\*.dll`。
-   - **已装双字节汉化补丁或第三方插件引导器（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\hoi4_perf_accel.dll` 和 `plugins\hoi4_perf_accel.ini` 复制进 `<HOI4 游戏根目录>\plugins\`。
+   - **已装第三方插件引导器（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\hoi4_perf_accel.dll` 和 `plugins\hoi4_perf_accel.ini` 复制进 `<HOI4 游戏根目录>\plugins\`。
 
    最终目录结构：
    ```text
    <HOI4 游戏根目录>/
    ├── hoi4.exe
-   ├── version.dll                 （本包内置开源加载器，或你原有的汉化补丁 version.dll）
+   ├── version.dll                 （本包内置开源加载器，或你原有的第三方插件引导器）
    └── plugins/
        ├── hoi4_perf_accel.dll
        └── hoi4_perf_accel.ini
