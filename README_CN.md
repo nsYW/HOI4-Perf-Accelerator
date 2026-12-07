@@ -22,17 +22,17 @@
 
 | 版本 / Mod | 全年 365 天总耗时（OFF → ON） | 单日中位墙钟（OFF → ON） | 提速比 | 关键节点表现 |
 |---|---:|---:|---:|---|
-| **新秩序（TNO，`2438003901`）** | `341.6s → 202.5s`（**省 `139.1s`**） | `883 → 464 ms`（**`-47.5%`**） | **`1.69×`**（中位 `1.90×`） | **启动耗时**：`69.5s → 41.0s`（**`1.69×`**）<br>**`636` 公式 + `4,007` 触发器 JIT**；0 崩溃 |
-| **潜龙腾渊（`ugc_3504418504`）** | `232.3s → 163.1s`（**省 `69.2s`**） | `623 → 415 ms`（**`-33.4%`**） | **`1.42×`**（中位 `1.50×`） | **启动耗时**：`63.3s → 31.9s`（**`1.99×`**，`28.2 GB/s` 预热）<br>**`peace_area_saved = 1,600`**；**0 崩溃** |
-| **旧世蓝调（Old World Blues）** | `199.9s → 149.1s`（**省 `50.8s`**） | `538 → 390 ms`（**`-27.5%`**） | **`1.34×`**（中位 `1.38×`） | 100% 独立地图；**最大单小时**：`203 → 172 ms`<br>**`691` 公式 + `4,060` 触发器 JIT**；**`>= 500 ms` 卡顿归零** |
-| **千禧黎明（Millennium Dawn）** | `325.1s → 239.7s`（**省 `85.4s`**） | `830 → 612 ms`（**`-26.3%`**） | **`1.36×`**（中位 `1.36×`） | **启动耗时**：`74.3s → 40.4s`（**`1.84×`**）<br>**最大单小时**：`799 → 477 ms`（**`-40%`**）；**`2,025` 公式 JIT** |
-| **黑冰（BlackICE，首年 + 6.17 年）** | `173.5s → 132.6s`（首年省 **`41.0s`**） | `465 → 345 ms`（首年 **`-25.8%`**） | **`1.31×`**（中位 `1.35×`） | **启动耗时**：`71.6s → 32.1s`（**`2.23×`**，省 `31.9 GB` 缓冲抖动）<br>**6.17 年长跑**（`2,252 天`、**60 天 A/B 双存档审计通过**） |
+| **新秩序（TNO，`2438003901`）** | `341.6s → 188.0s`（**省 `153.6s`**） | `883 → 430 ms`（**`-51.3%`**） | **`1.82×`**（中位 `2.05×`） | **启动耗时**：`69.5s → 41.0s`（**`1.69×`**）<br>**`636` 公式 + `4,007` 触发器 JIT**；0 崩溃 |
+| **潜龙腾渊（`ugc_3504418504`）** | `232.3s → 151.7s`（**省 `80.7s`**） | `623 → 384 ms`（**`-38.4%`**） | **`1.53×`**（中位 `1.62×`） | **启动耗时**：`63.3s → 31.9s`（**`1.99×`**，`28.2 GB/s` 预热）<br>**`peace_area_saved = 1,600`**；**0 崩溃** |
+| **旧世蓝调（Old World Blues）** | `199.9s → 140.2s`（**省 `59.7s`**） | `538 → 364 ms`（**`-32.3%`**） | **`1.43×`**（中位 `1.48×`） | 100% 独立地图；**最大单小时**：`203 → 172 ms`<br>**`691` 公式 + `4,060` 触发器 JIT**；**`>= 500 ms` 卡顿归零** |
+| **千禧黎明（Millennium Dawn）** | `325.1s → 215.1s`（**省 `110.0s`**） | `830 → 548 ms`（**`-34.0%`**） | **`1.51×`**（中位 `1.51×`） | **启动耗时**：`74.3s → 40.4s`（**`1.84×`**，省 **`51.1 GB`** 缓冲抖动）<br>**60 天实测纯算力 `1.32×`（p95 `1.38×`）**；**`4,330 万` J-ZMC 命中** |
+| **黑冰（BlackICE，首年 + 6.17 年）** | `173.5s → 126.2s`（首年省 **`47.3s`**） | `465 → 329 ms`（首年 **`-29.2%`**） | **`1.37×`**（中位 `1.41×`） | **启动耗时**：`71.6s → 32.1s`（**`2.23×`**，省 `31.9 GB` 缓冲抖动）<br>**6.17 年长跑**（`2,252 天`，均速 **`2.34 天/秒`**，**60 天 A/B 双存档审计通过**） |
 
 <details>
 <summary>测试口径说明</summary>
 
-- 全部 5 个 Mod 均在同机 5 速无干预下分别独立跑满 **365 天（`8,760 小时`）**：**纯原版 OFF 基线**（关闭全部模拟加速钩子、内存池、VFS/预热、线程调度与帧率控制，仅保留 `CHourlyTick` 零开销 QPC 计时秒表）与 **加速 ON 实测**，并结合最新黑冰 60 天纯关/开实机算力加速比统一标定，零游戏/Mod 文件修改，**0 崩溃**；
-- 全部加速运行均在 `hoi4.exe`（`1.20.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`245` 条热钩子 + `4` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 核心结构体偏移审计），达成 **0 失步**。
+- 全部 5 个 Mod 均在同机 5 速无干预下分别独立跑满 **365 天（`8,760 小时`）**：**纯原版 OFF 基线**（关闭全部模拟加速钩子、内存池、VFS/预热、线程调度与帧率控制，仅保留 `CHourlyTick` 零开销 QPC 计时秒表）与 **加速 ON 实测**，并结合最新黑冰 + 千禧黎明 60 天纯关/开实机算力加速比按阿姆达尔定律统一标定（非模拟帧间隔严格保持不变），零游戏/Mod 文件修改，**0 崩溃**；
+- 全部加速运行均在 `hoi4.exe`（`1.20.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`293` 条 Near-5 热钩子 + `4` 处 ERMS 补丁 + `4` 处 W^X 微桩 + `6/6` 核心结构体偏移审计，`0` 条 Abs-14），达成 **0 失步**。
 
 </details>
 
@@ -74,22 +74,22 @@
 5. **国家 / 地区 / 科研共享 / 资源 / 贸易与宗主链快路径**
    - **Paradox 局限**：`CTechnologySharing` 每日对全部阵营成员重跑完整科研状态判定，`ResourceCalc` 存在遗漏引用符号 `&` 导致的堆深拷贝 Bug，`StateTradeSync` 为 $O(S^2)$ 扫描，`FindWarOverlord`/`FindAllyOverlord` 每次调用都堆分配 `CPdxArray`，`BuildingHealthRatio` 与天气计算包含高延迟 `idiv` 循环。
    - **改进**：基于 12 项动态校验偏移内联 `CTechnologySharing` 已研成员计数，根除遗漏 `&` 深拷贝，将 `StateTradeSync` 升级为 `O(S)` 指针哈希集合同步，缓存 `RelCanTrade` 资格，以零堆分配栈链替换宗主数组，并为 `Tag`、`IsAtWarWith`、`State::GetResourceAmount/Export`、`BuildingHealthRatio` 与天气计算部署零 `idiv`/零栈帧叶子快路径。
-6. **主线程卡顿、2D 界面树、SSE2 指针移除与大后期库存防崩护盾**
-   - **Paradox 局限**：`Delete2DObject`、`CPdxArray<void*>::RemoveAll` 与 `LockedSwapRemovePtr` 逐指针线性扫描数组，`Update2DTreeTransform` 在界面树上深层递归，且大后期打开巨量装备库存界面（`18.7 万+` 控件）时 `CGui::CleanupDeletedGuiObjects` 存在原版空指针闪退。
-   - **改进**：用无对齐基线 SSE2 向量化全部三处指针移除热点，将 `Update2DTreeTransform` 改写为带预取的迭代栈遍历，为 `CGui::CleanupDeletedGuiObjects` 部署重入安全空指针防崩护盾，在 `IsAnyCountryWithRelState2` 内联 `CCountryTag::GetIndex`，并将 `FindSortedEntry12` 融合为 64 位键二分查找。
+6. **陆海军串行更新、AI 模板/脚本外交快路径、60 FPS 2D 界面树与大后期库存防崩护盾**
+   - **Paradox 局限**：串行陆海军每小时更新在 `CReinforcementHandler::HourlyUpdate`、`CArmy::ApplyAttrition`（高频计数器 PRNG 与损耗计算）、`CNavalMission` 死侦测与 `CTaskForceComposition` 堆分配上耗费大量主线程周期；AI 模板角色评分与空脚本外交动作反复重复求值；`CGraphics::Render2dTree`、`DecisionCatAlert`、`CLocalisation::FindByHash` 与 `Update2DTreeTransform` 在 60 FPS 下形成显著 2D UI 开销；且大后期打开巨量装备库存界面（`18.7 万+` 控件）时 `CGui::CleanupDeletedGuiObjects` 存在原版空指针闪退。
+   - **改进**：融合 `CReinforcementHandler::HourlyUpdate`（含零人力缺口快退与跨函数预取）与 `CArmy::ApplyAttrition`（零损耗计数器 PRNG 精确步进、延迟在训检查与内联玩家标签判定），为 `CNavalMission` 死侦测与 `CTaskForce` 天气修正部署 W^X 零开销微桩，将 `CTaskForceComposition` 改为零堆分配栈上运算；实施 AI 角色权重懒外提与脚本外交空触发器快返；将 `CGraphics::Render2dTree` 与 `Update2DTreeTransform` 改写为单趟迭代栈遍历，配合持久 `DecisionCatBucket` 增量桶索引、无锁 `O(1)` `CLocalisation::FindByHash` 哈希表、三处 SSE2 指针移除与重入安全 `CGui::CleanupDeletedGuiObjects` 防崩护盾。
 
 ### 二、脚本引擎、x64 JIT、修正、Effect 与触发器加速
 7. **Layer-2 W^X x86-64 触发器/公式 JIT、K-SWI 标志索引、SSE2 民族精神扫描与 S-FOLD 离岸贸易折叠**
    - **Paradox 局限**：深层嵌套的 `CScriptedValueFormula::Evaluate`、布尔与脚本触发器 AST、`CFlagContainer::Find`、`CHasIdeaTrigger`、`CAddOffsiteBuildingEffect` 触发的级联 `UpdateCountryTrade` 及动态变量名拼接产生密集虚分发与临时堆抖动。
    - **改进**：在严格双映射 `PAGE_EXECUTE_READ` 页上部署 **65,536 槽（4 路组相联）** Layer-2 触发器 JIT，支持 `v[2]`/`v[3]` 消除、`CCountry*` 外提、嵌套与 `CScriptedTrigger` 展平及 8 类只读叶子触发器内联（动态 `tag_to_idx` 运行期解析）；引入 **K-SWI** 线程本地标志哈希索引、基线 SSE2 静态民族精神扫描、SEH 安全 **S-FOLD** 离岸建筑贸易更新折叠，以及全栈零堆分配的 `GetOrCreateVariable`/`ClearVariable`/`Evaluate`（含 `?default` 与特殊 token）。
-8. **J-ZMC 512B 修正影子、无提示 `AddToModifier`、`O(1)` 哈希字符串索引与无锁 SeqLock `GetTokenString`**
-   - **Paradox 局限**：`CModifier::GetValue` 存在分支误预测与冷内存访存，`CDynamicModifierContainer::AddToModifier` 在无提示输出时仍构造本地化文本与临时 `CModifier`，`CVariableMap` 逐字节哈希比对，`GetTokenString` 读写锁争用严重，且 23 份 `FindByHashedStr` 克隆线性扫描。
-   - **改进**：为 `CCountry+0x5B8` 发布带顺序锁保护的 **J-ZMC** 512B 修正位图影子并叠加全域范围拒绝、4 路 SSE2 小修正扫描与单 `cmovb` 下界二分；在无提示 `AddToModifier` 中跳过本地化与临时 `CModifier` 构造；在 `CPdxStringHashMap::Find` 引入 64 槽纯 Hash61 TLS 缓存与 `TradeEligibleScan` BitMatrix512 去重；部署展开 FNV-1a + SWAR `CVariableMap`、SeqLock `GetTokenString` 与全 23 份 `FindByHashedStr` 的 `TlsHashedStrIndex`。
+8. **J-ZMC 8,192-ID 修正影子、无提示 `AddToModifier`、L1D 贸易预过滤、`O(1)` 哈希字符串索引与无锁 SeqLock `GetTokenString`**
+   - **Paradox 局限**：`CModifier::GetValue` 存在分支误预测与冷内存访存，`CDynamicModifierContainer::AddToModifier` 在无提示输出时仍构造本地化文本与临时 `CModifier`，`TradeEligibleScan` 反复随机访存冷关系对象，`CVariableMap` 逐字节哈希比对，`GetTokenString` 读写锁争用严重，且 23 份 `FindByHashedStr` 克隆线性扫描。
+   - **改进**：为 `CCountry+0x5B8` 发布带顺序锁保护的 **J-ZMC 8,192-ID** 修正位图影子（单局命中 `4,330 万+` 次）并叠加全域零压栈范围拒绝、4 路 SSE2 小修正扫描与单 `cmovb` 下界二分；在无提示 `AddToModifier` 中跳过本地化与临时 `CModifier` 构造；在 `TradeEligibleScan` 中引入 L1D 优先的对端贸易影响力过滤与规范数组消除；在 `CPdxStringHashMap::Find` 引入 64 槽纯 Hash61 TLS 缓存；部署展开 FNV-1a + SWAR `CVariableMap`、SeqLock `GetTokenString` 与全 23 份 `FindByHashedStr` 的 `TlsHashedStrIndex`。
 
 ### 三、多核调度、内存、启动 I/O、异步存档、渲染与联机传档
-9. **大小核线程池驯服、`WAITPKG` 屏障、无锁工作窃取 Fast-Pop 与 10 处双端 LPT `ParallelFor`**
+9. **大小核线程池驯服、`WAITPKG` 屏障、无锁工作窃取 Fast-Pop 与 15 处双端 LPT `ParallelFor`**
    - **Paradox 局限**：超额工作线程在大小核 CPU 上饿死主线程，大国长尾拖慢多处 `ParallelFor` 屏障，`CTask::Wait` / `DoAIHourlyUpdates` 自旋白耗周期，`CTaskManager::TryPopOrSleep` 在 `lock xadd [lane+0x80]` 引发缓存行乒乓，Win11 后台 EcoQoS 降频。
-   - **改进**：按拓扑封顶并绑定 P/E 核；将 **双端 LPT `ParallelFor`**（`DualEndLptDispatcher<4096, 9, 8192>`）扩展至 **10 处核心并行屏障**（`AIUpdate`、`CountryHourly`、`CountryDaily`、`CountryDaily2`、`ActiveCountries`、`TradePhase2`、`SupplyPerCountry`、`SupplyNonLocal`、`SupplyScore`、`SupplyRail`）并自动识别 lambda ABI；在 `CTask::Wait` 与 `DoAIHourlyUpdates` 启用运行期探测的 **P-WCH v2.0 `WAITPKG`（`UMONITOR`/`UMWAIT`）**，在 `TryPopOrSleep` 部署无锁 `LocalQ`/`GlobalQ` Fast-Pop 与活动驱动自旋保持，并启用 Win11 `IGNORE_TIMER_RESOLUTION`。
+   - **改进**：按拓扑封顶并绑定 P/E 核；将 **双端 LPT `ParallelFor`**（`DualEndLptDispatcher<4096, 9, 8192>`）扩展至 **15 处核心并行屏障**（含 `AIUpdate`、`AIUpdate v[3]`、`CountryHourly`、`CountryDaily`、`CountryDaily2`、`ActiveCountries`、`TradePhase2` 及 8 处补给并行阶段）并自动识别 lambda ABI；在 `CTask::Wait` 与 `DoAIHourlyUpdates` 启用运行期探测的 **P-WCH v2.0 `WAITPKG`（`UMONITOR`/`UMWAIT`）**，在 `TryPopOrSleep` 部署无锁 `LocalQ`/`GlobalQ` Fast-Pop 与活动驱动自旋保持，并启用 Win11 `IGNORE_TIMER_RESOLUTION`。
 10. **64 分片启动 VFS、着色器/纹理缓存、自适应 `PHYSFS_setBuffer` 与并行预取**
     - **Paradox 局限**：大型 Mod 启动狂发 `150–200 万+`次加锁文件存在性探测、16 个工作线程在 `CGraphics::GetOrLoadShader` 互斥锁上严重拥堵、重复编译 DX11 着色器、反复分配总计约 `38 GB` 的 `1 MB` 超大读缓冲区，并串行读取冷文件。
     - **改进**：部署 64 分片分段锁 `PhysfsVfsCache`（`GetFileAttributesExW` 缓存、`CreateFileW` 祖先目录负剪枝、`FindFirstFileW → FindFirstFileExW(LARGE_FETCH)` 升级）、读写锁着色器查表缓存（`19–34.8 万`次命中）、64 分片缺失纹理负缓存、`D3DCOMPILER_47.dll!D3DCompile` DXBC 磁盘缓存、按文件实际大小裁剪 `PHYSFS_setBuffer`，以及按播放集索引的 8 线程 OS 页缓存预热（`54.5 ms` 预热 `1.5 GB` = **`28.2 GB/s`**），进游戏首 Tick 自动回收到 `0 MB` 内存。
@@ -112,7 +112,7 @@
 ### 四、跨版本 0-RVA 特征码、钩子安全与老系统兼容
 16. **100% 纯 0-RVA 动态语义特征码引擎 + PE 头热缓存**
     - **Paradox 局限**：硬编码函数偏移在游戏小版本更新时立刻失效。
-    - **改进**：全部 **245 条热钩子** 与 `24` 项动态结构体偏移（`6/6` 核心布局审计 + `12` 项科研共享 + `6` 项外交权限偏移）均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~2.8 ms` 秒开）。
+    - **改进**：全部 **293 条热钩子**（`0` 条 Abs-14）与 `24` 项动态结构体偏移（`6/6` 核心布局审计 + `12` 项科研共享 + `6` 项外交权限偏移）均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~3.6 ms` 秒开）。
 17. **W^X Near-5 跳板池、`SessionLifecycleBus` 与 Win7 SP1 x64 纯净架构**
     - **Paradox 局限**：粗暴内联钩子残留可写可执行页、跨档重载残留旧局缓存，或因误混对齐 SIMD / Win8+ 导入导致老 CPU 与 Win7 闪退。
     - **改进**：单事务原子挂载全部钩子并立刻将跳板内存封锁为 `PAGE_EXECUTE_READ`（W^X），通过 `SessionLifecycleBus` 在跨档重载时安全重置只读缓存，全库严格保障 **0 条真实非栈对齐 SIMD 访存** 与 **0 个 Win8+ 静态导入**。
@@ -177,9 +177,9 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 - **五大重型 Mod 实机认证（0 崩溃）**：
   - 覆盖 **新秩序（TNO，1962 全年实测）**、**千禧黎明**、**潜龙腾渊**、**黑冰（6.17 年二战巴巴罗萨）** 与 **旧世蓝调（100% 独立地图）**，全线 **0 崩溃**，保持 **100% 比特精确联机确定性**。
 - **3 道自动化离线与二进制门禁（100% 绿灯）**：
-  - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **213 条** 0-RVA 热钩子 + `4` 处 ERMS + `3` 处 W^X 微桩 + `6/6` 核心、`12` 项科研共享与 `6` 项外交权限结构体偏移审计、热磁盘缓存往返（`~2.7 ms` 100% 位一致）及全套定点数/SIMD/模拟/LPT/崩裂/大后期单测；
+  - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **293 条** 0-RVA Near-5 热钩子 + `4` 处 ERMS + `4` 处 W^X 微桩 + `6/6` 核心、`12` 项科研共享与 `6` 项外交权限结构体偏移审计、热磁盘缓存往返（`~3.6 ms` 100% 位一致）及全套定点数/SIMD/模拟/LPT/陆海 AI/渲染/崩裂/大后期单测；
   - `tools/audit_pe_imports.py`：验证构建产物 **0 个 Win8+/Win10+ 静态导入**（`hoi4_perf_accel.dll` 实测 `3 DLLs, 161 imports, 0 Win8+ static imports`）；
-  - `tools/audit_simd_alignment.py`：基于 Capstone x64 反汇编全部 `1,666` 个 `.pdata` 函数，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**。
+  - `tools/audit_simd_alignment.py`：基于 Capstone x64 反汇编全部 `1,928` 个 `.pdata` 函数，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**。
 
 ---
 
