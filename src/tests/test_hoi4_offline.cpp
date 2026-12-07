@@ -1177,6 +1177,7 @@ int main(int argc, char** argv) {
     check_nz("rva_loc_mutator1", cold.rva_loc_mutator1);
     check_nz("rva_loc_mutator2", cold.rva_loc_mutator2);
     check_nz("rva_loc_mutator3", cold.rva_loc_mutator3);
+    check_nz("rva_country_army_loop", cold.rva_country_army_loop);
     check_near("render_2d_tree", cold.near_render_2d_tree);
     check_near("entity_quadtree_upd", cold.near_entity_quadtree_upd);
     check_near("decision_cat_list_upd", cold.near_decision_cat_list_upd);
@@ -1659,6 +1660,7 @@ int main(int argc, char** argv) {
         warm.rva_loc_mutator1 != cold.rva_loc_mutator1 ||
         warm.rva_loc_mutator2 != cold.rva_loc_mutator2 ||
         warm.rva_loc_mutator3 != cold.rva_loc_mutator3 ||
+        warm.rva_country_army_loop != cold.rva_country_army_loop ||
         warm.near_render_2d_tree != cold.near_render_2d_tree ||
         warm.near_entity_quadtree_upd != cold.near_entity_quadtree_upd ||
         warm.near_decision_cat_list_upd != cold.near_decision_cat_list_upd ||

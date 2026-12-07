@@ -16,13 +16,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 39u;
-constexpr uint32_t kRvaSlotCount = 462u;
+constexpr uint32_t kCacheVersion = 40u;
+constexpr uint32_t kRvaSlotCount = 463u;
 constexpr uint32_t kOffSlotCount = 24u;
 constexpr uint32_t kExtraBytes   = 320u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v39_20261207";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v40_20261207";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4697,6 +4697,7 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_loc_mutator1);
     rvas.push_back(s.rva_loc_mutator2);
     rvas.push_back(s.rva_loc_mutator3);
+    rvas.push_back(s.rva_country_army_loop);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -5418,6 +5419,7 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_loc_mutator1            = rvas[459];
     s.rva_loc_mutator2            = rvas[460];
     s.rva_loc_mutator3            = rvas[461];
+    s.rva_country_army_loop       = rvas[462];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -8147,6 +8149,34 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 0x49, 0x8B, 0x1E, 0x49, 0x8B, 0xD5, 0x48, 0x8B, 0xCB
             };
             out.rva_loc_mutator3 = find_unique_pat_fn(kPatLocMutator3, sizeof(kPatLocMutator3));
+
+            // CCountry::HourlyUpdateUnits army range-for site:
+            //   mov rsi, [rbx+0x290]; movsxd rax, [rbx+0x29C]; lea r14, [rsi+rax*8]; cmp rsi, r14; je +0x35
+            if (pe.text.ptr && pe.text.raw_size > 32u) {
+                static constexpr uint8_t kPatArmyLoop[] = {
+                    0x48, 0x8B, 0xB3, 0x90, 0x02, 0x00, 0x00,
+                    0x48, 0x63, 0x83, 0x9C, 0x02, 0x00, 0x00,
+                    0x4C, 0x8D, 0x34, 0xC6,
+                    0x49, 0x3B, 0xF6,
+                    0x74, 0x35
+                };
+                uint32_t match_rva = 0u;
+                uint32_t match_cnt = 0u;
+                const uint32_t lim = pe.text.raw_size - static_cast<uint32_t>(sizeof(kPatArmyLoop));
+                for (uint32_t k = 0u; k <= lim; ++k) {
+                    if (pe.text.ptr[k] == 0x48u &&
+                        std::memcmp(pe.text.ptr + k, kPatArmyLoop, sizeof(kPatArmyLoop)) == 0) {
+                        match_rva = pe.text.va + k;
+                        if (++match_cnt > 1u) {
+                            match_rva = 0u;
+                            break;
+                        }
+                    }
+                }
+                if (match_cnt == 1u) {
+                    out.rva_country_army_loop = match_rva;
+                }
+            }
         }
     }
 }

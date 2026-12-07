@@ -25,6 +25,7 @@ struct UnitAiAccelStats {
     uint64_t naval_spot_skips     = 0;
     uint64_t comp_zero_alloc_hits = 0;
     uint64_t tf_mod_weather_skips = 0;
+    uint64_t army_loop_uaf_rescues = 0;
 };
 
 void InstallUnitAiAccelHooks(uintptr_t base, const hoi4_sigs::ResolvedSigs& sigs,

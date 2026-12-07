@@ -38,8 +38,9 @@ alignas(64) MdStatShard   g_md_stat_shards[kMdStatShards]{};
 std::atomic<uint32_t>     g_md_next_stat_shard{0u};
 thread_local MdStatShard* t_md_shard = nullptr;
 
-// Non-atomic telemetry counter updated by serial mid-function W^X near-stubs (zero LOCK prefix).
+// Non-atomic telemetry counters updated by serial mid-function W^X near-stubs (zero LOCK prefix).
 alignas(64) uint64_t      g_naval_spot_skips_raw = 0u;
+alignas(64) uint64_t      g_army_loop_uaf_rescues_raw = 0u;
 
 std::atomic<uint32_t>     g_md_hooks_installed{0u};
 std::atomic<uint32_t>     g_md_hooks_failed{0u};
@@ -3056,6 +3057,198 @@ bool InstallTfModWeatherSkipStub(uintptr_t base,
 }
 
 // =============================================================================
+// 7. CCountry::HourlyUpdateUnits Army-Array Reallocation UAF Shield (W^X Stub)
+// =============================================================================
+// Vanilla CCountry::HourlyUpdateUnits caches `rsi = country->_armies.data` and
+// `r14 = rsi + size*8` across `CUnit::v[18]()` (HourlyUpdate). When a scripted
+// on_action/load_oob inside `v[18]()` appends a unit and reallocates `_armies`,
+// the old buffer is freed and immediately recycled LIFO, causing a UAF crash on
+// the next loop iteration. Reloading `_armies.data` and bounds-checking live
+// `_armies.size` each iteration preserves 100% bit-exact semantics with 0 UAF.
+using FnUnitHourlyV18    = void(__fastcall*)(uint8_t* unit);
+using FnUnitIsInCombat   = uint8_t(__fastcall*)(const uint8_t* unit);
+
+uint32_t         g_army_loop_off_data       = 0x290u;
+uint32_t         g_army_loop_off_size       = 0x29Cu;
+uint32_t         g_army_loop_off_v18        = 0x90u;
+uint32_t         g_army_loop_off_combat_cnt = 0x1328u;
+FnUnitIsInCombat g_fn_army_loop_in_combat   = nullptr;
+
+void __fastcall SafeCountryArmyHourlyLoop(uint8_t* country) noexcept {
+    if (country == nullptr) {
+        return;
+    }
+    const int32_t orig_n = *reinterpret_cast<const int32_t*>(country + g_army_loop_off_size);
+    if (orig_n <= 0) {
+        return;
+    }
+
+    uint8_t* const* const initial_data =
+        *reinterpret_cast<uint8_t* const* const*>(country + g_army_loop_off_data);
+    bool rescued_this_call = false;
+    const size_t vtbl_idx = static_cast<size_t>(g_army_loop_off_v18) / sizeof(void*);
+    const FnUnitIsInCombat fn_in_combat = g_fn_army_loop_in_combat;
+    int32_t* const combat_cnt_ptr = reinterpret_cast<int32_t*>(country + g_army_loop_off_combat_cnt);
+
+    for (int32_t i = 0; i < orig_n; ++i) {
+        const int32_t cur_n = *reinterpret_cast<const int32_t*>(country + g_army_loop_off_size);
+        if (i >= cur_n) {
+            break;
+        }
+        uint8_t* const* const data =
+            *reinterpret_cast<uint8_t* const* const*>(country + g_army_loop_off_data);
+        if (data == nullptr) {
+            break;
+        }
+        if (data != initial_data && !rescued_this_call) {
+            rescued_this_call = true;
+            ++g_army_loop_uaf_rescues_raw;
+        }
+        uint8_t* const unit = data[i];
+        if (unit == nullptr) {
+            continue;
+        }
+        void* const* const vtbl = *reinterpret_cast<void* const* const*>(unit);
+        reinterpret_cast<FnUnitHourlyV18>(vtbl[vtbl_idx])(unit);
+        if (fn_in_combat != nullptr && fn_in_combat(unit) != 0u) {
+            ++(*combat_cnt_ptr);
+        }
+    }
+}
+
+bool InstallArmyLoopUafShieldStub(uintptr_t base,
+                                  const hoi4_sigs::ResolvedSigs& sigs,
+                                  uint32_t& hooks_installed,
+                                  uint32_t& hooks_failed) noexcept {
+    const uint32_t site_rva = sigs.rva_country_army_loop;
+    if (!site_rva) {
+        return false;
+    }
+
+    uint8_t code[0x60]{};
+    if (!eng::patch::SafeReadBytes(base + site_rva, code, sizeof(code))) {
+        return false;
+    }
+
+    // Verify exact prologue:
+    //   0x00: 48 8B B3 <off_data:4>   mov rsi, [rbx + off_data]
+    //   0x07: 48 63 83 <off_size:4>   movsxd rax, [rbx + off_size]
+    //   0x0E: 4C 8D 34 C6             lea r14, [rsi + rax*8]
+    //   0x12: 49 3B F6                cmp rsi, r14
+    //   0x15: 74 <rel8>               je  resume_dst
+    if (code[0] != 0x48u || code[1] != 0x8Bu || code[2] != 0xB3u ||
+        code[7] != 0x48u || code[8] != 0x63u || code[9] != 0x83u ||
+        code[14] != 0x4Cu || code[15] != 0x8Du || code[16] != 0x34u || code[17] != 0xC6u ||
+        code[18] != 0x49u || code[19] != 0x3Bu || code[20] != 0xF6u ||
+        code[21] != 0x74u) {
+        return false;
+    }
+
+    int32_t off_data_s = 0;
+    int32_t off_size_s = 0;
+    std::memcpy(&off_data_s, code + 3, 4u);
+    std::memcpy(&off_size_s, code + 10, 4u);
+    const uint8_t je_rel8 = code[22];
+    const size_t resume_off = 23u + static_cast<size_t>(je_rel8);
+    if (off_data_s <= 0 || off_size_s <= 0 || resume_off <= 23u || resume_off >= sizeof(code)) {
+        return false;
+    }
+
+    // Dynamically decode loop body [23, resume_off) to extract vtable slot, IsInCombat call, and combat_cnt offset.
+    uint32_t off_v18 = 0u;
+    uint32_t in_combat_rva = 0u;
+    uint32_t off_combat_cnt = 0u;
+    size_t off = 23u;
+    while (off < resume_off) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + off, resume_off - off);
+        if (ins.len == 0u || off + ins.len > resume_off) {
+            break;
+        }
+        const uint8_t* const p = code + off;
+        // call qword ptr [rax + disp32] -> FF 90 <disp32>
+        if (!off_v18 && ins.len == 6u && p[0] == 0xFFu && p[1] == 0x90u && ins.disp32 > 0 && (ins.disp32 & 7) == 0) {
+            off_v18 = static_cast<uint32_t>(ins.disp32);
+        }
+        // call rel32 -> CUnit::IsInCombat
+        if (off_v18 && !in_combat_rva && ins.is_direct_call_rel32) {
+            sig_x64::ExtractCallRel32Target(p, ins.len, site_rva + static_cast<uint32_t>(off), in_combat_rva);
+        }
+        // inc dword ptr [rbx + disp32] -> FF 83 <disp32>
+        if (in_combat_rva && !off_combat_cnt && ins.len == 6u && p[0] == 0xFFu && p[1] == 0x83u && ins.disp32 > 0) {
+            off_combat_cnt = static_cast<uint32_t>(ins.disp32);
+        }
+        off += ins.len;
+    }
+
+    if (!off_v18 || !in_combat_rva || !off_combat_cnt) {
+        return false;
+    }
+
+    const uintptr_t site = base + site_rva;
+    const uintptr_t resume_dst = site + resume_off;
+
+    bool is_near = false;
+    auto* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 32u, &is_near));
+    if (!stub || !is_near) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+
+    const int64_t rel_to_stub = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) -
+                                static_cast<int64_t>(site + 5u);
+    if (rel_to_stub < -0x7FFF0000LL || rel_to_stub > 0x7FFF0000LL) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+
+    // Publish dynamically extracted offsets & helper pointer before patching the live site.
+    g_army_loop_off_data       = static_cast<uint32_t>(off_data_s);
+    g_army_loop_off_size       = static_cast<uint32_t>(off_size_s);
+    g_army_loop_off_v18        = off_v18;
+    g_army_loop_off_combat_cnt = off_combat_cnt;
+    g_fn_army_loop_in_combat   = reinterpret_cast<FnUnitIsInCombat>(base + in_combat_rva);
+
+    // Emit 20-byte W^X near-stub (zero RSP drift; caller already holds 16B-aligned frame + 0x20 shadow space):
+    //   48 89 D9                  mov rcx, rbx
+    //   48 B8 <imm64>             mov rax, &SafeCountryArmyHourlyLoop
+    //   FF D0                     call rax
+    //   E9 <rel32>                jmp resume_dst
+    uint8_t* p = stub;
+    p[0] = 0x48u; p[1] = 0x89u; p[2] = 0xD9u; p += 3u;
+    const uintptr_t helper_va = reinterpret_cast<uintptr_t>(&SafeCountryArmyHourlyLoop);
+    p[0] = 0x48u; p[1] = 0xB8u; std::memcpy(p + 2, &helper_va, 8u); p += 10u;
+    p[0] = 0xFFu; p[1] = 0xD0u; p += 2u;
+
+    const int64_t rel_resume = static_cast<int64_t>(resume_dst) -
+                               static_cast<int64_t>(reinterpret_cast<uintptr_t>(p) + 5u);
+    if (rel_resume < -0x7FFF0000LL || rel_resume > 0x7FFF0000LL) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    p[0] = 0xE9u;
+    const int32_t rres32 = static_cast<int32_t>(rel_resume);
+    std::memcpy(p + 1, &rres32, 4u);
+
+    if (!eng::patch::SealNearPool()) {
+        return false;
+    }
+
+    uint8_t exp_site[7]{};
+    std::memcpy(exp_site, code, 7u);
+    uint8_t patch_site[7] = {0xE9, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90};
+    const int32_t rstub32 = static_cast<int32_t>(rel_to_stub);
+    std::memcpy(patch_site + 1, &rstub32, 4u);
+    if (!eng::patch::InstallCodeBytesPatch("HOI4_ArmyLoopUafShield", site, exp_site, patch_site, sizeof(patch_site))) {
+        ++hooks_failed;
+        g_md_hooks_failed.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    ++hooks_installed;
+    g_md_hooks_installed.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+// =============================================================================
 // Offline Unit Test Reference Implementations
 // =============================================================================
 int64_t RefCounterPrng100000Magic(uint32_t seed, uint32_t count) noexcept {
@@ -3607,6 +3800,104 @@ bool TestEquipPoolIsAllZeroSse2() noexcept {
     return true;
 }
 
+bool TestArmyLoopUafShield() noexcept {
+    struct FakeCountry {
+        uint8_t pad0[0x290]{};
+        uint8_t** data = nullptr;
+        int32_t cap = 0;
+        int32_t size = 0;
+        uint8_t pad1[0x1328 - 0x2A0]{};
+        int32_t combat_cnt = 0;
+    };
+
+    struct FakeUnit {
+        void* const* vtbl = nullptr;
+        FakeCountry* owner = nullptr;
+        int32_t id = 0;
+        uint8_t in_combat = 0;
+        int32_t calls = 0;
+        bool trigger_realloc = false;
+        uint8_t** old_buf_out = nullptr;
+    };
+
+    static auto v18_fn = [](uint8_t* raw_unit) noexcept {
+        auto* u = reinterpret_cast<FakeUnit*>(raw_unit);
+        ++u->calls;
+        if (u->trigger_realloc && u->owner != nullptr) {
+            uint8_t** const old_buf = u->owner->data;
+            auto** const new_buf = new uint8_t*[9]{};
+            for (int32_t k = 0; k < u->owner->size; ++k) {
+                new_buf[k] = old_buf[k];
+            }
+            new_buf[u->owner->size] = old_buf[0];
+            u->owner->data = new_buf;
+            u->owner->cap  = 9;
+            u->owner->size = 7;
+            static constexpr char kPoison[48] = "cy_effectiveness_max_array^num\0poison_uaf_test!";
+            std::memcpy(old_buf, kPoison, sizeof(kPoison));
+            if (u->old_buf_out != nullptr) {
+                *u->old_buf_out = reinterpret_cast<uint8_t*>(old_buf);
+            }
+        }
+    };
+    static auto in_combat_fn = [](const uint8_t* raw_unit) noexcept -> uint8_t {
+        return reinterpret_cast<const FakeUnit*>(raw_unit)->in_combat;
+    };
+
+    static void* fake_vtbl[20]{};
+    fake_vtbl[0x90 / 8] = reinterpret_cast<void*>(static_cast<FnUnitHourlyV18>(v18_fn));
+
+    const uint32_t saved_d = g_army_loop_off_data;
+    const uint32_t saved_s = g_army_loop_off_size;
+    const uint32_t saved_v = g_army_loop_off_v18;
+    const uint32_t saved_c = g_army_loop_off_combat_cnt;
+    const FnUnitIsInCombat saved_fn = g_fn_army_loop_in_combat;
+    const uint64_t saved_rescues = g_army_loop_uaf_rescues_raw;
+
+    g_army_loop_off_data        = 0x290u;
+    g_army_loop_off_size        = 0x29Cu;
+    g_army_loop_off_v18         = 0x90u;
+    g_army_loop_off_combat_cnt  = 0x1328u;
+    g_fn_army_loop_in_combat    = static_cast<FnUnitIsInCombat>(in_combat_fn);
+    g_army_loop_uaf_rescues_raw = 0u;
+
+    FakeCountry ctry{};
+    FakeUnit units[6]{};
+    uint8_t* old_buf_saved = nullptr;
+    ctry.data = new uint8_t*[6]{};
+    ctry.cap = 6;
+    ctry.size = 6;
+    for (int32_t i = 0; i < 6; ++i) {
+        units[i].vtbl = fake_vtbl;
+        units[i].owner = &ctry;
+        units[i].id = i;
+        units[i].in_combat = (i % 2 == 0) ? 1u : 0u;
+        units[i].trigger_realloc = (i == 2);
+        units[i].old_buf_out = &old_buf_saved;
+        ctry.data[i] = reinterpret_cast<uint8_t*>(&units[i]);
+    }
+
+    SafeCountryArmyHourlyLoop(reinterpret_cast<uint8_t*>(&ctry));
+
+    bool ok = (ctry.combat_cnt == 3) && (g_army_loop_uaf_rescues_raw == 1u);
+    for (int32_t i = 0; i < 6; ++i) {
+        if (units[i].calls != 1) {
+            ok = false;
+        }
+    }
+
+    delete[] ctry.data;
+    delete[] reinterpret_cast<uint8_t**>(old_buf_saved);
+
+    g_army_loop_off_data        = saved_d;
+    g_army_loop_off_size        = saved_s;
+    g_army_loop_off_v18         = saved_v;
+    g_army_loop_off_combat_cnt  = saved_c;
+    g_fn_army_loop_in_combat    = saved_fn;
+    g_army_loop_uaf_rescues_raw = saved_rescues;
+    return ok;
+}
+
 } // namespace
 
 // =============================================================================
@@ -3721,6 +4012,9 @@ void InstallUnitAiAccelHooks(uintptr_t base,
         }
     }
     InstallTfModWeatherSkipStub(base, sigs, hooks_installed, hooks_failed);
+
+    // 7. CCountry::HourlyUpdateUnits Army-Array Reallocation UAF Shield (W^X Near-Stub)
+    InstallArmyLoopUafShieldStub(base, sigs, hooks_installed, hooks_failed);
 }
 
 void OnUnitAiSessionReset() noexcept {
@@ -3740,8 +4034,9 @@ void GetUnitAiAccelStats(UnitAiAccelStats& out) noexcept {
         out.attrition_prng_skips += s.attrition_prng_skips.load(std::memory_order_relaxed);
         out.comp_zero_alloc_hits += s.comp_zero_alloc_hits.load(std::memory_order_relaxed);
     }
-    out.naval_spot_skips     = std::atomic_ref<uint64_t>(g_naval_spot_skips_raw).load(std::memory_order_relaxed);
-    out.tf_mod_weather_skips = 0u;
+    out.naval_spot_skips      = std::atomic_ref<uint64_t>(g_naval_spot_skips_raw).load(std::memory_order_relaxed);
+    out.tf_mod_weather_skips  = 0u;
+    out.army_loop_uaf_rescues = std::atomic_ref<uint64_t>(g_army_loop_uaf_rescues_raw).load(std::memory_order_relaxed);
 }
 
 bool RunUnitAiAccelUnitTests() noexcept {
@@ -3750,6 +4045,7 @@ bool RunUnitAiAccelUnitTests() noexcept {
     if (!TestCompSubtractAndOverlap())  return false;
     if (!TestRoleEntryCacheLazyHoist()) return false;
     if (!TestEquipPoolIsAllZeroSse2())  return false;
+    if (!TestArmyLoopUafShield())       return false;
     return true;
 }
 

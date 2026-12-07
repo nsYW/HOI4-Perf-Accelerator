@@ -488,6 +488,7 @@ struct ResolvedSigs {
     uint32_t rva_loc_mutator1            = 0; // CLocalisation table mutator 1
     uint32_t rva_loc_mutator2            = 0; // CLocalisation table mutator 2
     uint32_t rva_loc_mutator3            = 0; // CLocalisation table mutator 3
+    uint32_t rva_country_army_loop       = 0; // CCountry::HourlyUpdateUnits army range-for UAF shield site
 
     // Dynamically extracted struct offsets (0 = unresolved -> hook disabled safely)
     uint32_t off_task_impl              = 0; // CTask -> task_impl* (0x18)

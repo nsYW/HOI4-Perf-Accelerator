@@ -368,7 +368,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(jzm.sv_eval_ext_hits),
             static_cast<unsigned long long>(jzm.strhash_cache_hits),
             static_cast<unsigned long long>(jzm.trade_scan_fast_hits));
-    fprintf(fp, "UnitAiFast: hooks=%u | ai_role=%llu diplo_skip=%llu reinf=%llu attr=%llu(prng_skip=%llu) nav_spot=%llu comp0=%llu tf_wx=%llu\n",
+    fprintf(fp, "UnitAiFast: hooks=%u | ai_role=%llu diplo_skip=%llu reinf=%llu attr=%llu(prng_skip=%llu) nav_spot=%llu comp0=%llu tf_wx=%llu uaf_fix=%llu\n",
             sim.unit_ai_accel_hooked,
             static_cast<unsigned long long>(uai.ai_role_cache_hits),
             static_cast<unsigned long long>(uai.diplo_empty_skips),
@@ -377,7 +377,8 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(uai.attrition_prng_skips),
             static_cast<unsigned long long>(uai.naval_spot_skips),
             static_cast<unsigned long long>(uai.comp_zero_alloc_hits),
-            static_cast<unsigned long long>(uai.tf_mod_weather_skips));
+            static_cast<unsigned long long>(uai.tf_mod_weather_skips),
+            static_cast<unsigned long long>(uai.army_loop_uaf_rescues));
     fprintf(fp, "RenderFast: hooks=%u | r2d=%llu(leaf_skip=%llu) dec_bkt=%llu loc_h=%llu ovl=%llu\n",
             sim.render_accel_hooked,
             static_cast<unsigned long long>(rnd.render2d_calls),
