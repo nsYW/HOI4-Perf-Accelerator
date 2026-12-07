@@ -349,7 +349,11 @@ void RecordRebuiltHubRailDigest(int32_t prov_u, const uint8_t* inner_map) noexce
         tr.occ_cnt == after.occ_cnt &&
         tr.h1 == after.h1 &&
         tr.h2 == after.h2) {
-        g_stat_rail_skips.fetch_add(1u, std::memory_order_relaxed);
+        thread_local uint32_t t_rail_skips = 0u;
+        const uint32_t n = ++t_rail_skips;
+        if (n == 1u || (n & 63u) == 0u) {
+            g_stat_rail_skips.fetch_add((n == 1u) ? 1u : 64u, std::memory_order_relaxed);
+        }
         return;
     }
 
@@ -712,7 +716,11 @@ bool TrySkipNavalSupplyScatterImpl(void* work_raw,
             c->valid = false;
             return false;
         }
-        g_stat_naval_skips.fetch_add(1u, std::memory_order_relaxed);
+        thread_local uint32_t t_nav_skips = 0u;
+        const uint32_t ns = ++t_nav_skips;
+        if (ns == 1u || (ns & 63u) == 0u) {
+            g_stat_naval_skips.fetch_add((ns == 1u) ? 1u : 64u, std::memory_order_relaxed);
+        }
         return true;
     }
 
@@ -1276,7 +1284,11 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
         }
     }
 
-    g_stat_ally_motor_calls.fetch_add(1u, std::memory_order_relaxed);
+    thread_local uint32_t t_ally_calls = 0u;
+    const uint32_t ac = ++t_ally_calls;
+    if (ac == 1u || (ac & 63u) == 0u) {
+        g_stat_ally_motor_calls.fetch_add((ac == 1u) ? 1u : 64u, std::memory_order_relaxed);
+    }
     if (prereserves != 0u) {
         g_stat_ally_motor_prereserves.fetch_add(prereserves, std::memory_order_relaxed);
     }
@@ -1906,8 +1918,13 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         }
     }
 
-    g_stat_dijk_hits.fetch_add(1u, std::memory_order_relaxed);
-    g_stat_dijk_replays.fetch_add(1u, std::memory_order_relaxed);
+    thread_local uint32_t t_dijk_hits = 0u;
+    const uint32_t dh = ++t_dijk_hits;
+    if (dh == 1u || (dh & 63u) == 0u) {
+        const uint64_t inc = (dh == 1u) ? 1u : 64u;
+        g_stat_dijk_hits.fetch_add(inc, std::memory_order_relaxed);
+        g_stat_dijk_replays.fetch_add(inc, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -2519,7 +2536,11 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
     g_fn_arr4_resize(self + 0x60, *reinterpret_cast<const int32_t*>(gs + 0x2EC), &neg1);
     *reinterpret_cast<int32_t*>(self + 0x3C) = 0;
 
-    g_stat_sparse_retain_resets.fetch_add(1u, std::memory_order_relaxed);
+    thread_local uint32_t t_sp_resets = 0u;
+    const uint32_t sr = ++t_sp_resets;
+    if (sr == 1u || (sr & 63u) == 0u) {
+        g_stat_sparse_retain_resets.fetch_add((sr == 1u) ? 1u : 64u, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -2529,13 +2550,43 @@ bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) n
     uint8_t* const dense = *reinterpret_cast<uint8_t* const*>(self + 0x18);
     if (!dense) return false;
 
-    SparseRetainSlot* const slot = FindActiveSparseSlotLocked(reinterpret_cast<uintptr_t>(self));
-    if (!slot) return false;
+    const uintptr_t self_u = reinterpret_cast<uintptr_t>(self);
+    thread_local uintptr_t t_last_sp  = 0u;
+    thread_local uint32_t  t_last_idx = 0u;
 
-    const bool hit = (slot->dense_ptr.load(std::memory_order_relaxed) == dense) &&
-                     (sz < slot->retained_hwm.load(std::memory_order_relaxed));
-    slot->state.store(2u, std::memory_order_release);
-    if (!hit) {
+    const SparseRetainSlot* found = nullptr;
+    if (t_last_sp == self_u) {
+        const SparseRetainSlot& s = g_sparse_retain_tbl[t_last_idx];
+        if (s.state.load(std::memory_order_acquire) == 2u &&
+            s.sparse_ptr.load(std::memory_order_relaxed) == self_u) {
+            found = &s;
+        }
+    }
+    if (!found) {
+        uint32_t idx = HashPtrU32(self_u) & kSparseTableMask;
+        for (uint32_t probe = 0u; probe < 64u; ++probe) {
+            const SparseRetainSlot& s = g_sparse_retain_tbl[idx];
+            for (uint32_t retry = 0u; retry < 64u; ++retry) {
+                const uint8_t st = s.state.load(std::memory_order_acquire);
+                if (st == 1u) {
+                    _mm_pause();
+                    continue;
+                }
+                if (st == 2u && s.sparse_ptr.load(std::memory_order_relaxed) == self_u) {
+                    found = &s;
+                    t_last_sp  = self_u;
+                    t_last_idx = idx;
+                }
+                break;
+            }
+            if (found) break;
+            idx = (idx + 1u) & kSparseTableMask;
+        }
+        if (!found) return false;
+    }
+
+    if (found->dense_ptr.load(std::memory_order_relaxed) != dense ||
+        sz >= found->retained_hwm.load(std::memory_order_relaxed)) {
         return false;
     }
 
@@ -2547,7 +2598,11 @@ bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) n
     *reinterpret_cast<int32_t*>(elem + 0x24)  = 0;
     *reinterpret_cast<int32_t*>(elem + 0x3C)  = 0;
 
-    g_stat_sparse_retain_reuses.fetch_add(1u, std::memory_order_relaxed);
+    thread_local uint32_t t_sp_reuses = 0u;
+    const uint32_t rr = ++t_sp_reuses;
+    if (rr == 1u || (rr & 63u) == 0u) {
+        g_stat_sparse_retain_reuses.fetch_add((rr == 1u) ? 1u : 64u, std::memory_order_relaxed);
+    }
     return true;
 }
 
