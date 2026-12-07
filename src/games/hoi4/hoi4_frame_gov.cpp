@@ -255,6 +255,10 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     pol.idle_input_grace_ms   = cfg.fg_idle_grace_ms;
     g_gov.Init(pol);
 
+    if (!cfg.fg_speed5_decouple && cfg.bg_render_interval_ms <= 0.0 && !cfg.startup_skip_vsync) {
+        return false;
+    }
+
     const auto& s = hoi4_sigs::g_sigs;
     bool any = false;
 

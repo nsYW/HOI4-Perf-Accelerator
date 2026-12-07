@@ -11000,7 +11000,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     // Dynamic @TAG/@STATE/@NUMBER prefix zero-alloc, Effect Engine, Array/Variable Fast-Path,
     // COrder striped SeqLock GetRootGroup/GetParentGroup + SSE2 FindOwnerOf, SSE2 AccumulateSubUnitStats,
     // EquipPool SSE2, Land A* ERMS, and CGui::CleanupDeletedGuiObjects Null-Crash Shield.
-    {
+    if (cfg.wave27_stutter_and_workers) {
         if (!g_fn_sv_guard_ctor_w25 && s.rva_sv_guard_ctor) {
             g_fn_sv_guard_ctor_w25 = reinterpret_cast<FnSvGuardCtorW25>(host_base + s.rva_sv_guard_ctor);
         }
@@ -11042,7 +11042,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     }
 
     // Per-country LPT + lock-free dual-end P/E-core ParallelFor dispatcher (hoi4_lpt_sched.cpp)
-    {
+    if (cfg.wave27_stutter_and_workers) {
         LptSchedContext lpt_ctx{};
         lpt_ctx.is_ecore_fn      = cfg.is_ecore_fn;
         lpt_ctx.off_gs_countries = g_off_gs_countries;
@@ -11052,7 +11052,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     }
 
     // Scripted event/collapse theatre batching, CArea rebuild & diplomacy target collection
-    {
+    if (cfg.wave27_stutter_and_workers) {
         CollapseAccelContext cctx{};
         cctx.gamestate_slot       = g_gamestate_slot;
         cctx.tag_get_country_fn   = g_orig_tag_get_country
@@ -11069,7 +11069,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     }
 
     // Module B: P-WCH Supply Dijkstra Witness, Naval Output-Diff, TLS FlatGenMemo, S-FOLD Hub Hoist & SparseRetain
-    {
+    if (cfg.wave27_stutter_and_workers) {
         hoi4_accel::SupplyPwchContext pwch_ctx{};
         pwch_ctx.calc_hub_cost_fn              = g_dijk_calc_hub_cost;
         pwch_ctx.arr4_push_fn                  = reinterpret_cast<hoi4_accel::SupplyPwchContext::FnArr4PushBack>(g_dijk_arr4_push_fn);
@@ -11092,7 +11092,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     }
 
     // Module C: K-SWI FlagIndex, Layer-2 W^X Bool-Trigger JIT, CHasIdeaTrigger SSE2 & S-FOLD Offsite Trade Coalescer
-    {
+    if (cfg.wave27_stutter_and_workers) {
         uint32_t inst = 0u, fail = 0u;
         hoi4_accel::InstallKswiJitHooks(host_base, s, inst, fail);
         g_kswi_jit_hooked = inst;
@@ -11100,7 +11100,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     }
 
     // Module D: J-ZMC 512B Modifier Shadow, Non-Tooltip AddToModifier, Zero-Alloc ScriptVar & StrHash/Trade Fast-Paths
-    {
+    if (cfg.wave27_stutter_and_workers) {
         uint32_t inst = 0u, fail = 0u;
         hoi4_accel::InstallJzmcAccelHooks(host_base, s, inst, fail);
         g_jzmc_accel_hooked = inst;
