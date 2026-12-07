@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -29,12 +30,13 @@ struct ParallelRange {
 
 using FnParFor          = void(__fastcall*)(ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg);
 using FnWorkerLambda    = void(__fastcall*)(void* task_obj);
+using FnParForFallback  = void(__fastcall*)(const void* capture, const int32_t range_pair[2]);
 using FnCtryHourlyBody  = void(__fastcall*)(void* ctry, int32_t flag);
 using FnCtryDailyBody   = void(__fastcall*)(void* ctry);
 using FnSupCtryBody     = void(__fastcall*)(void* sup_obj);
 using FnAiV2            = void(__fastcall*)(void* ai_obj);
 
-using LptDispatcher = ckit::sched::DualEndLptDispatcher<1024u, 9u>;
+using LptDispatcher = ckit::sched::DualEndLptDispatcher<4096u, 9u, 8192u>;
 
 LptSchedContext g_lpt_ctx{};
 uint32_t        g_lpt_hooks_installed = 0u;
@@ -44,6 +46,12 @@ LptDispatcher   g_disp_ai_update{};
 LptDispatcher   g_disp_ctry_hourly{};
 LptDispatcher   g_disp_ctry_daily{};
 LptDispatcher   g_disp_sup_ctry{};
+LptDispatcher   g_disp_sup_nonlocal{};
+LptDispatcher   g_disp_ctry_daily2{};
+LptDispatcher   g_disp_active_ctry{};
+LptDispatcher   g_disp_trade_p2{};
+LptDispatcher   g_disp_sup_score{};
+LptDispatcher   g_disp_sup_rail{};
 
 FnParFor        g_orig_parfor_ai_update   = nullptr;
 FnWorkerLambda  g_orig_lambda_ai_update   = nullptr;
@@ -59,6 +67,30 @@ FnCtryDailyBody g_fn_ctry_daily_body      = nullptr;
 FnParFor        g_orig_parfor_sup_ctry    = nullptr;
 FnWorkerLambda  g_orig_lambda_sup_ctry    = nullptr;
 FnSupCtryBody   g_fn_sup_ctry_body        = nullptr;
+
+FnParFor         g_orig_parfor_sup_nonlocal = nullptr;
+FnWorkerLambda   g_orig_lambda_sup_nonlocal = nullptr;
+FnParForFallback g_fb_sup_nonlocal          = nullptr;
+
+FnParFor         g_orig_parfor_ctry_daily2  = nullptr;
+FnWorkerLambda   g_orig_lambda_ctry_daily2  = nullptr;
+FnParForFallback g_fb_ctry_daily2           = nullptr;
+
+FnParFor         g_orig_parfor_active_ctry  = nullptr;
+FnWorkerLambda   g_orig_lambda_active_ctry  = nullptr;
+FnParForFallback g_fb_active_ctry           = nullptr;
+
+FnParFor         g_orig_parfor_trade_p2     = nullptr;
+FnWorkerLambda   g_orig_lambda_trade_p2     = nullptr;
+FnParForFallback g_fb_trade_p2              = nullptr;
+
+FnParFor         g_orig_parfor_sup_score    = nullptr;
+FnWorkerLambda   g_orig_lambda_sup_score    = nullptr;
+FnParForFallback g_fb_sup_score             = nullptr;
+
+FnParFor         g_orig_parfor_sup_rail     = nullptr;
+FnWorkerLambda   g_orig_lambda_sup_rail     = nullptr;
+FnParForFallback g_fb_sup_rail              = nullptr;
 
 __forceinline bool IsECoreWorker() noexcept {
     return g_lpt_ctx.is_ecore_fn ? g_lpt_ctx.is_ecore_fn() : false;
@@ -81,9 +113,70 @@ struct DispatchGuard {
     ~DispatchGuard() noexcept { disp.EndDispatch(); }
 };
 
-__forceinline uintptr_t MixSupCtryToken(const uint8_t* idx_arr, const uint8_t* sys) noexcept {
-    return reinterpret_cast<uintptr_t>(idx_arr) ^
-           (reinterpret_cast<uintptr_t>(sys) * 0x9E3779B97F4A7C15ULL);
+__forceinline uintptr_t MixPtrToken(const uint8_t* a, const uint8_t* b) noexcept {
+    return reinterpret_cast<uintptr_t>(a) ^
+           (reinterpret_cast<uintptr_t>(b) * 0x9E3779B97F4A7C15ULL);
+}
+
+// Detects whether a resolved worker lambda expects direct `ctx*` in RCX (unwrapped past a 9-byte
+// `mov rcx,[rcx+8]; jmp` tail-call thunk) or `task_obj*` in RCX (loads `ctx = [rcx+8]` internally).
+bool DetectDirectCtxLambdaAbi(uintptr_t lambda_addr) noexcept {
+    if (!lambda_addr) return false;
+    uint8_t buf[0x60]{};
+    uint32_t len = 0x60u;
+    if (!eng::patch::SafeReadBytes(lambda_addr, buf, len)) {
+        len = 0x40u;
+        if (!eng::patch::SafeReadBytes(lambda_addr, buf, len)) {
+            return false;
+        }
+    }
+    for (uint32_t m = 0u; m + 3u <= len; ++m) {
+        if (m + 4u <= len &&
+            (buf[m] == 0x48u || buf[m] == 0x4Cu) && buf[m + 1u] == 0x8Bu &&
+            (buf[m + 2u] & 0xC7u) == 0x41u && buf[m + 3u] == 0x08u) {
+            return false; // loads ctx from [rcx+8] => task_obj* ABI
+        }
+        if (buf[m] == 0xF0u &&
+            ((buf[m + 1u] == 0x0Fu && buf[m + 2u] == 0xC1u) ||
+             (m + 4u <= len && (buf[m + 1u] & 0xF0u) == 0x40u &&
+              buf[m + 2u] == 0x0Fu && buf[m + 3u] == 0xC1u))) {
+            return true; // reaches lock xadd directly without [rcx+8] => direct-ctx ABI
+        }
+    }
+    return false;
+}
+
+template <bool kDirectCtx>
+__forceinline void RunLptFallbackWorker(void* arg,
+                                        LptDispatcher& disp,
+                                        FnWorkerLambda orig_lm,
+                                        FnParForFallback fb,
+                                        bool two_ptr_token) {
+    const uint8_t* const ctx = kDirectCtx
+        ? reinterpret_cast<const uint8_t*>(arg)
+        : *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(arg) + 8);
+    const int32_t   start = *reinterpret_cast<const int32_t*>(ctx + 0x14);
+    const uint32_t  n     = *reinterpret_cast<const uint32_t*>(ctx + 0x18);
+    const uintptr_t tok   = two_ptr_token
+        ? MixPtrToken(*reinterpret_cast<const uint8_t* const*>(ctx + 0x28),
+                      *reinterpret_cast<const uint8_t* const*>(ctx + 0x30))
+        : *reinterpret_cast<const uintptr_t*>(ctx + 0x28);
+    if (start != 0 || !disp.MatchesWorker(n, tok)) {
+        orig_lm(arg);
+        return;
+    }
+
+    const void* const cap_ptr = ctx + 0x28;
+    const bool from_tail      = IsECoreWorker();
+    for (;;) {
+        const int32_t slot = disp.PopSlot(from_tail);
+        if (slot < 0) break;
+        const uint32_t idx = disp.OriginalIndex(slot);
+        const int32_t range_pair[2] = { static_cast<int32_t>(idx), static_cast<int32_t>(idx + 1u) };
+        const uint64_t t0 = __rdtsc();
+        fb(cap_ptr, range_pair);
+        disp.RecordSlotCycles(slot, __rdtsc() - t0);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -112,14 +205,16 @@ void __fastcall DetourParForAiUpdate(
     g_orig_parfor_ai_update(range, capture, mgr, dep, dbg);
 }
 
-void __fastcall DetourLambdaAiUpdate(void* task_obj) {
-    const uint8_t* const ctx = *reinterpret_cast<const uint8_t* const*>(
-        reinterpret_cast<const uint8_t*>(task_obj) + 8);
+template <bool kDirectCtx>
+void __fastcall DetourLambdaAiUpdate(void* arg) {
+    const uint8_t* const ctx = kDirectCtx
+        ? reinterpret_cast<const uint8_t*>(arg)
+        : *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(arg) + 8);
     const int32_t   start = *reinterpret_cast<const int32_t*>(ctx + 0x14);
     const uint32_t  n     = *reinterpret_cast<const uint32_t*>(ctx + 0x18);
     const uintptr_t tok   = *reinterpret_cast<const uintptr_t*>(ctx + 0x28);
     if (start != 0 || !g_disp_ai_update.MatchesWorker(n, tok)) {
-        g_orig_lambda_ai_update(task_obj);
+        g_orig_lambda_ai_update(arg);
         return;
     }
 
@@ -164,14 +259,16 @@ void __fastcall DetourParForCtryHourly(
     g_orig_parfor_ctry_hourly(range, capture, mgr, dep, dbg);
 }
 
-void __fastcall DetourLambdaCtryHourly(void* task_obj) {
-    const uint8_t* const ctx = *reinterpret_cast<const uint8_t* const*>(
-        reinterpret_cast<const uint8_t*>(task_obj) + 8);
+template <bool kDirectCtx>
+void __fastcall DetourLambdaCtryHourly(void* arg) {
+    const uint8_t* const ctx = kDirectCtx
+        ? reinterpret_cast<const uint8_t*>(arg)
+        : *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(arg) + 8);
     const int32_t   start = *reinterpret_cast<const int32_t*>(ctx + 0x14);
     const uint32_t  n     = *reinterpret_cast<const uint32_t*>(ctx + 0x18);
     const uintptr_t tok   = *reinterpret_cast<const uintptr_t*>(ctx + 0x28);
     if (start != 0 || !g_disp_ctry_hourly.MatchesWorker(n, tok)) {
-        g_orig_lambda_ctry_hourly(task_obj);
+        g_orig_lambda_ctry_hourly(arg);
         return;
     }
 
@@ -228,14 +325,16 @@ void __fastcall DetourParForCtryDaily(
     g_orig_parfor_ctry_daily(range, capture, mgr, dep, dbg);
 }
 
-void __fastcall DetourLambdaCtryDaily(void* task_obj) {
-    const uint8_t* const ctx = *reinterpret_cast<const uint8_t* const*>(
-        reinterpret_cast<const uint8_t*>(task_obj) + 8);
+template <bool kDirectCtx>
+void __fastcall DetourLambdaCtryDaily(void* arg) {
+    const uint8_t* const ctx = kDirectCtx
+        ? reinterpret_cast<const uint8_t*>(arg)
+        : *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(arg) + 8);
     const int32_t   start = *reinterpret_cast<const int32_t*>(ctx + 0x14);
     const uint32_t  n     = *reinterpret_cast<const uint32_t*>(ctx + 0x18);
     const uintptr_t tok   = *reinterpret_cast<const uintptr_t*>(ctx + 0x28);
     if (start != 0 || !g_disp_ctry_daily.MatchesWorker(n, tok)) {
-        g_orig_lambda_ctry_daily(task_obj);
+        g_orig_lambda_ctry_daily(arg);
         return;
     }
 
@@ -281,7 +380,7 @@ void __fastcall DetourParForSupCtry(
                     }
                     keys[i] = reinterpret_cast<uintptr_t>(slots[si]);
                 }
-                if (bounds_ok && g_disp_sup_ctry.BeginDispatch(n, MixSupCtryToken(idx_arr, sys), keys)) {
+                if (bounds_ok && g_disp_sup_ctry.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_ctry };
                     g_orig_parfor_sup_ctry(range, capture, mgr, dep, dbg);
                     return;
@@ -292,15 +391,17 @@ void __fastcall DetourParForSupCtry(
     g_orig_parfor_sup_ctry(range, capture, mgr, dep, dbg);
 }
 
-void __fastcall DetourLambdaSupCtry(void* task_obj) {
-    const uint8_t* const ctx     = *reinterpret_cast<const uint8_t* const*>(
-        reinterpret_cast<const uint8_t*>(task_obj) + 8);
+template <bool kDirectCtx>
+void __fastcall DetourLambdaSupCtry(void* arg) {
+    const uint8_t* const ctx = kDirectCtx
+        ? reinterpret_cast<const uint8_t*>(arg)
+        : *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(arg) + 8);
     const int32_t        start   = *reinterpret_cast<const int32_t*>(ctx + 0x14);
     const uint32_t       n       = *reinterpret_cast<const uint32_t*>(ctx + 0x18);
     const uint8_t* const idx_arr = *reinterpret_cast<const uint8_t* const*>(ctx + 0x28);
     const uint8_t* const sys     = *reinterpret_cast<const uint8_t* const*>(ctx + 0x30);
-    if (start != 0 || !g_disp_sup_ctry.MatchesWorker(n, MixSupCtryToken(idx_arr, sys))) {
-        g_orig_lambda_sup_ctry(task_obj);
+    if (start != 0 || !g_disp_sup_ctry.MatchesWorker(n, MixPtrToken(idx_arr, sys))) {
+        g_orig_lambda_sup_ctry(arg);
         return;
     }
 
@@ -318,12 +419,224 @@ void __fastcall DetourLambdaSupCtry(void* task_obj) {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Site 5: Supply NonLocal/Dijkstra ParallelFor (capture+0x00 = idx_arr*, +0x08 = CSupplySys*)
+// -----------------------------------------------------------------------------
+void __fastcall DetourParForSupNonLocal(
+    ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
+    uint32_t n = 0u;
+    if (RangeEligibleForLpt(range, capture, n)) {
+        const uint8_t* const idx_arr = *reinterpret_cast<const uint8_t* const*>(capture);
+        const uint8_t* const sys     = *reinterpret_cast<const uint8_t* const*>(
+            reinterpret_cast<const uint8_t*>(capture) + 8);
+        if (idx_arr && sys && *reinterpret_cast<const int32_t*>(idx_arr + 0x0C) >= static_cast<int32_t>(n)) {
+            const int32_t* const idx_data   = *reinterpret_cast<const int32_t* const*>(idx_arr);
+            const uint8_t* const nodes_base = *reinterpret_cast<const uint8_t* const*>(sys + 0x120);
+            if (idx_data && nodes_base) {
+                uintptr_t keys[LptDispatcher::kMaxCount];
+                for (uint32_t i = 0u; i < n; ++i) {
+                    keys[i] = reinterpret_cast<uintptr_t>(nodes_base) +
+                              static_cast<uintptr_t>(static_cast<uint32_t>(idx_data[i])) * 0x320ULL;
+                }
+                if (g_disp_sup_nonlocal.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                    DispatchGuard guard{ g_disp_sup_nonlocal };
+                    g_orig_parfor_sup_nonlocal(range, capture, mgr, dep, dbg);
+                    return;
+                }
+            }
+        }
+    }
+    g_orig_parfor_sup_nonlocal(range, capture, mgr, dep, dbg);
+}
+
+template <bool kDirectCtx>
+void __fastcall DetourLambdaSupNonLocal(void* arg) {
+    RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_nonlocal, g_orig_lambda_sup_nonlocal, g_fb_sup_nonlocal, true);
+}
+
+// -----------------------------------------------------------------------------
+// Site 6: country.daily_parallel ParallelFor (capture+0x00 = Cap*{gs*, arg2, idx_arr*})
+// -----------------------------------------------------------------------------
+void __fastcall DetourParForCtryDaily2(
+    ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
+    uint32_t n = 0u;
+    if (RangeEligibleForLpt(range, capture, n) && g_lpt_ctx.off_gs_countries != 0u) {
+        const uint8_t* const cap = *reinterpret_cast<const uint8_t* const*>(capture);
+        if (cap) {
+            const uint8_t* const gs      = *reinterpret_cast<const uint8_t* const*>(cap);
+            const uint8_t* const idx_arr = *reinterpret_cast<const uint8_t* const*>(cap + 0x10);
+            if (gs && idx_arr && *reinterpret_cast<const int32_t*>(idx_arr + 0x0C) >= static_cast<int32_t>(n)) {
+                const int32_t* const idx_data = *reinterpret_cast<const int32_t* const*>(idx_arr);
+                void* const* const countries  = *reinterpret_cast<void* const* const*>(gs + g_lpt_ctx.off_gs_countries);
+                const int32_t ctry_cnt        = *reinterpret_cast<const int32_t*>(gs + g_lpt_ctx.off_gs_countries + 0x0Cu);
+                if (idx_data && countries && ctry_cnt > 0) {
+                    uintptr_t keys[LptDispatcher::kMaxCount];
+                    bool bounds_ok = true;
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        const int32_t ci = idx_data[i];
+                        if (ci < 0 || ci >= ctry_cnt) {
+                            bounds_ok = false;
+                            break;
+                        }
+                        keys[i] = reinterpret_cast<uintptr_t>(countries[ci]);
+                    }
+                    if (bounds_ok && g_disp_ctry_daily2.BeginDispatch(n, reinterpret_cast<uintptr_t>(cap), keys)) {
+                        DispatchGuard guard{ g_disp_ctry_daily2 };
+                        g_orig_parfor_ctry_daily2(range, capture, mgr, dep, dbg);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    g_orig_parfor_ctry_daily2(range, capture, mgr, dep, dbg);
+}
+
+template <bool kDirectCtx>
+void __fastcall DetourLambdaCtryDaily2(void* arg) {
+    RunLptFallbackWorker<kDirectCtx>(arg, g_disp_ctry_daily2, g_orig_lambda_ctry_daily2, g_fb_ctry_daily2, false);
+}
+
+// -----------------------------------------------------------------------------
+// Site 7: Active countries ParallelFor (capture+0x00 = Cap*{CPdxArray<Obj*>*, Ctx*})
+// -----------------------------------------------------------------------------
+void __fastcall DetourParForActiveCtry(
+    ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
+    uint32_t n = 0u;
+    if (RangeEligibleForLpt(range, capture, n)) {
+        const uint8_t* const cap = *reinterpret_cast<const uint8_t* const*>(capture);
+        if (cap) {
+            const uint8_t* const arr = *reinterpret_cast<const uint8_t* const*>(cap);
+            if (arr && *reinterpret_cast<const int32_t*>(arr + 0x0C) >= static_cast<int32_t>(n)) {
+                void* const* const data = *reinterpret_cast<void* const* const*>(arr);
+                if (data) {
+                    uintptr_t keys[LptDispatcher::kMaxCount];
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        keys[i] = reinterpret_cast<uintptr_t>(data[i]);
+                    }
+                    if (g_disp_active_ctry.BeginDispatch(n, reinterpret_cast<uintptr_t>(cap), keys)) {
+                        DispatchGuard guard{ g_disp_active_ctry };
+                        g_orig_parfor_active_ctry(range, capture, mgr, dep, dbg);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    g_orig_parfor_active_ctry(range, capture, mgr, dep, dbg);
+}
+
+template <bool kDirectCtx>
+void __fastcall DetourLambdaActiveCtry(void* arg) {
+    RunLptFallbackWorker<kDirectCtx>(arg, g_disp_active_ctry, g_orig_lambda_active_ctry, g_fb_active_ctry, false);
+}
+
+// -----------------------------------------------------------------------------
+// Site 8: Trade Phase 2 ParallelFor (capture+0x00 = CPdxArray<Triple24B>*)
+// -----------------------------------------------------------------------------
+void __fastcall DetourParForTradeP2(
+    ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
+    uint32_t n = 0u;
+    if (RangeEligibleForLpt(range, capture, n)) {
+        const uint8_t* const arr = *reinterpret_cast<const uint8_t* const*>(capture);
+        if (arr && *reinterpret_cast<const int32_t*>(arr + 0x0C) >= static_cast<int32_t>(n)) {
+            const uint8_t* const data = *reinterpret_cast<const uint8_t* const*>(arr);
+            if (data) {
+                uintptr_t keys[LptDispatcher::kMaxCount];
+                for (uint32_t i = 0u; i < n; ++i) {
+                    keys[i] = *reinterpret_cast<const uintptr_t*>(data + static_cast<size_t>(i) * 24u + 0x10u);
+                }
+                if (g_disp_trade_p2.BeginDispatch(n, reinterpret_cast<uintptr_t>(arr), keys)) {
+                    DispatchGuard guard{ g_disp_trade_p2 };
+                    g_orig_parfor_trade_p2(range, capture, mgr, dep, dbg);
+                    return;
+                }
+            }
+        }
+    }
+    g_orig_parfor_trade_p2(range, capture, mgr, dep, dbg);
+}
+
+template <bool kDirectCtx>
+void __fastcall DetourLambdaTradeP2(void* arg) {
+    RunLptFallbackWorker<kDirectCtx>(arg, g_disp_trade_p2, g_orig_lambda_trade_p2, g_fb_trade_p2, false);
+}
+
+// -----------------------------------------------------------------------------
+// Site 9: Supply score flow ParallelFor (capture+0x00 = CPdxArray<Entry0xD8>*, +0x08 = CSupplySys*)
+// -----------------------------------------------------------------------------
+void __fastcall DetourParForSupScore(
+    ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
+    uint32_t n = 0u;
+    if (RangeEligibleForLpt(range, capture, n)) {
+        const uint8_t* const arr = *reinterpret_cast<const uint8_t* const*>(capture);
+        const uint8_t* const sys = *reinterpret_cast<const uint8_t* const*>(
+            reinterpret_cast<const uint8_t*>(capture) + 8);
+        if (arr && sys && *reinterpret_cast<const int32_t*>(arr + 0x0C) >= static_cast<int32_t>(n)) {
+            const uint8_t* const data = *reinterpret_cast<const uint8_t* const*>(arr);
+            if (data) {
+                uintptr_t keys[LptDispatcher::kMaxCount];
+                for (uint32_t i = 0u; i < n; ++i) {
+                    keys[i] = reinterpret_cast<uintptr_t>(data + static_cast<size_t>(i) * 0xD8u);
+                }
+                if (g_disp_sup_score.BeginDispatch(n, MixPtrToken(arr, sys), keys)) {
+                    DispatchGuard guard{ g_disp_sup_score };
+                    g_orig_parfor_sup_score(range, capture, mgr, dep, dbg);
+                    return;
+                }
+            }
+        }
+    }
+    g_orig_parfor_sup_score(range, capture, mgr, dep, dbg);
+}
+
+template <bool kDirectCtx>
+void __fastcall DetourLambdaSupScore(void* arg) {
+    RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_score, g_orig_lambda_sup_score, g_fb_sup_score, true);
+}
+
+// -----------------------------------------------------------------------------
+// Site 10: Supply rail rebuild ParallelFor (capture+0x00 = idx_arr*, +0x08 = CSupplySys*)
+// Worker lambda ABI (direct-ctx vs task_obj*) is auto-detected at InstallLptPair time.
+// -----------------------------------------------------------------------------
+void __fastcall DetourParForSupRail(
+    ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
+    uint32_t n = 0u;
+    if (RangeEligibleForLpt(range, capture, n)) {
+        const uint8_t* const idx_arr = *reinterpret_cast<const uint8_t* const*>(capture);
+        const uint8_t* const sys     = *reinterpret_cast<const uint8_t* const*>(
+            reinterpret_cast<const uint8_t*>(capture) + 8);
+        if (idx_arr && sys && *reinterpret_cast<const int32_t*>(idx_arr + 0x0C) >= static_cast<int32_t>(n)) {
+            const int32_t* const idx_data = *reinterpret_cast<const int32_t* const*>(idx_arr);
+            if (idx_data) {
+                uintptr_t keys[LptDispatcher::kMaxCount];
+                for (uint32_t i = 0u; i < n; ++i) {
+                    keys[i] = static_cast<uintptr_t>(static_cast<uint32_t>(idx_data[i])) + 1ULL;
+                }
+                if (g_disp_sup_rail.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                    DispatchGuard guard{ g_disp_sup_rail };
+                    g_orig_parfor_sup_rail(range, capture, mgr, dep, dbg);
+                    return;
+                }
+            }
+        }
+    }
+    g_orig_parfor_sup_rail(range, capture, mgr, dep, dbg);
+}
+
+template <bool kDirectCtx>
+void __fastcall DetourLambdaSupRail(void* arg) {
+    RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_rail, g_orig_lambda_sup_rail, g_fb_sup_rail, true);
+}
+
 bool InstallLptPair(uintptr_t host_base,
                     const char* pf_name, uint32_t pf_rva, uint8_t pf_near, void* pf_detour, void** pf_orig,
-                    const char* lm_name, uint32_t lm_rva, uint8_t lm_near, void* lm_detour, void** lm_orig) noexcept {
+                    const char* lm_name, uint32_t lm_rva, uint8_t lm_near,
+                    void* lm_detour_task_obj, void* lm_detour_direct_ctx, void** lm_orig) noexcept {
     if (!pf_rva || pf_near < 5u || !lm_rva || lm_near < 5u) return false;
     const uintptr_t pf_addr = host_base + pf_rva;
     const uintptr_t lm_addr = host_base + lm_rva;
+    void* const lm_detour   = DetectDirectCtxLambdaAbi(lm_addr) ? lm_detour_direct_ctx : lm_detour_task_obj;
     const size_t pf_abs = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(pf_addr), 24, 14);
     const size_t lm_abs = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(lm_addr), 24, 14);
 
@@ -352,7 +665,9 @@ bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
                        "HOI4_LPT_ParFor_AIUpdate", s.rva_parfor_ai_update, s.near_parfor_ai_update,
                        reinterpret_cast<void*>(&DetourParForAiUpdate), reinterpret_cast<void**>(&g_orig_parfor_ai_update),
                        "HOI4_LPT_Lambda_AIUpdate", s.rva_lambda_ai_update, s.near_lambda_ai_update,
-                       reinterpret_cast<void*>(&DetourLambdaAiUpdate), reinterpret_cast<void**>(&g_orig_lambda_ai_update))) {
+                       reinterpret_cast<void*>(&DetourLambdaAiUpdate<false>),
+                       reinterpret_cast<void*>(&DetourLambdaAiUpdate<true>),
+                       reinterpret_cast<void**>(&g_orig_lambda_ai_update))) {
         any = true;
     }
 
@@ -362,7 +677,9 @@ bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
                            "HOI4_LPT_ParFor_CtryHourly", s.rva_parfor_ctry_hourly, s.near_parfor_ctry_hourly,
                            reinterpret_cast<void*>(&DetourParForCtryHourly), reinterpret_cast<void**>(&g_orig_parfor_ctry_hourly),
                            "HOI4_LPT_Lambda_CtryHourly", s.rva_lambda_ctry_hourly, s.near_lambda_ctry_hourly,
-                           reinterpret_cast<void*>(&DetourLambdaCtryHourly), reinterpret_cast<void**>(&g_orig_lambda_ctry_hourly))) {
+                           reinterpret_cast<void*>(&DetourLambdaCtryHourly<false>),
+                           reinterpret_cast<void*>(&DetourLambdaCtryHourly<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_ctry_hourly))) {
             any = true;
         }
     }
@@ -373,7 +690,9 @@ bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
                            "HOI4_LPT_ParFor_CtryDaily", s.rva_parfor_ctry_daily, s.near_parfor_ctry_daily,
                            reinterpret_cast<void*>(&DetourParForCtryDaily), reinterpret_cast<void**>(&g_orig_parfor_ctry_daily),
                            "HOI4_LPT_Lambda_CtryDaily", s.rva_lambda_ctry_daily, s.near_lambda_ctry_daily,
-                           reinterpret_cast<void*>(&DetourLambdaCtryDaily), reinterpret_cast<void**>(&g_orig_lambda_ctry_daily))) {
+                           reinterpret_cast<void*>(&DetourLambdaCtryDaily<false>),
+                           reinterpret_cast<void*>(&DetourLambdaCtryDaily<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_ctry_daily))) {
             any = true;
         }
     }
@@ -384,7 +703,87 @@ bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
                            "HOI4_LPT_ParFor_SupCtry", s.rva_parfor_sup_ctry, s.near_parfor_sup_ctry,
                            reinterpret_cast<void*>(&DetourParForSupCtry), reinterpret_cast<void**>(&g_orig_parfor_sup_ctry),
                            "HOI4_LPT_Lambda_SupCtry", s.rva_lambda_sup_ctry, s.near_lambda_sup_ctry,
-                           reinterpret_cast<void*>(&DetourLambdaSupCtry), reinterpret_cast<void**>(&g_orig_lambda_sup_ctry))) {
+                           reinterpret_cast<void*>(&DetourLambdaSupCtry<false>),
+                           reinterpret_cast<void*>(&DetourLambdaSupCtry<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_sup_ctry))) {
+            any = true;
+        }
+    }
+
+    if (s.rva_fb_sup_nonlocal) {
+        g_fb_sup_nonlocal = reinterpret_cast<FnParForFallback>(host_base + s.rva_fb_sup_nonlocal);
+        if (InstallLptPair(host_base,
+                           "HOI4_LPT_ParFor_SupNonLocal", s.rva_parfor_sup_nonlocal, s.near_parfor_sup_nonlocal,
+                           reinterpret_cast<void*>(&DetourParForSupNonLocal), reinterpret_cast<void**>(&g_orig_parfor_sup_nonlocal),
+                           "HOI4_LPT_Lambda_SupNonLocal", s.rva_lambda_sup_nonlocal, s.near_lambda_sup_nonlocal,
+                           reinterpret_cast<void*>(&DetourLambdaSupNonLocal<false>),
+                           reinterpret_cast<void*>(&DetourLambdaSupNonLocal<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_sup_nonlocal))) {
+            any = true;
+        }
+    }
+
+    if (s.rva_fb_ctry_daily2 && g_lpt_ctx.off_gs_countries != 0u) {
+        g_fb_ctry_daily2 = reinterpret_cast<FnParForFallback>(host_base + s.rva_fb_ctry_daily2);
+        if (InstallLptPair(host_base,
+                           "HOI4_LPT_ParFor_CtryDaily2", s.rva_parfor_ctry_daily2, s.near_parfor_ctry_daily2,
+                           reinterpret_cast<void*>(&DetourParForCtryDaily2), reinterpret_cast<void**>(&g_orig_parfor_ctry_daily2),
+                           "HOI4_LPT_Lambda_CtryDaily2", s.rva_lambda_ctry_daily2, s.near_lambda_ctry_daily2,
+                           reinterpret_cast<void*>(&DetourLambdaCtryDaily2<false>),
+                           reinterpret_cast<void*>(&DetourLambdaCtryDaily2<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_ctry_daily2))) {
+            any = true;
+        }
+    }
+
+    if (s.rva_fb_active_ctry) {
+        g_fb_active_ctry = reinterpret_cast<FnParForFallback>(host_base + s.rva_fb_active_ctry);
+        if (InstallLptPair(host_base,
+                           "HOI4_LPT_ParFor_ActiveCtry", s.rva_parfor_active_ctry, s.near_parfor_active_ctry,
+                           reinterpret_cast<void*>(&DetourParForActiveCtry), reinterpret_cast<void**>(&g_orig_parfor_active_ctry),
+                           "HOI4_LPT_Lambda_ActiveCtry", s.rva_lambda_active_ctry, s.near_lambda_active_ctry,
+                           reinterpret_cast<void*>(&DetourLambdaActiveCtry<false>),
+                           reinterpret_cast<void*>(&DetourLambdaActiveCtry<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_active_ctry))) {
+            any = true;
+        }
+    }
+
+    if (s.rva_fb_trade_p2) {
+        g_fb_trade_p2 = reinterpret_cast<FnParForFallback>(host_base + s.rva_fb_trade_p2);
+        if (InstallLptPair(host_base,
+                           "HOI4_LPT_ParFor_TradeP2", s.rva_parfor_trade_p2, s.near_parfor_trade_p2,
+                           reinterpret_cast<void*>(&DetourParForTradeP2), reinterpret_cast<void**>(&g_orig_parfor_trade_p2),
+                           "HOI4_LPT_Lambda_TradeP2", s.rva_lambda_trade_p2, s.near_lambda_trade_p2,
+                           reinterpret_cast<void*>(&DetourLambdaTradeP2<false>),
+                           reinterpret_cast<void*>(&DetourLambdaTradeP2<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_trade_p2))) {
+            any = true;
+        }
+    }
+
+    if (s.rva_fb_sup_score) {
+        g_fb_sup_score = reinterpret_cast<FnParForFallback>(host_base + s.rva_fb_sup_score);
+        if (InstallLptPair(host_base,
+                           "HOI4_LPT_ParFor_SupScore", s.rva_parfor_sup_score, s.near_parfor_sup_score,
+                           reinterpret_cast<void*>(&DetourParForSupScore), reinterpret_cast<void**>(&g_orig_parfor_sup_score),
+                           "HOI4_LPT_Lambda_SupScore", s.rva_lambda_sup_score, s.near_lambda_sup_score,
+                           reinterpret_cast<void*>(&DetourLambdaSupScore<false>),
+                           reinterpret_cast<void*>(&DetourLambdaSupScore<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_sup_score))) {
+            any = true;
+        }
+    }
+
+    if (s.rva_fb_sup_rail) {
+        g_fb_sup_rail = reinterpret_cast<FnParForFallback>(host_base + s.rva_fb_sup_rail);
+        if (InstallLptPair(host_base,
+                           "HOI4_LPT_ParFor_SupRail", s.rva_parfor_sup_rail, s.near_parfor_sup_rail,
+                           reinterpret_cast<void*>(&DetourParForSupRail), reinterpret_cast<void**>(&g_orig_parfor_sup_rail),
+                           "HOI4_LPT_Lambda_SupRail", s.rva_lambda_sup_rail, s.near_lambda_sup_rail,
+                           reinterpret_cast<void*>(&DetourLambdaSupRail<false>),
+                           reinterpret_cast<void*>(&DetourLambdaSupRail<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_sup_rail))) {
             any = true;
         }
     }
@@ -397,6 +796,12 @@ void ResetLptSchedHistory() noexcept {
     g_disp_ctry_hourly.ResetHistoryIfIdle();
     g_disp_ctry_daily.ResetHistoryIfIdle();
     g_disp_sup_ctry.ResetHistoryIfIdle();
+    g_disp_sup_nonlocal.ResetHistoryIfIdle();
+    g_disp_ctry_daily2.ResetHistoryIfIdle();
+    g_disp_active_ctry.ResetHistoryIfIdle();
+    g_disp_trade_p2.ResetHistoryIfIdle();
+    g_disp_sup_score.ResetHistoryIfIdle();
+    g_disp_sup_rail.ResetHistoryIfIdle();
 }
 
 LptSchedStats GetLptSchedStats() noexcept {
@@ -407,16 +812,17 @@ LptSchedStats GetLptSchedStats() noexcept {
 }
 
 bool RunLptSchedUnitTests() {
-    // 1. Multi-threaded exact-once execution across mixed P-core (head) & E-core (tail) workers
+    // 1. Multi-threaded exact-once execution across mixed P-core (head) & E-core (tail) workers (4096-item capacity)
     {
-        ckit::sched::DualEndLptDispatcher<1024u, 9u> disp;
-        constexpr uint32_t kN = 257u;
+        auto disp_ptr = std::make_unique<ckit::sched::DualEndLptDispatcher<4096u, 9u>>();
+        auto& disp = *disp_ptr;
+        constexpr uint32_t kN = 1500u;
         uintptr_t keys[kN]{};
         for (uint32_t i = 0u; i < kN; ++i) {
             keys[i] = 0x100000ULL + static_cast<uintptr_t>(i) * 64ULL;
         }
 
-        // Seed EWMA so indices 200, 150, 50 are heaviest (should sort to slots 0, 1, 2)
+        // Seed EWMA so indices 1400, 750, 50 are heaviest (should sort to slots 0, 1, 2)
         if (!disp.BeginDispatch(kN, 0xCAFEu, keys)) {
             printf("[FAIL] LptSched BeginDispatch round 1 failed\n");
             return false;
@@ -431,8 +837,8 @@ bool RunLptSchedUnitTests() {
             if (slot < 0) break;
             const uint32_t orig = disp.OriginalIndex(slot);
             uint64_t cyc = 1000ULL + orig;
-            if (orig == 200u) cyc = 9000000ULL;
-            else if (orig == 150u) cyc = 5000000ULL;
+            if (orig == 1400u) cyc = 9000000ULL;
+            else if (orig == 750u) cyc = 5000000ULL;
             else if (orig == 50u)  cyc = 2000000ULL;
             disp.RecordSlotCycles(slot, cyc);
         }
@@ -443,7 +849,7 @@ bool RunLptSchedUnitTests() {
             printf("[FAIL] LptSched BeginDispatch round 2 failed\n");
             return false;
         }
-        if (disp.OriginalIndex(0) != 200u || disp.OriginalIndex(1) != 150u || disp.OriginalIndex(2) != 50u) {
+        if (disp.OriginalIndex(0) != 1400u || disp.OriginalIndex(1) != 750u || disp.OriginalIndex(2) != 50u) {
             printf("[FAIL] LptSched LPT ordering mismatch (%u, %u, %u)\n",
                    disp.OriginalIndex(0), disp.OriginalIndex(1), disp.OriginalIndex(2));
             return false;
@@ -539,8 +945,8 @@ bool RunLptSchedUnitTests() {
             jctx.arr   = mc->arr;
             jctx.flag  = mc->flag;
             MockTask task{ nullptr, &jctx };
-            std::thread t1([&]() { tl_ecore = false; DetourLambdaCtryHourly(&task); });
-            std::thread t2([&]() { tl_ecore = true;  DetourLambdaCtryHourly(&task); });
+            std::thread t1([&]() { tl_ecore = false; DetourLambdaCtryHourly<false>(&task); });
+            std::thread t2([&]() { tl_ecore = true;  DetourLambdaCtryHourly<false>(&task); });
             t1.join();
             t2.join();
         };
@@ -569,7 +975,101 @@ bool RunLptSchedUnitTests() {
         }
     }
 
-    printf("[PASS] LptSched SDK unit tests (DualEndLptDispatcher exact-once P/E, EWMA LPT sort, nested fallback, CountryHourly E2E)\n");
+    // 3. End-to-end direct-ctx ABI simulation for Site 10 (SupRail: rcx == ctx, fallback delegation)
+    {
+        static std::atomic<uint32_t> s_rail_seen[20]{};
+        for (auto& x : s_rail_seen) x.store(0u);
+
+        int32_t idx_vals[20]{};
+        for (int32_t i = 0; i < 20; ++i) idx_vals[i] = i * 3 + 1;
+        struct MockIdxArr { int32_t* data; int32_t cap; int32_t size; };
+        MockIdxArr idx_arr{ idx_vals, 20, 20 };
+        uint8_t dummy_sys[16]{};
+        struct MockRailCap { MockIdxArr* idx_arr; void* sys; };
+        MockRailCap cap{ &idx_arr, dummy_sys };
+
+        struct MockRailJobCtx {
+            int32_t       cur;
+            int32_t       pad;
+            ParallelRange range;
+            MockIdxArr*   idx_arr;
+            void*         sys;
+        };
+
+        const auto saved_ctx  = g_lpt_ctx;
+        const auto saved_pf   = g_orig_parfor_sup_rail;
+        const auto saved_lm   = g_orig_lambda_sup_rail;
+        const auto saved_fb   = g_fb_sup_rail;
+
+        static thread_local bool tl_ecore_rail = false;
+        g_lpt_ctx.is_ecore_fn = +[]() noexcept -> bool { return tl_ecore_rail; };
+        g_fb_sup_rail = +[](const void* c, const int32_t rp[2]) noexcept {
+            const auto* mc = static_cast<const MockRailCap*>(c);
+            if (!mc || !mc->idx_arr || !mc->sys) return;
+            for (int32_t k = rp[0]; k < rp[1]; ++k) {
+                if (k >= 0 && k < 20) s_rail_seen[k].fetch_add(1u, std::memory_order_relaxed);
+            }
+        };
+        g_orig_parfor_sup_rail = +[](ParallelRange* r, const void* c, void*, void*, const void*) noexcept {
+            const auto* mc = static_cast<const MockRailCap*>(c);
+            MockRailJobCtx jctx{};
+            jctx.range   = *r;
+            jctx.idx_arr = mc->idx_arr;
+            jctx.sys     = mc->sys;
+            // Direct-ctx ABI: pass &jctx directly (no task_obj wrapper)
+            std::thread t1([&]() { tl_ecore_rail = false; DetourLambdaSupRail<true>(&jctx); });
+            std::thread t2([&]() { tl_ecore_rail = true;  DetourLambdaSupRail<true>(&jctx); });
+            t1.join();
+            t2.join();
+        };
+
+        ParallelRange rng{};
+        rng.start       = 0;
+        rng.end         = 20;
+        rng.num_threads = 4;
+        rng.step        = 1;
+        rng.job_type    = 2;
+        DetourParForSupRail(&rng, &cap, nullptr, nullptr, nullptr);
+
+        g_lpt_ctx              = saved_ctx;
+        g_orig_parfor_sup_rail = saved_pf;
+        g_orig_lambda_sup_rail = saved_lm;
+        g_fb_sup_rail          = saved_fb;
+        ResetLptSchedHistory();
+
+        bool ok = true;
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            if (s_rail_seen[i].load() != 1u) ok = false;
+        }
+        if (!ok) {
+            printf("[FAIL] LptSched end-to-end SupRail direct-ctx simulation failed\n");
+            return false;
+        }
+    }
+
+    // 4. Runtime ABI auto-detector verification (task_obj* vs direct-ctx, REX.W/REX.WR + REX lock xadd)
+    {
+        alignas(16) uint8_t code_task_obj_rexw[0x60]{};
+        code_task_obj_rexw[0] = 0x48u; code_task_obj_rexw[1] = 0x8Bu; code_task_obj_rexw[2] = 0x79u; code_task_obj_rexw[3] = 0x08u; // mov rdi, [rcx+8]
+        code_task_obj_rexw[8] = 0xF0u; code_task_obj_rexw[9] = 0x0Fu; code_task_obj_rexw[10] = 0xC1u; code_task_obj_rexw[11] = 0x1Fu; // lock xadd [rdi], ebx
+
+        alignas(16) uint8_t code_task_obj_rexwr[0x60]{};
+        code_task_obj_rexwr[0] = 0x4Cu; code_task_obj_rexwr[1] = 0x8Bu; code_task_obj_rexwr[2] = 0x71u; code_task_obj_rexwr[3] = 0x08u; // mov r14, [rcx+8]
+        code_task_obj_rexwr[8] = 0xF0u; code_task_obj_rexwr[9] = 0x41u; code_task_obj_rexwr[10] = 0x0Fu; code_task_obj_rexwr[11] = 0xC1u; // lock xadd [r14], ebx
+
+        alignas(16) uint8_t code_direct_ctx[0x60]{};
+        code_direct_ctx[0] = 0x48u; code_direct_ctx[1] = 0x89u; code_direct_ctx[2] = 0xCBu; // mov rbx, rcx
+        code_direct_ctx[8] = 0xF0u; code_direct_ctx[9] = 0x41u; code_direct_ctx[10] = 0x0Fu; code_direct_ctx[11] = 0xC1u; // lock xadd [r8], eax
+
+        if (DetectDirectCtxLambdaAbi(reinterpret_cast<uintptr_t>(code_task_obj_rexw)) ||
+            DetectDirectCtxLambdaAbi(reinterpret_cast<uintptr_t>(code_task_obj_rexwr)) ||
+            !DetectDirectCtxLambdaAbi(reinterpret_cast<uintptr_t>(code_direct_ctx))) {
+            printf("[FAIL] LptSched DetectDirectCtxLambdaAbi classification mismatch\n");
+            return false;
+        }
+    }
+
+    printf("[PASS] LptSched SDK unit tests (DualEndLptDispatcher<4096> exact-once P/E, EWMA LPT sort, nested fallback, ABI auto-detect, CountryHourly & SupRail direct-ctx E2E)\n");
     return true;
 }
 

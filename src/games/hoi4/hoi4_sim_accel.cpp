@@ -4,6 +4,9 @@
 #include <emmintrin.h>
 #include <intrin.h>
 #include "hoi4_sim_accel.h"
+#include "hoi4_supply_pwch.h"
+#include "hoi4_kswi_jit.h"
+#include "hoi4_jzmc_accel.h"
 #include "hoi4_late_accel.h"
 #include "hoi4_lpt_sched.h"
 #include "hoi4_collapse_accel.h"
@@ -106,6 +109,12 @@ __declspec(noinline) int64_t* ResolveAndApplyModSlow(
 }
 
 int64_t* __fastcall DetourModifierGetValue(const CModifierView* mod, int64_t* out, uint32_t id) noexcept {
+    int64_t jzmc_val = 0;
+    if (hoi4_accel::TryJzmcModifierGetValue(mod, id, &jzmc_val)) {
+        *out = jzmc_val;
+        return out;
+    }
+
     size_t rem = static_cast<size_t>(static_cast<int64_t>(mod->size));
     if (static_cast<int64_t>(rem) <= 0) {
         *out = 0;
@@ -712,6 +721,7 @@ TryEmplaceResult* __fastcall DetourVarMapTryEmplace(
     TryEmplaceResult* const r = g_orig_varmap_try_emplace(map, out_res, hash, key, default_val);
     if (r && r->inserted) {
         RecordTempVarMapInsert(map, r->bucket);
+        hoi4_accel::BumpVarMapEpoch();
     }
     return r;
 }
@@ -723,12 +733,14 @@ __declspec(noinline) int64_t* VarMapGetOrInsSlow(
         g_orig_varmap_try_emplace(map, &res, h, key, &default_val);
         if (res.inserted) {
             RecordTempVarMapInsert(map, res.bucket);
+            hoi4_accel::BumpVarMapEpoch();
         }
         return reinterpret_cast<int64_t*>(res.bucket + 0x28);
     }
     if (t_temp_vm_dirty.map_vmap == obj) {
         t_temp_vm_dirty.overflowed = true;
     }
+    hoi4_accel::BumpVarMapEpoch();
     return g_orig_varmap_get_or_ins(obj, key, default_val);
 }
 
@@ -976,6 +988,9 @@ int64_t* __fastcall DetourScriptValEval(
                 return g_sv_formula_eval(formula, out, a3);
             }
         }
+        if (hoi4_accel::TryFastScriptValEvalExt(sv, out, a3, a4, a5)) {
+            return out;
+        }
         // Zero-malloc fastpath for ALL simple variables, @TAG/@STATE/@NUMBER dynamic-prefix
         // variables, and ^num/^i array reads across Temp, Country, State, Global, and Character scopes!
         if (a5 == 0u && sv[0x0A] == 0u &&
@@ -1113,18 +1128,23 @@ uint8_t* __fastcall DetourSparseIndexedLookup(uint8_t* obj, int32_t key) noexcep
     const int32_t sz  = *reinterpret_cast<const int32_t*>(obj + 0x24);
     const int32_t cap = *reinterpret_cast<const int32_t*>(obj + 0x20);
     if (sz < cap && g_pdx_new_del_alloc && g_small_alloc_vtbl && g_gamestate_slot) {
-        idx_map[key] = sz;
-        *reinterpret_cast<int32_t*>(obj + 0x24) = sz + 1;
         uint8_t* const elem = *reinterpret_cast<uint8_t* const*>(obj + 0x18) + static_cast<int64_t>(sz) * 0xD8LL;
-        std::memset(elem, 0, 0xD8u);
-        *reinterpret_cast<uint16_t*>(elem + 0x00)    = static_cast<uint16_t>(key);
-        *reinterpret_cast<int64_t*>(elem + 0x10)     = -1LL;
-        *reinterpret_cast<const void**>(elem + 0x28) = g_pdx_new_del_alloc;
-        *reinterpret_cast<void**>(elem + 0x30)       = elem + 0x50;
-        *reinterpret_cast<int32_t*>(elem + 0x38)     = 8;
-        *reinterpret_cast<void**>(elem + 0x40)       = elem + 0x48;
-        *reinterpret_cast<const void**>(elem + 0x48) = g_small_alloc_vtbl;
-        *reinterpret_cast<const void**>(elem + 0xD0) = g_pdx_new_del_alloc;
+        if (!hoi4_accel::TryFastInitRetainedSparseSlot(obj, sz, key)) {
+            idx_map[key] = sz;
+            *reinterpret_cast<int32_t*>(obj + 0x24) = sz + 1;
+            std::memset(elem, 0, 0xD8u);
+            *reinterpret_cast<uint16_t*>(elem + 0x00)    = static_cast<uint16_t>(key);
+            *reinterpret_cast<int64_t*>(elem + 0x10)     = -1LL;
+            *reinterpret_cast<const void**>(elem + 0x28) = g_pdx_new_del_alloc;
+            *reinterpret_cast<void**>(elem + 0x30)       = elem + 0x50;
+            *reinterpret_cast<int32_t*>(elem + 0x38)     = 8;
+            *reinterpret_cast<void**>(elem + 0x40)       = elem + 0x48;
+            *reinterpret_cast<const void**>(elem + 0x48) = g_small_alloc_vtbl;
+            *reinterpret_cast<const void**>(elem + 0xD0) = g_pdx_new_del_alloc;
+        } else {
+            idx_map[key] = sz;
+            *reinterpret_cast<int32_t*>(obj + 0x24) = sz + 1;
+        }
 
         const uint8_t* const gs = *g_gamestate_slot;
         const uint8_t* const gs8 = gs + 8;
@@ -1148,6 +1168,7 @@ uint8_t* __fastcall DetourSparseIndexedLookup(uint8_t* obj, int32_t key) noexcep
         }
         return elem;
     }
+    hoi4_accel::OnSparseMapGrowing(obj);
     return g_orig_sparse_lookup(obj, key);
 }
 
@@ -1802,6 +1823,7 @@ void __fastcall DetourVarMapClear(uint8_t* map) noexcept {
         return;
     }
     *reinterpret_cast<int32_t*>(map + 0x20) = 0;
+    hoi4_accel::BumpVarMapEpoch();
     if (!base) return;
 
     // Self-verifying O(size) temp-map clear: clear contiguous Robin-Hood clusters
@@ -1924,49 +1946,61 @@ int64_t* __fastcall DetourSupplyMemoLookup(
     constexpr int64_t kSentinel = -100000LL;
     constexpr int64_t kMaxDist  = 0x53E2D620FB40LL;
 
-    uint32_t h = static_cast<uint32_t>(prov_id);
-    h = (h ^ (h >> 16)) * 0x45D9F3Bu;
-    h = (h ^ (h >> 16)) * 0x45D9F3Bu;
-    h = h ^ (h >> 16);
-
-    const int64_t idx = static_cast<int64_t>(memo_map->mask) & static_cast<int64_t>(static_cast<int32_t>(h));
-    uint8_t* b = memo_map->buckets + idx * 0x18;
-    uint8_t* entry = nullptr;
-    uint8_t psl = 1;
-    if (b[4] >= psl) {
-        do {
-            if (*reinterpret_cast<const int32_t*>(b + 8) == prov_id) {
-                const int64_t val = *reinterpret_cast<const int64_t*>(b + 16);
-                if (val != kSentinel) {
-                    *out = val;
-                    return out;
-                }
-                entry = b;
-                break;
-            }
-            b += 0x18;
-            ++psl;
-        } while (psl <= b[4]);
-    }
-
-    if (!supply_sys || !a4 || !g_fn_prov_get_dist || !g_supply_dist_mul_slot || !g_gamestate_slot) {
-        return g_orig_supply_memo(supply_sys, out, prov_id, a4, memo_map);
-    }
-
-    if (!entry) {
-        TryEmplaceResult tr{};
-        const uint64_t init_v = static_cast<uint64_t>(kSentinel);
-        DetourRH24TryEmplace(memo_map, &tr, h, &prov_id, &init_v);
-        entry = tr.bucket;
-        const int64_t v = *reinterpret_cast<const int64_t*>(entry + 16);
-        if (v != kSentinel) {
-            *out = v;
+    int64_t* val_slot = nullptr;
+    if (supply_sys && a4 && g_fn_prov_get_dist && g_supply_dist_mul_slot && g_gamestate_slot &&
+        prov_id >= 0 &&
+        hoi4_accel::TryTlsSupplyMemoLookup(memo_map, static_cast<uint32_t>(prov_id), &val_slot)) {
+        const int64_t cur_v = *val_slot;
+        if (cur_v != kSentinel) {
+            *out = cur_v;
             return out;
         }
+    } else {
+        uint32_t h = static_cast<uint32_t>(prov_id);
+        h = (h ^ (h >> 16)) * 0x45D9F3Bu;
+        h = (h ^ (h >> 16)) * 0x45D9F3Bu;
+        h = h ^ (h >> 16);
+
+        const int64_t idx = static_cast<int64_t>(memo_map->mask) & static_cast<int64_t>(static_cast<int32_t>(h));
+        uint8_t* b = memo_map->buckets + idx * 0x18;
+        uint8_t* entry = nullptr;
+        uint8_t psl = 1;
+        if (b[4] >= psl) {
+            do {
+                if (*reinterpret_cast<const int32_t*>(b + 8) == prov_id) {
+                    const int64_t val = *reinterpret_cast<const int64_t*>(b + 16);
+                    if (val != kSentinel) {
+                        *out = val;
+                        return out;
+                    }
+                    entry = b;
+                    break;
+                }
+                b += 0x18;
+                ++psl;
+            } while (psl <= b[4]);
+        }
+
+        if (!supply_sys || !a4 || !g_fn_prov_get_dist || !g_supply_dist_mul_slot || !g_gamestate_slot) {
+            return g_orig_supply_memo(supply_sys, out, prov_id, a4, memo_map);
+        }
+
+        if (!entry) {
+            TryEmplaceResult tr{};
+            const uint64_t init_v = static_cast<uint64_t>(kSentinel);
+            DetourRH24TryEmplace(memo_map, &tr, h, &prov_id, &init_v);
+            entry = tr.bucket;
+            const int64_t v = *reinterpret_cast<const int64_t*>(entry + 16);
+            if (v != kSentinel) {
+                *out = v;
+                return out;
+            }
+        }
+        val_slot = reinterpret_cast<int64_t*>(entry + 16);
     }
 
     int64_t best = kMaxDist;
-    *reinterpret_cast<int64_t*>(entry + 16) = kMaxDist;
+    *val_slot = kMaxDist;
 
     const int32_t* const lut = *reinterpret_cast<const int32_t* const*>(supply_sys + 0x40);
     const int32_t sidx = lut[prov_id];
@@ -2012,7 +2046,7 @@ int64_t* __fastcall DetourSupplyMemoLookup(
                 best = total;
             }
         }
-        *reinterpret_cast<int64_t*>(entry + 16) = best;
+        *val_slot = best;
     }
 
     *out = best;
@@ -2541,6 +2575,12 @@ void RunSupplyDijkstra(
         return;
     }
 
+    if (hoi4_accel::TryReplaySupplyDijkstraWitness(IsMode2, r14_out, r8_graph, r12_sys, r9_start, num_provs)) {
+        return;
+    }
+    hoi4_accel::DijkWitnessCapture pwc_cap;
+    const bool pwc_rec = pwc_cap.Begin(IsMode2, r14_out, r8_graph, r12_sys, r9_start, num_provs);
+
     SupplyDijkstraScratch& sc = t_dijk_scratch;
     if (num_provs > sc.prov_cap && !sc.GrowProvs(num_provs)) {
         if constexpr (IsMode2) g_orig_dijkstra2(r14_out, r8_graph, r12_sys, r9_start, num_provs);
@@ -2709,12 +2749,15 @@ void RunSupplyDijkstra(
         uint8_t* const hub    = (hub_idx >= 0) ? (hubs_base + static_cast<int64_t>(hub_idx) * 0xE8) : nullptr;
 
         if (hub != nullptr && *reinterpret_cast<const int32_t*>(hub + 0x80) <= 0) {
+            bool pushed_arr148 = false;
             for (int32_t i = 0; i < sys_cnt160; ++i) {
                 if (sys_arr160[i] == u_i32) {
                     g_dijk_arr4_push_fn(reinterpret_cast<PdxArray4*>(r14_out + 0x148), &u_i32);
+                    pushed_arr148 = true;
                     break;
                 }
             }
+            if (pwc_rec) pwc_cap.NoteSettledLocalHub(hub_idx, pushed_arr148, u_i32);
             *reinterpret_cast<int64_t*>(hub + 0x78) = cur_val0;
             *reinterpret_cast<int64_t*>(hub + 0x18) = cur_val0;
             const int64_t base10 = *reinterpret_cast<const int64_t*>(hub + 0x10);
@@ -2794,6 +2837,7 @@ void RunSupplyDijkstra(
                 } while (gpsl <= gb[4]);
             }
 
+            if (pwc_rec) pwc_cap.NoteRailLookup(u, found_outer != nullptr);
             if (found_outer) {
                 const int64_t hub_cost_48 = (hub != nullptr) ? *reinterpret_cast<const int64_t*>(hub + 0x48) : 0LL;
                 const uint8_t* const ibase = *reinterpret_cast<const uint8_t* const*>(found_outer + 0x18);
@@ -2821,11 +2865,17 @@ void RunSupplyDijkstra(
                         bool blocked = false;
                         for (int32_t k = 0; k < req_cnt; ++k) {
                             if (allow_arr[reqs[k]] == 0u) {
+                                if (pwc_rec) pwc_cap.NoteAllowBlocked(reqs[k]);
                                 blocked = true;
                                 break;
                             }
                         }
                         if (blocked) continue;
+                        if (pwc_rec) {
+                            for (int32_t k = 0; k < req_cnt; ++k) {
+                                pwc_cap.NoteAllowPassed(reqs[k]);
+                            }
+                        }
                     }
 
                     int64_t c_val0 = *reinterpret_cast<const int64_t*>(edge + 0x80);
@@ -2857,6 +2907,8 @@ void RunSupplyDijkstra(
                     heap_push_or_decrease(v, cand_key, v_has_best);
                 }
             }
+        } else if (pwc_rec) {
+            pwc_cap.NoteRailLookup(u, false);
         }
 
         // 5. Naval base relaxation via Lazy O(H) Sea-Region Pre-Bucketed 24B CSR!
@@ -2864,6 +2916,7 @@ void RunSupplyDijkstra(
             const int16_t src_zone_raw = arr230[u];
             const int16_t src_zone     = (src_zone_raw >= 0) ? src_zone_raw : arr248[u];
             const int32_t total_nav    = nav_cnt1 + nav_cnt2;
+            if (pwc_rec) pwc_cap.NoteNavalHubSettled(u, (src_zone >= 0 && total_nav > 0));
             if (src_zone >= 0 && total_nav > 0) {
                 // Lazily build O(H) sea-region CSR on the first naval base pop of this call!
                 if (!naval_csr_ready) {
@@ -3011,6 +3064,7 @@ void RunSupplyDijkstra(
     }
 
     *reinterpret_cast<int32_t*>(r14_out + 0x144) = settled_count;
+    if (pwc_rec) pwc_cap.Commit(r14_out, r8_graph, r12_sys, settled_count);
 }
 
 void __fastcall DetourSupplyDijkstra1(
@@ -4687,6 +4741,9 @@ FnClearArrSimple  g_supply_clear_b8        = nullptr; // 0x00F4A830
 FnClearArrRange   g_supply_clear_2a8       = nullptr; // 0x00A437A0
 
 void __fastcall DetourResetSparseData(uint8_t* self) noexcept {
+    if (hoi4_accel::TryFastRetainResetSparseData(self)) {
+        return;
+    }
     int32_t* const idx_map = *reinterpret_cast<int32_t**>(self);
     const uint8_t* p = *reinterpret_cast<const uint8_t* const*>(self + 0x18);
     const int32_t  n = *reinterpret_cast<const int32_t*>(self + 0x24);
@@ -5150,38 +5207,22 @@ uint8_t __fastcall BoolTrigJitCold(const void* self, void* scope_ctx, size_t slo
 }
 
 template <ckit::jit::TrigBoolMode Mode>
-uint8_t __fastcall DetourBoolTriggerEval(const void* self, void* scope_ctx) {
+uint8_t __fastcall FallbackBoolTriggerHoisted(void* self, void* scope_ctx) noexcept {
     const auto* s = reinterpret_cast<const uint8_t*>(self);
     const int32_t count = *reinterpret_cast<const int32_t*>(s + 0x14);
     if (count <= 0) {
         return (Mode == ckit::jit::TrigBoolMode::Or) ? 0u : 1u;
     }
-    const uintptr_t sp  = reinterpret_cast<uintptr_t>(self);
-    const uintptr_t arr = *reinterpret_cast<const uintptr_t*>(s + 0x08);
-    // Guard 1: Never JIT stack-allocated or dynamic meta-trigger instances (flag 0x800 at +0x24
-    // set by CMetaTrigger::Evaluate 0x3FAEA0) — transient instances are destroyed on return and
-    // stack/mimalloc LIFO reuse would otherwise invoke freed child pointers baked into JIT slabs!
-    if (IsPointerOnCurrentStack(sp) ||
-        (*reinterpret_cast<const uint32_t*>(s + 0x24) & 0x800u) != 0u ||
-        arr < 0x10000ULL) {
-        return EvalBoolTriggerHoisted<Mode>(reinterpret_cast<const uint8_t* const*>(arr), count, scope_ctx);
-    }
-    const size_t idx = static_cast<size_t>(((sp >> 4) * 0x9E3779B97F4A7C15ULL) >> 52) & kBoolTrigJitMask;
-    const BoolTrigJitSlot& sl = g_bool_trig_cache[idx];
-    const uintptr_t fn = sl.jit_fn.load(std::memory_order_acquire);
-    // Guard 2: Verify full child pointer + vtable fingerprint against mimalloc LIFO heap reuse!
-    if (fn > 1u &&
-        sl.self_ptr == sp &&
-        sl.arr_ptr == arr &&
-        sl.count == count &&
-        sl.mode == static_cast<uint8_t>(Mode) &&
-        sl.child_fp == FingerprintBoolChildren(reinterpret_cast<const uint8_t* const*>(arr), count)) {
-        return reinterpret_cast<ckit::jit::JitBoolTriggerFn>(fn)(self, scope_ctx);
-    }
-    if (fn == 0u) {
-        return BoolTrigJitCold<Mode>(self, scope_ctx, idx);
-    }
-    return EvalBoolTriggerHoisted<Mode>(reinterpret_cast<const uint8_t* const*>(arr), count, scope_ctx);
+    const auto* const* arr = *reinterpret_cast<const uint8_t* const* const*>(s + 0x08);
+    return EvalBoolTriggerHoisted<Mode>(arr, count, scope_ctx);
+}
+
+template <ckit::jit::TrigBoolMode Mode>
+uint8_t __fastcall DetourBoolTriggerEval(const void* self, void* scope_ctx) {
+    constexpr uint8_t kMode = (Mode == ckit::jit::TrigBoolMode::And) ? 0u
+                            : (Mode == ckit::jit::TrigBoolMode::Nor) ? 1u : 2u;
+    return hoi4_accel::EvalBoolTriggerL2Jit(
+        const_cast<void*>(self), scope_ctx, kMode, &FallbackBoolTriggerHoisted<Mode>);
 }
 
 // O(N) Radix + Deterministic Parallel SortRenderKeys16 (0x00BA4540)
@@ -6537,24 +6578,26 @@ void __fastcall DetourSupplyProvCollect(
             if (node[0x1E] != 0u) continue;
 
             const int32_t pid = *reinterpret_cast<const int32_t*>(node + 0x18);
-            // Inline DetourSupplyMemoLookup read-only RH24 probe!
-            uint32_t h = static_cast<uint32_t>(pid);
-            h = (h ^ (h >> 16)) * 0x45D9F3Bu;
-            h = (h ^ (h >> 16)) * 0x45D9F3Bu;
-            h = h ^ (h >> 16);
-            const int64_t midx = static_cast<int64_t>(memo_map->mask) & static_cast<int64_t>(static_cast<int32_t>(h));
-            const uint8_t* b = memo_map->buckets + midx * 0x18;
             int64_t dist_val = -100000LL;
-            uint8_t psl = 1u;
-            if (b[4] >= psl) {
-                do {
-                    if (*reinterpret_cast<const int32_t*>(b + 8) == pid) {
-                        dist_val = *reinterpret_cast<const int64_t*>(b + 16);
-                        break;
-                    }
-                    b += 0x18;
-                    ++psl;
-                } while (psl <= b[4]);
+            if (pid < 0 || !hoi4_accel::TryTlsSupplyMemoProbe(memo_map, static_cast<uint32_t>(pid), dist_val)) {
+                // Inline DetourSupplyMemoLookup read-only RH24 probe!
+                uint32_t h = static_cast<uint32_t>(pid);
+                h = (h ^ (h >> 16)) * 0x45D9F3Bu;
+                h = (h ^ (h >> 16)) * 0x45D9F3Bu;
+                h = h ^ (h >> 16);
+                const int64_t midx = static_cast<int64_t>(memo_map->mask) & static_cast<int64_t>(static_cast<int32_t>(h));
+                const uint8_t* b = memo_map->buckets + midx * 0x18;
+                uint8_t psl = 1u;
+                if (b[4] >= psl) {
+                    do {
+                        if (*reinterpret_cast<const int32_t*>(b + 8) == pid) {
+                            dist_val = *reinterpret_cast<const int64_t*>(b + 16);
+                            break;
+                        }
+                        b += 0x18;
+                        ++psl;
+                    } while (psl <= b[4]);
+                }
             }
             if (dist_val == -100000LL) {
                 DetourSupplyMemoLookup(self, &dist_val, pid, &local_id, memo_map);
@@ -6939,6 +6982,9 @@ thread_local TradeScanTls t_trade_scan_tls;
 // Stage 1 (k+2): resolve o_idx2 -> rel2 = rels[o_idx2], prefetch rel2+0x2E8 & rel2+0x260
 // Stage 2 (k): branchless OR of (0x2F8 | 0x260 | 0x268) == 0 + hoisted c_ti_cnt/c_ti_arr!
 void __fastcall DetourTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
+    if (hoi4_accel::TryFastTradeEligibleScan(ctx_raw, range)) {
+        return;
+    }
     const int32_t start_i = range[0];
     const int32_t end_i   = range[1];
     if (start_i == end_i) return;
@@ -7163,6 +7209,10 @@ using FnStrHashMapFind = void*(__fastcall*)(const uint8_t* map, const uint8_t* k
 FnStrHashMapFind g_orig_str_hashmap_find = nullptr;
 
 void* __fastcall DetourStringHashMapFind(const uint8_t* map, const uint8_t* key_str) noexcept {
+    void* cached_res = nullptr;
+    if (hoi4_accel::TryFastStrHashMapFind(map, key_str, &cached_res)) {
+        return cached_res;
+    }
     const uint64_t key_len = *reinterpret_cast<const uint64_t*>(key_str + 0x10);
     const uint64_t key_cap = *reinterpret_cast<const uint64_t*>(key_str + 0x18);
     const char* const kptr = (key_cap > 0xFu)
@@ -7350,9 +7400,6 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
 
     int16_t* const prov_zone = *reinterpret_cast<int16_t* const*>(supply_sys + 0x230);
     const int32_t pz_cnt = *reinterpret_cast<const int32_t*>(supply_sys + 0x23C);
-    if (pz_cnt > 0 && prov_zone) {
-        std::memset(prov_zone, 0xFF, static_cast<size_t>(pz_cnt) * sizeof(int16_t));
-    }
     *reinterpret_cast<int32_t*>(supply_sys + 0x284) = 0;
 
     // Loop 1: Collect naval base seed regions & port keys
@@ -7447,12 +7494,6 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
         const uint8_t* const sr = (reg_id >= 1 && reg_id < num_regions) ? all_regions[reg_id] : nullptr;
 
         if (acc == 2u) {
-            if (sr) {
-                const uint8_t* const p_obj = *reinterpret_cast<const uint8_t* const*>(sr + 0x30);
-                const int32_t* const ps = *reinterpret_cast<const int32_t* const*>(p_obj + 8);
-                const int32_t pcnt = *reinterpret_cast<const int32_t*>(p_obj + 0x14);
-                for (int32_t k = 0; k < pcnt; ++k) prov_zone[ps[k]] = my_id;
-            }
             zone_id[reg_id] = my_id;
         } else if (acc == 1u) {
             if (queued_avoid[reg_id] == 0u) {
@@ -7467,10 +7508,6 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
                 const int32_t cid = *reinterpret_cast<const int32_t*>(cur + 0x60);
                 if (zone_id[cid] != -1) continue;
                 zone_id[cid] = my_id;
-                const uint8_t* const p_obj = *reinterpret_cast<const uint8_t* const*>(cur + 0x30);
-                const int32_t* const ps = *reinterpret_cast<const int32_t* const*>(p_obj + 8);
-                const int32_t pcnt = *reinterpret_cast<const int32_t*>(p_obj + 0x14);
-                for (int32_t k = 0; k < pcnt; ++k) prov_zone[ps[k]] = my_id;
 
                 const uint8_t* const* const adjs = *reinterpret_cast<const uint8_t* const* const*>(cur + 0xB0);
                 const int32_t acnt = *reinterpret_cast<const int32_t*>(cur + 0xBC);
@@ -7501,13 +7538,10 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
         uf[i] = static_cast<int16_t>(i);
     }
 
-    // Reset avoid_zone & prov_avoid_zone (supply_sys + 0x248) with AVX2 memset(0xFF)
+    // Reset avoid_zone in TLS; prov_zone & prov_avoid memsets/scatters are gated by P-WCH output diff!
     std::memset(avoid_zone, 0xFF, nr * sizeof(int16_t));
     int16_t* const prov_avoid = *reinterpret_cast<int16_t* const*>(supply_sys + 0x248);
     const int32_t pa_cnt = *reinterpret_cast<const int32_t*>(supply_sys + 0x254);
-    if (pa_cnt > 0 && prov_avoid) {
-        std::memset(prov_avoid, 0xFF, static_cast<size_t>(pa_cnt) * sizeof(int16_t));
-    }
 
     // Loop 3: DFS avoid regions
     for (const auto& seed : tls.avoid_seeds) {
@@ -7519,12 +7553,6 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
             const int32_t cid = *reinterpret_cast<const int32_t*>(cur + 0x60);
             if (avoid_zone[cid] != -1) continue;
             avoid_zone[cid] = seed.id;
-
-            const uint8_t* const* const p_arr = *reinterpret_cast<const uint8_t* const* const*>(cur + 0x18);
-            const int32_t pcnt = *reinterpret_cast<const int32_t*>(cur + 0x24);
-            for (int32_t k = 0; k < pcnt; ++k) {
-                prov_avoid[*reinterpret_cast<const int32_t*>(p_arr[k] + 0xA4)] = seed.id;
-            }
 
             const uint8_t* const* const adjs = *reinterpret_cast<const uint8_t* const* const*>(cur + 0xB0);
             const int32_t acnt = *reinterpret_cast<const int32_t*>(cur + 0xBC);
@@ -7551,6 +7579,40 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
     // Loop 4: Union-Find path compression
     for (int32_t i = 2; i < uf_len; ++i) {
         uf[i] = uf[uf[i]];
+    }
+
+    // P-WCH Output-Diff Scatter Skip: skip both 26KB memsets & ~5K sea scatters when region maps are unchanged!
+    const uint32_t cidx = hoi4_accel::ResolveSupplyCountryIndex(arg_rdx);
+    if (!hoi4_accel::TrySkipNavalSupplyScatter(supply_sys, zone_id, avoid_zone,
+                                               static_cast<uint32_t>(num_regions), cidx)) {
+        if (pz_cnt > 0 && prov_zone) {
+            std::memset(prov_zone, 0xFF, static_cast<size_t>(pz_cnt) * sizeof(int16_t));
+        }
+        if (pa_cnt > 0 && prov_avoid) {
+            std::memset(prov_avoid, 0xFF, static_cast<size_t>(pa_cnt) * sizeof(int16_t));
+        }
+        for (int32_t r = 1; r < num_regions; ++r) {
+            const int16_t zid = zone_id[r];
+            const int16_t aid = avoid_zone[r];
+            if (zid == -1 && aid == -1) continue;
+            const uint8_t* const sr = all_regions[r];
+            if (!sr) continue;
+            if (zid != -1 && prov_zone) {
+                const uint8_t* const p_obj = *reinterpret_cast<const uint8_t* const*>(sr + 0x30);
+                if (p_obj) {
+                    const int32_t* const ps = *reinterpret_cast<const int32_t* const*>(p_obj + 8);
+                    const int32_t pcnt = *reinterpret_cast<const int32_t*>(p_obj + 0x14);
+                    for (int32_t k = 0; k < pcnt; ++k) prov_zone[ps[k]] = zid;
+                }
+            }
+            if (aid != -1 && prov_avoid) {
+                const uint8_t* const* const p_arr = *reinterpret_cast<const uint8_t* const* const*>(sr + 0x18);
+                const int32_t pcnt = *reinterpret_cast<const int32_t*>(sr + 0x24);
+                for (int32_t k = 0; k < pcnt; ++k) {
+                    prov_avoid[*reinterpret_cast<const int32_t*>(p_arr[k] + 0xA4)] = aid;
+                }
+            }
+        }
     }
 
     // Loop 5: Copy sea-region zone_id & avoid_zone onto naval base / port supply nodes (type 3 or 5)
@@ -8031,6 +8093,7 @@ void __fastcall DetourRailRiverDijkstra(
 // Compact/Leaf Destructors (Inline SmallBuf No-Op + Direct mi_free)
 // 8-Wide SSE2 Int32 Array Scan + RH24 Pair64 Find + ClearCountrySlotF0
 uint32_t g_wave23_hooked = 0;
+bool     g_supply_prov_range_dtor_hooked = false;
 
 using FnPdxAllocFree = void(__fastcall*)(void* alloc, void* ptr);
 
@@ -8063,6 +8126,7 @@ __forceinline void FastPdxAllocFree(void* alloc, void* ptr) noexcept {
 // 99% of elements have p30 == cur + 0x50 (inline small buffer), where vanilla made an indirect vcall
 // just to hit `cmp rdx, rax; je ret`. Hoists base pointer out of loop + prefetches cur + 2*0xD8!
 void __fastcall DetourSupplyProvRangeDtor(uint8_t** arr_slot, int32_t begin_idx, int32_t end_idx) noexcept {
+    end_idx = hoi4_accel::ExpandSparseRangeDtorEnd(arr_slot, begin_idx, end_idx);
     if (begin_idx >= end_idx) return;
     uint8_t* const base = *arr_slot;
     uint8_t* cur = base + static_cast<int64_t>(begin_idx) * 0xD8LL;
@@ -8266,6 +8330,7 @@ uint8_t __fastcall DetourAcquireTempVarMap() noexcept {
 // 3) When already inside an outer sv_guard (tls[0x28] != 0 — 90%+ of nested trigger evals!),
 // tail-calls trigger->v[22] (Micro-JIT!) directly with ZERO sv_guard_ctor/dtor!
 uint8_t __fastcall DetourTriggerIsValid(const uint8_t* trig, void* scope) noexcept {
+    hoi4_accel::FlushDeferredCountryTrades();
     if (*g_prof_enabled_slot != 0u || *g_trig_log_slot != 0u) {
         return g_orig_trigger_is_valid(trig, scope);
     }
@@ -8696,9 +8761,16 @@ using FnUnregister2DObj = void(__fastcall*)(void* obj);
 FnUnregister2DObj g_fn_unregister_2d_obj = nullptr;
 uint32_t          g_wave27_hooked        = 0;
 
+uint32_t g_supply_pwch_hooked = 0u;
+uint32_t g_kswi_jit_hooked    = 0u;
+uint32_t g_jzmc_accel_hooked  = 0u;
+
 void OnSessionReadOnlyReset() noexcept {
     hoi4_save::FlushSaveSpoolBarrier();
     ResetLptSchedHistory();
+    hoi4_accel::OnSupplyPwchSessionReset();
+    hoi4_accel::OnKswiJitSessionReset();
+    hoi4_accel::OnJzmcSessionReset();
     g_cached_db_ptr.store(nullptr, std::memory_order_release);
     g_cached_dlc_mask.store(0xFFFFFFFFu, std::memory_order_release);
 }
@@ -10723,8 +10795,9 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
             return false;
         };
         if (g_pdx_new_del_alloc && g_small_alloc_vtbl) {
-            hook_w23("HOI4_SupplyProvRangeDtor", s.rva_supply_prov_range_dtor, s.near_supply_prov_range_dtor,
-                     reinterpret_cast<void*>(&DetourSupplyProvRangeDtor));
+            g_supply_prov_range_dtor_hooked = hook_w23(
+                "HOI4_SupplyProvRangeDtor", s.rva_supply_prov_range_dtor, s.near_supply_prov_range_dtor,
+                reinterpret_cast<void*>(&DetourSupplyProvRangeDtor));
             if (g_hoi4_op_delete) {
                 hook_w23("HOI4_SupplyObjE8Dtor", s.rva_supply_obj_e8_dtor, s.near_supply_obj_e8_dtor,
                          reinterpret_cast<void*>(&DetourSupplyObjE8Dtor));
@@ -10995,6 +11068,45 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
+    // Module B: P-WCH Supply Dijkstra Witness, Naval Output-Diff, TLS FlatGenMemo, S-FOLD Hub Hoist & SparseRetain
+    {
+        hoi4_accel::SupplyPwchContext pwch_ctx{};
+        pwch_ctx.calc_hub_cost_fn              = g_dijk_calc_hub_cost;
+        pwch_ctx.arr4_push_fn                  = reinterpret_cast<hoi4_accel::SupplyPwchContext::FnArr4PushBack>(g_dijk_arr4_push_fn);
+        pwch_ctx.arr4_resize_fn                = g_orig_arr4_resize
+            ? reinterpret_cast<hoi4_accel::SupplyPwchContext::FnArr4Resize>(&DetourArr4Resize)
+            : nullptr;
+        pwch_ctx.rh24_emplace_fn               = reinterpret_cast<hoi4_accel::SupplyPwchContext::FnRH24TryEmplace>(g_dijk_rh24_fn);
+        pwch_ctx.rh12_emplace_fn               = nullptr;
+        pwch_ctx.gauss_mul_leaf_fn             = (g_gauss_a_ptr && g_gauss_b_ptr && g_gauss_c_ptr)
+            ? reinterpret_cast<hoi4_accel::SupplyPwchContext::FnGaussMulLeaf>(&DetourGaussMulLeaf)
+            : nullptr;
+        pwch_ctx.sparse_lookup_fn              = g_orig_sparse_lookup ? &DetourSparseIndexedLookup : nullptr;
+        pwch_ctx.score_emplace16_fn            = nullptr;
+        pwch_ctx.sparse_lookup_hooked          = (g_orig_sparse_lookup != nullptr);
+        pwch_ctx.supply_prov_range_dtor_hooked = g_supply_prov_range_dtor_hooked;
+        uint32_t inst = 0u, fail = 0u;
+        hoi4_accel::InstallSupplyPwchHooks(host_base, s, pwch_ctx, inst, fail);
+        g_supply_pwch_hooked = inst;
+        if (inst > 0u) any = true;
+    }
+
+    // Module C: K-SWI FlagIndex, Layer-2 W^X Bool-Trigger JIT, CHasIdeaTrigger SSE2 & S-FOLD Offsite Trade Coalescer
+    {
+        uint32_t inst = 0u, fail = 0u;
+        hoi4_accel::InstallKswiJitHooks(host_base, s, inst, fail);
+        g_kswi_jit_hooked = inst;
+        if (inst > 0u) any = true;
+    }
+
+    // Module D: J-ZMC 512B Modifier Shadow, Non-Tooltip AddToModifier, Zero-Alloc ScriptVar & StrHash/Trade Fast-Paths
+    {
+        uint32_t inst = 0u, fail = 0u;
+        hoi4_accel::InstallJzmcAccelHooks(host_base, s, inst, fail);
+        g_jzmc_accel_hooked = inst;
+        if (inst > 0u) any = true;
+    }
+
     return any;
 }
 
@@ -11025,8 +11137,10 @@ SimAccelStats GetSimAccelStats() {
     st.wave12_hooked       = g_wave12_hooked;
     st.formula_jit_hooked  = g_formula_jit_hooked;
     st.formula_jit_count   = g_formula_jit_compiled.load(std::memory_order_relaxed);
+    hoi4_accel::KswiJitStats ksw_st{};
+    hoi4_accel::GetKswiJitStats(ksw_st);
     st.bool_trig_jit_hooked = g_bool_trig_hooked;
-    st.bool_trig_jit_count  = g_bool_trig_compiled.load(std::memory_order_relaxed);
+    st.bool_trig_jit_count  = g_bool_trig_compiled.load(std::memory_order_relaxed) + ksw_st.l2_jit_compiled;
     st.par_render_sort_hooked = g_par_render_sort_hooked;
     st.wave14_hooked       = g_wave14_hooked;
     st.wave15_hooked       = g_wave15_hooked;
@@ -11043,6 +11157,9 @@ SimAccelStats GetSimAccelStats() {
     st.wave27_hooked       = g_wave27_hooked;
     st.late_game_hooked    = late_st.hooks_installed;
     st.lpt_sched_hooked    = lpt_st.hooks_installed;
+    st.supply_pwch_hooked  = g_supply_pwch_hooked;
+    st.kswi_jit_hooked     = g_kswi_jit_hooked;
+    st.jzmc_accel_hooked   = g_jzmc_accel_hooked;
     st.cgui_null_rescued   = late_st.cgui_null_rescued;
     st.lifecycle_world_resets = g_lifecycle_world_resets.load(std::memory_order_relaxed);
     return st;

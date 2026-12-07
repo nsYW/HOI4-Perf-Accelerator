@@ -15,15 +15,19 @@ namespace {
 FrameGovConfig          g_cfg{};
 ckit::frame::GovernorCore g_gov{};
 
-using FnIdlerRender      = void(__fastcall*)(void* idler);
-using FnGMapUpdate       = void(__fastcall*)(void* gmap, void* camera, float dt, void* idler, uint8_t flag);
-using FnEntityAnimUpdate = void(__fastcall*)(void* gmap, float dt);
-using FnSwapChainPresent = uint8_t(__fastcall*)(void* d3d_dev);
+using FnIdlerRender         = void(__fastcall*)(void* idler);
+using FnGMapUpdate          = void(__fastcall*)(void* gmap, void* camera, float dt, void* idler, uint8_t flag);
+using FnEntityAnimUpdate    = void(__fastcall*)(void* gmap, float dt);
+using FnSwapChainPresent    = uint8_t(__fastcall*)(void* d3d_dev);
+using FnScriptedWinMgrUpd   = void(__fastcall*)(void* mgr);
 
-FnIdlerRender      g_orig_render      = nullptr;
-FnGMapUpdate       g_orig_gmap_update = nullptr;
-FnEntityAnimUpdate g_orig_anim_update = nullptr;
-FnSwapChainPresent g_orig_present     = nullptr;
+FnIdlerRender       g_orig_render               = nullptr;
+FnGMapUpdate        g_orig_gmap_update          = nullptr;
+FnEntityAnimUpdate  g_orig_anim_update          = nullptr;
+FnSwapChainPresent  g_orig_present              = nullptr;
+FnScriptedWinMgrUpd g_orig_scripted_win_mgr_upd = nullptr;
+
+constexpr double kScriptedGuiMaxStaleMs = 100.0;
 
 uint32_t g_off_present_vsync = 0;
 
@@ -32,13 +36,18 @@ std::atomic<bool>     g_speed5_active{false};
 std::atomic<uint64_t> g_last_render_bits{0};
 std::atomic<uint64_t> g_last_mp_xfer_tick_ms{0};
 
-// Tick cadence tracking & per-frame GMap/Anim/Render sync (main thread only)
+// Tick cadence tracking & per-frame ScriptedGUI/GMap/Anim/Render lockstep sync (main thread only)
 double g_prev_tick_start_ms     = 0.0;
 double g_prev_tick_end_ms       = 0.0;
 double g_ema_period_ms          = 300.0;
 int    g_fast_streak            = 0;
 bool   g_skip_render_this_frame = false;
 bool   g_skip_was_bg            = false;
+bool   g_sgui_decision_valid    = false;
+double g_sgui_decision_ms       = 0.0;
+bool   g_sgui_skip_frame        = false;
+bool   g_sgui_skip_was_bg       = false;
+double g_last_sgui_update_ms    = 0.0;
 float  g_accum_gmap_dt          = 0.0f;
 float  g_accum_anim_dt          = 0.0f;
 
@@ -50,11 +59,14 @@ alignas(64) std::atomic<uint64_t> g_gmap_skipped{0};
 alignas(64) std::atomic<uint64_t> g_anim_skipped{0};
 alignas(64) std::atomic<uint64_t> g_present_calls{0};
 alignas(64) std::atomic<uint64_t> g_present_vsync_skipped{0};
+alignas(64) std::atomic<uint64_t> g_scripted_gui_calls{0};
+alignas(64) std::atomic<uint64_t> g_scripted_gui_skipped{0};
 
-bool g_render_hooked  = false;
-bool g_gmap_hooked    = false;
-bool g_anim_hooked    = false;
-bool g_present_hooked = false;
+bool g_render_hooked       = false;
+bool g_gmap_hooked         = false;
+bool g_anim_hooked         = false;
+bool g_present_hooked      = false;
+bool g_scripted_gui_hooked = false;
 
 uint64_t DblToBits(double d) noexcept {
     uint64_t u = 0;
@@ -90,15 +102,58 @@ inline bool ShouldSkipVisualFrame(double now_ms, bool& out_is_bg) noexcept {
     return false;
 }
 
-// CGraphicalMap::Update (0x00BAD5C0) — runs 0x0BB03C0 (23s Main) + spawns Worker#3 0x1312930 (13s Workers).
-// Paradox already has an early-return headless flag at +0x3A proving 0 simulation side effects!
-// Synchronizing this with FrameGovernor ensures skipped Speed-5 frames skip BOTH map visual update and Render(),
-// accumulating dt cleanly onto the next rendered frame (0ms wake on any mouse/key input!).
+// CScriptedWindowManager::v[7] ("scripted_gui.window") — pure UI visibility/dirty evaluation.
+// Executes inside CInGameIdler::v[4] BEFORE CGraphicalMap::Update, so this hook evaluates and
+// latches the frame's skip decision for lockstep downstream stages. Skipping leaves [this+0x68]
+// stale so the next unskipped frame automatically sets bDirty=1 with zero lost updates.
+void __fastcall DetourScriptedWindowMgrUpdate(void* mgr) {
+    g_scripted_gui_calls.fetch_add(1, std::memory_order_relaxed);
+    const double now_ms = g_gov.NowMs();
+    bool is_bg = false;
+    const bool want_skip_visual = ShouldSkipVisualFrame(now_ms, is_bg);
+
+    g_sgui_decision_valid = true;
+    g_sgui_decision_ms    = now_ms;
+    g_sgui_skip_frame     = want_skip_visual;
+    g_sgui_skip_was_bg    = is_bg;
+
+    const bool within_stale_cap =
+        (g_last_sgui_update_ms > 0.0) &&
+        (now_ms >= g_last_sgui_update_ms) &&
+        ((now_ms - g_last_sgui_update_ms) < kScriptedGuiMaxStaleMs);
+
+    if (want_skip_visual && within_stale_cap) {
+        g_scripted_gui_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    g_orig_scripted_win_mgr_upd(mgr);
+    g_last_sgui_update_ms = now_ms;
+}
+
+// CGraphicalMap::Update — runs map visual update + frustum cull worker dispatch.
+// Synchronizing this with FrameGovernor ensures skipped Speed-5 frames skip scripted GUI,
+// map visual update, entity anim, and Render() in 1:1 lockstep while accumulating dt cleanly
+// onto the next rendered frame (0ms wake on any mouse/key input).
 void __fastcall DetourGraphicalMapUpdate(void* gmap, void* camera, float dt, void* idler, uint8_t flag) {
     g_gmap_calls.fetch_add(1, std::memory_order_relaxed);
     const double now_ms = g_gov.NowMs();
     bool is_bg = false;
-    if (ShouldSkipVisualFrame(now_ms, is_bg)) {
+    bool skip = false;
+    if (g_sgui_decision_valid) {
+        g_sgui_decision_valid = false;
+        const double latch_age = now_ms - g_sgui_decision_ms;
+        if (latch_age >= 0.0 && latch_age < 25.0) {
+            is_bg = g_sgui_skip_was_bg;
+            skip  = g_sgui_skip_frame && (is_bg || !g_gov.HasPendingUserInputMessage());
+        } else {
+            skip = ShouldSkipVisualFrame(now_ms, is_bg);
+        }
+    } else {
+        skip = ShouldSkipVisualFrame(now_ms, is_bg);
+    }
+
+    if (skip) {
         g_accum_gmap_dt += dt;
         if (g_accum_gmap_dt > 0.1f) g_accum_gmap_dt = 0.1f;
         g_skip_render_this_frame = true;
@@ -219,6 +274,22 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
         }
     }
 
+    if (s.rva_scripted_win_mgr_upd && s.near_scripted_win_mgr_upd >= 5) {
+        const uintptr_t addr = host_base + s.rva_scripted_win_mgr_upd;
+        const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
+        void* orig = nullptr;
+        if (eng::patch::InstallInlineAuto("HOI4_CScriptedWindowMgr_Update",
+                                          addr,
+                                          s.near_scripted_win_mgr_upd,
+                                          abs_len ? abs_len : 14,
+                                          reinterpret_cast<void*>(&DetourScriptedWindowMgrUpdate),
+                                          &orig)) {
+            g_orig_scripted_win_mgr_upd = reinterpret_cast<FnScriptedWinMgrUpd>(orig);
+            g_scripted_gui_hooked = true;
+            any = true;
+        }
+    }
+
     if (s.rva_gmap_update && s.near_gmap_update >= 5) {
         const uintptr_t addr = host_base + s.rva_gmap_update;
         const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
@@ -328,6 +399,9 @@ FrameGovStats GetFrameGovStats() {
     st.gmap_hooked           = g_gmap_hooked;
     st.anim_hooked           = g_anim_hooked;
     st.present_hooked        = g_present_hooked;
+    st.scripted_gui_calls    = g_scripted_gui_calls.load(std::memory_order_relaxed);
+    st.scripted_gui_skipped  = g_scripted_gui_skipped.load(std::memory_order_relaxed);
+    st.scripted_gui_hooked   = g_scripted_gui_hooked;
     return st;
 }
 

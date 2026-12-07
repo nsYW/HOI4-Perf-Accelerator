@@ -28,6 +28,10 @@ struct ThreadPoolStats {
     bool     worker_entry_hooked  = false;
     bool     worker_scout_hooked  = false;
     bool     hourly_wait_stub     = false;
+    uint64_t fast_pop_hits        = 0;
+    uint64_t waitpkg_spins        = 0;
+    bool     fast_pop_enabled     = false;
+    bool     waitpkg_active       = false;
 };
 
 bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint32_t log_channel);

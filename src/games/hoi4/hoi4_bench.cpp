@@ -9,6 +9,9 @@
 #include "hoi4_frame_gov.h"
 #include "hoi4_threadpool.h"
 #include "hoi4_sim_accel.h"
+#include "hoi4_supply_pwch.h"
+#include "hoi4_kswi_jit.h"
+#include "hoi4_jzmc_accel.h"
 #include "hoi4_version.h"
 #include "hook_util.h"
 #include "slab_alloc.h"
@@ -72,6 +75,7 @@ void __fastcall DetourHourlyTick(void* game_state) {
     hoi4_tp::SetHourlyTickActive(true);
     g_orig_hourly_tick(game_state);
     hoi4_tp::SetHourlyTickActive(false);
+    hoi4_accel::BumpFlagContainerEpoch();
 
     const double t1 = hoi4_frame::NowMs();
     const double work_ms = (t1 > t0) ? (t1 - t0) : 0.0;
@@ -207,15 +211,20 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             tp.init_normal_orig, tp.init_normal_clamped,
             tp.init_low_orig, tp.init_low_clamped,
             tp.workers_pinned_perf, tp.workers_pinned_eff);
-    fprintf(fp, "TaskWait  : calls=%llu fast=%llu spin=%llu yields=%llu\n",
+    fprintf(fp, "TaskWait  : calls=%llu fast=%llu spin=%llu yields=%llu | waitpkg=%d(spins=%llu) fast_pop=%d(hits=%llu)\n",
             static_cast<unsigned long long>(tp.wait_calls),
             static_cast<unsigned long long>(tp.wait_fast_hits),
             static_cast<unsigned long long>(tp.wait_spin_hits),
-            static_cast<unsigned long long>(tp.wait_yield_loops));
-    fprintf(fp, "FrameGov  : render_hook=%d gmap_hook=%d anim_hook=%d present_hook=%d | renders=%llu skip_fg=%llu skip_bg=%llu | gmap=%llu skip=%llu anim_skip=%llu | presents=%llu vsync_skip=%llu\n",
+            static_cast<unsigned long long>(tp.wait_yield_loops),
+            tp.waitpkg_active ? 1 : 0,
+            static_cast<unsigned long long>(tp.waitpkg_spins),
+            tp.fast_pop_enabled ? 1 : 0,
+            static_cast<unsigned long long>(tp.fast_pop_hits));
+    fprintf(fp, "FrameGov  : render_hook=%d gmap_hook=%d anim_hook=%d sgui_hook=%d present_hook=%d | renders=%llu skip_fg=%llu skip_bg=%llu | gmap=%llu skip=%llu anim_skip=%llu sgui=%llu(skip=%llu) | presents=%llu vsync_skip=%llu\n",
             fg.render_hooked ? 1 : 0,
             fg.gmap_hooked ? 1 : 0,
             fg.anim_hooked ? 1 : 0,
+            fg.scripted_gui_hooked ? 1 : 0,
             fg.present_hooked ? 1 : 0,
             static_cast<unsigned long long>(fg.render_calls),
             static_cast<unsigned long long>(fg.render_skipped_fg),
@@ -223,6 +232,8 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(fg.gmap_calls),
             static_cast<unsigned long long>(fg.gmap_skipped),
             static_cast<unsigned long long>(fg.anim_skipped),
+            static_cast<unsigned long long>(fg.scripted_gui_calls),
+            static_cast<unsigned long long>(fg.scripted_gui_skipped),
             static_cast<unsigned long long>(fg.present_calls),
             static_cast<unsigned long long>(fg.present_vsync_skipped));
     const auto zng  = ckit::zng::GetZlibBridgeStats();
@@ -313,6 +324,44 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(sim.bool_trig_jit_count),
             sim.par_render_sort_hooked ? 1 : 0,
             static_cast<unsigned long long>(sim.peace_area_rebuilds_saved));
+    hoi4_accel::SupplyPwchStats spw{};
+    hoi4_accel::KswiJitStats ksw{};
+    hoi4_accel::JzmcAccelStats jzm{};
+    hoi4_accel::GetSupplyPwchStats(spw);
+    hoi4_accel::GetKswiJitStats(ksw);
+    hoi4_accel::GetJzmcAccelStats(jzm);
+    fprintf(fp, "SupplyPWCH: hooks=%u | dijk(hit=%llu miss=%llu) rail_skip=%llu nav_skip=%llu tls_memo=%llu hub_hoist=%llu sparse_ret=%llu/%llu\n",
+            sim.supply_pwch_hooked,
+            static_cast<unsigned long long>(spw.dijkstra_hits),
+            static_cast<unsigned long long>(spw.dijkstra_misses),
+            static_cast<unsigned long long>(spw.rail_hash_skips),
+            static_cast<unsigned long long>(spw.naval_scatter_skips),
+            static_cast<unsigned long long>(spw.tls_memo_hits),
+            static_cast<unsigned long long>(spw.hub_hoist_hits),
+            static_cast<unsigned long long>(spw.sparse_retain_resets),
+            static_cast<unsigned long long>(spw.sparse_retain_reuses));
+    fprintf(fp, "KSWI/L2JIT: hooks=%u | l2(hit=%llu comp=%llu inl=%llu) flag(hit=%llu miss=%llu) idea_sse2=%llu trade_coal=%llu(fl=%llu)\n",
+            sim.kswi_jit_hooked,
+            static_cast<unsigned long long>(ksw.l2_jit_hits),
+            static_cast<unsigned long long>(ksw.l2_jit_compiled),
+            static_cast<unsigned long long>(ksw.l2_jit_leaves_inlined),
+            static_cast<unsigned long long>(ksw.flag_kswi_hits),
+            static_cast<unsigned long long>(ksw.flag_kswi_misses),
+            static_cast<unsigned long long>(ksw.idea_sse2_hits),
+            static_cast<unsigned long long>(ksw.trade_coalesce_saved),
+            static_cast<unsigned long long>(ksw.trade_coalesce_flushes));
+    fprintf(fp, "JZMC/Var  : hooks=%u | shadow(hit=%llu zero=%llu) rng_rej=%llu sse2=%llu dyn_skip=%llu sv(gc=%llu clr=%llu ext=%llu) strh=%llu trd=%llu\n",
+            sim.jzmc_accel_hooked,
+            static_cast<unsigned long long>(jzm.jzmc_shadow_hits),
+            static_cast<unsigned long long>(jzm.jzmc_zero_rejects),
+            static_cast<unsigned long long>(jzm.mod_range_rejects),
+            static_cast<unsigned long long>(jzm.mod_sse2_hits),
+            static_cast<unsigned long long>(jzm.dyn_mod_notooltip_skips),
+            static_cast<unsigned long long>(jzm.sv_get_create_stack_hits),
+            static_cast<unsigned long long>(jzm.sv_clear_stack_hits),
+            static_cast<unsigned long long>(jzm.sv_eval_ext_hits),
+            static_cast<unsigned long long>(jzm.strhash_cache_hits),
+            static_cast<unsigned long long>(jzm.trade_scan_fast_hits));
     fprintf(fp, "zlib-ng   : hooks=%u (def=%d inf=%d crc32=%d adler32=%d) | def_inits=%llu inf_inits=%llu\n",
             zng.hooks_installed,
             zng.deflate_active ? 1 : 0,

@@ -16,13 +16,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 35u;
-constexpr uint32_t kRvaSlotCount = 366u;
+constexpr uint32_t kCacheVersion = 37u;
+constexpr uint32_t kRvaSlotCount = 422u;
 constexpr uint32_t kOffSlotCount = 24u;
-constexpr uint32_t kExtraBytes   = 224u;
+constexpr uint32_t kExtraBytes   = 256u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_theatre_carea_diplo_v35_20261206";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v37_20261207";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4601,6 +4601,62 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_diplo_has_special_rel);
     rvas.push_back(s.rva_diplo_has_access_to);
     rvas.push_back(s.rva_diplo_has_wargoal_action);
+    rvas.push_back(s.rva_scripted_win_mgr_upd);
+    rvas.push_back(s.rva_localq_try_pop);
+    rvas.push_back(s.rva_globalq_try_pop);
+    rvas.push_back(s.rva_worker_wake);
+    rvas.push_back(s.rva_parfor_sup_nonlocal);
+    rvas.push_back(s.rva_lambda_sup_nonlocal);
+    rvas.push_back(s.rva_fb_sup_nonlocal);
+    rvas.push_back(s.rva_parfor_ctry_daily2);
+    rvas.push_back(s.rva_lambda_ctry_daily2);
+    rvas.push_back(s.rva_fb_ctry_daily2);
+    rvas.push_back(s.rva_parfor_active_ctry);
+    rvas.push_back(s.rva_lambda_active_ctry);
+    rvas.push_back(s.rva_fb_active_ctry);
+    rvas.push_back(s.rva_parfor_trade_p2);
+    rvas.push_back(s.rva_lambda_trade_p2);
+    rvas.push_back(s.rva_fb_trade_p2);
+    rvas.push_back(s.rva_parfor_sup_score);
+    rvas.push_back(s.rva_lambda_sup_score);
+    rvas.push_back(s.rva_fb_sup_score);
+    rvas.push_back(s.rva_parfor_sup_rail);
+    rvas.push_back(s.rva_lambda_sup_rail);
+    rvas.push_back(s.rva_fb_sup_rail);
+    rvas.push_back(s.rva_supply_update_main);
+    rvas.push_back(s.rva_supply_nonlocal_route);
+    rvas.push_back(s.rva_rebuild_hub_rail);
+    rvas.push_back(s.rva_supply_hub_prov_dist);
+    rvas.push_back(s.rva_supply_hub_ally_motor);
+    rvas.push_back(s.rva_trig_ret_false);
+    rvas.push_back(s.rva_trig_req_zero);
+    rvas.push_back(s.rva_scripted_trig_eval);
+    rvas.push_back(s.rva_has_idea_trig_eval);
+    rvas.push_back(s.rva_idea_is_char_token);
+    rvas.push_back(s.rva_ctry_flag_trig_eval);
+    rvas.push_back(s.rva_glob_flag_trig_eval);
+    rvas.push_back(s.rva_flag_container_find);
+    rvas.push_back(s.rva_flag_container_add);
+    rvas.push_back(s.rva_flag_container_rem);
+    rvas.push_back(s.rva_has_tech_trig_eval);
+    rvas.push_back(s.rva_is_neighbor_trig_eval);
+    rvas.push_back(s.rva_has_war_with_trig_eval);
+    rvas.push_back(s.rva_is_major_trig_eval);
+    rvas.push_back(s.rva_has_gov_trig_eval);
+    rvas.push_back(s.rva_orig_tag_trig_eval);
+    rvas.push_back(s.rva_tag_trig_eval);
+    rvas.push_back(s.rva_on_actions_fire);
+    rvas.push_back(s.rva_foreach_scope_eff_exec);
+    rvas.push_back(s.rva_update_country_trade);
+    rvas.push_back(s.rva_sv_get_or_create_var);
+    rvas.push_back(s.rva_sv_clear_var);
+    rvas.push_back(s.rva_varmap_clear_arr);
+    rvas.push_back(s.rva_sv_special_token);
+    rvas.push_back(s.rva_ctry_calc_modifier);
+    rvas.push_back(s.rva_dyn_mod_add_to);
+    rvas.push_back(s.rva_mod_add_single);
+    rvas.push_back(s.rva_mod_clear);
+    rvas.push_back(s.rva_mod_dtor);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4812,6 +4868,38 @@ void PackToVectors(const ResolvedSigs& s,
     extra[204] = s.near_diplo_has_special_rel;
     extra[205] = s.near_diplo_has_access_to;
     extra[206] = s.near_diplo_has_wargoal_action;
+    extra[207] = s.near_scripted_win_mgr_upd;
+    extra[208] = s.near_parfor_sup_nonlocal;
+    extra[209] = s.near_lambda_sup_nonlocal;
+    extra[210] = s.near_parfor_ctry_daily2;
+    extra[211] = s.near_lambda_ctry_daily2;
+    extra[212] = s.near_parfor_active_ctry;
+    extra[213] = s.near_lambda_active_ctry;
+    extra[214] = s.near_parfor_trade_p2;
+    extra[215] = s.near_lambda_trade_p2;
+    extra[216] = s.near_parfor_sup_score;
+    extra[217] = s.near_lambda_sup_score;
+    extra[218] = s.near_parfor_sup_rail;
+    extra[219] = s.near_lambda_sup_rail;
+    extra[220] = s.near_supply_update_main;
+    extra[221] = s.near_supply_nonlocal_route;
+    extra[222] = s.near_rebuild_hub_rail;
+    extra[223] = s.near_supply_hub_prov_dist;
+    extra[224] = s.near_supply_hub_ally_motor;
+    extra[225] = s.near_has_idea_trig_eval;
+    extra[226] = s.near_flag_container_find;
+    extra[227] = s.near_flag_container_add;
+    extra[228] = s.near_flag_container_rem;
+    extra[229] = s.near_on_actions_fire;
+    extra[230] = s.near_foreach_scope_eff_exec;
+    extra[231] = s.near_update_country_trade;
+    extra[232] = s.near_sv_get_or_create_var;
+    extra[233] = s.near_sv_clear_var;
+    extra[234] = s.near_ctry_calc_modifier;
+    extra[235] = s.near_dyn_mod_add_to;
+    extra[236] = s.near_mod_add_single;
+    extra[237] = s.near_mod_clear;
+    extra[238] = s.near_mod_dtor;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5162,6 +5250,62 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_diplo_has_special_rel   = rvas[363];
     s.rva_diplo_has_access_to     = rvas[364];
     s.rva_diplo_has_wargoal_action = rvas[365];
+    s.rva_scripted_win_mgr_upd    = rvas[366];
+    s.rva_localq_try_pop          = rvas[367];
+    s.rva_globalq_try_pop         = rvas[368];
+    s.rva_worker_wake             = rvas[369];
+    s.rva_parfor_sup_nonlocal     = rvas[370];
+    s.rva_lambda_sup_nonlocal     = rvas[371];
+    s.rva_fb_sup_nonlocal         = rvas[372];
+    s.rva_parfor_ctry_daily2      = rvas[373];
+    s.rva_lambda_ctry_daily2      = rvas[374];
+    s.rva_fb_ctry_daily2          = rvas[375];
+    s.rva_parfor_active_ctry      = rvas[376];
+    s.rva_lambda_active_ctry      = rvas[377];
+    s.rva_fb_active_ctry          = rvas[378];
+    s.rva_parfor_trade_p2         = rvas[379];
+    s.rva_lambda_trade_p2         = rvas[380];
+    s.rva_fb_trade_p2             = rvas[381];
+    s.rva_parfor_sup_score        = rvas[382];
+    s.rva_lambda_sup_score        = rvas[383];
+    s.rva_fb_sup_score            = rvas[384];
+    s.rva_parfor_sup_rail         = rvas[385];
+    s.rva_lambda_sup_rail         = rvas[386];
+    s.rva_fb_sup_rail             = rvas[387];
+    s.rva_supply_update_main      = rvas[388];
+    s.rva_supply_nonlocal_route   = rvas[389];
+    s.rva_rebuild_hub_rail        = rvas[390];
+    s.rva_supply_hub_prov_dist    = rvas[391];
+    s.rva_supply_hub_ally_motor   = rvas[392];
+    s.rva_trig_ret_false          = rvas[393];
+    s.rva_trig_req_zero           = rvas[394];
+    s.rva_scripted_trig_eval      = rvas[395];
+    s.rva_has_idea_trig_eval      = rvas[396];
+    s.rva_idea_is_char_token      = rvas[397];
+    s.rva_ctry_flag_trig_eval     = rvas[398];
+    s.rva_glob_flag_trig_eval     = rvas[399];
+    s.rva_flag_container_find     = rvas[400];
+    s.rva_flag_container_add      = rvas[401];
+    s.rva_flag_container_rem      = rvas[402];
+    s.rva_has_tech_trig_eval      = rvas[403];
+    s.rva_is_neighbor_trig_eval   = rvas[404];
+    s.rva_has_war_with_trig_eval  = rvas[405];
+    s.rva_is_major_trig_eval      = rvas[406];
+    s.rva_has_gov_trig_eval       = rvas[407];
+    s.rva_orig_tag_trig_eval      = rvas[408];
+    s.rva_tag_trig_eval           = rvas[409];
+    s.rva_on_actions_fire         = rvas[410];
+    s.rva_foreach_scope_eff_exec  = rvas[411];
+    s.rva_update_country_trade    = rvas[412];
+    s.rva_sv_get_or_create_var    = rvas[413];
+    s.rva_sv_clear_var            = rvas[414];
+    s.rva_varmap_clear_arr        = rvas[415];
+    s.rva_sv_special_token        = rvas[416];
+    s.rva_ctry_calc_modifier      = rvas[417];
+    s.rva_dyn_mod_add_to          = rvas[418];
+    s.rva_mod_add_single          = rvas[419];
+    s.rva_mod_clear               = rvas[420];
+    s.rva_mod_dtor                = rvas[421];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5372,6 +5516,38 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_diplo_has_special_rel  = extra[204];
     s.near_diplo_has_access_to    = extra[205];
     s.near_diplo_has_wargoal_action = extra[206];
+    s.near_scripted_win_mgr_upd   = extra[207];
+    s.near_parfor_sup_nonlocal    = extra[208];
+    s.near_lambda_sup_nonlocal    = extra[209];
+    s.near_parfor_ctry_daily2     = extra[210];
+    s.near_lambda_ctry_daily2     = extra[211];
+    s.near_parfor_active_ctry     = extra[212];
+    s.near_lambda_active_ctry     = extra[213];
+    s.near_parfor_trade_p2        = extra[214];
+    s.near_lambda_trade_p2        = extra[215];
+    s.near_parfor_sup_score       = extra[216];
+    s.near_lambda_sup_score       = extra[217];
+    s.near_parfor_sup_rail        = extra[218];
+    s.near_lambda_sup_rail        = extra[219];
+    s.near_supply_update_main     = extra[220];
+    s.near_supply_nonlocal_route  = extra[221];
+    s.near_rebuild_hub_rail       = extra[222];
+    s.near_supply_hub_prov_dist   = extra[223];
+    s.near_supply_hub_ally_motor  = extra[224];
+    s.near_has_idea_trig_eval     = extra[225];
+    s.near_flag_container_find    = extra[226];
+    s.near_flag_container_add     = extra[227];
+    s.near_flag_container_rem     = extra[228];
+    s.near_on_actions_fire        = extra[229];
+    s.near_foreach_scope_eff_exec = extra[230];
+    s.near_update_country_trade   = extra[231];
+    s.near_sv_get_or_create_var   = extra[232];
+    s.near_sv_clear_var           = extra[233];
+    s.near_ctry_calc_modifier     = extra[234];
+    s.near_dyn_mod_add_to         = extra[235];
+    s.near_mod_add_single         = extra[236];
+    s.near_mod_clear              = extra[237];
+    s.near_mod_dtor               = extra[238];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -5718,7 +5894,9 @@ void ResolveMpTransferTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
 
 // 100% 0-RVA semantic resolver: Effect Engine, BuildVariableName, IsInArrayTrigger,
 // Late-Game Equipment Pools, and CGui::CleanupDeletedGuiObjects Null-Crash Shield.
-void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
+void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
+                                        const sig_engine::RttiIndex& rtti,
+                                        ResolvedSigs& out) {
     const uint8_t* t = pe.text.ptr;
     const uint32_t tsz = pe.text.SpanSize();
     const uint32_t tva = pe.text.va;
@@ -6257,17 +6435,57 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe, ResolvedSi
                         std::memcpy(&slot2, vtp + 0x10u, 8u);
                         if (slot2 > pe.image_base && (slot2 - pe.image_base) < pe.size_of_image) {
                             const uint32_t lam = static_cast<uint32_t>(slot2 - pe.image_base);
+                            // Handle 9-byte tail-call thunk: `48 8B 49 08 E9 <rel32>` (`mov rcx, [rcx+8]; jmp tgt`)
+                            const uint8_t* tp = pe.IsTextRva(lam, 9u) ? pe.RvaToPtr(lam, 9u) : nullptr;
+                            if (tp && tp[0] == 0x48u && tp[1] == 0x8Bu && tp[2] == 0x49u && tp[3] == 0x08u && tp[4] == 0xE9u) {
+                                int32_t jrel = 0;
+                                std::memcpy(&jrel, tp + 5u, 4u);
+                                const int64_t tgt64 = static_cast<int64_t>(lam + 9u) + jrel;
+                                if (tgt64 > 0 && tgt64 < static_cast<int64_t>(pe.size_of_image)) {
+                                    const uint32_t tgt = static_cast<uint32_t>(tgt64);
+                                    uint32_t tb = 0, te = 0;
+                                    if (pe.IsTextRva(tgt, 0x40u) && pe.LookupFunction(tgt, tb, te) && tb == tgt && (te - tb) >= 0x20u) {
+                                        const uint32_t max_scan2 = std::min<uint32_t>(te - tb, 0x60u);
+                                        const uint32_t scan2 = pe.IsTextRva(tb, max_scan2)
+                                            ? max_scan2
+                                            : std::min<uint32_t>(te - tb, 0x40u);
+                                        const uint8_t* lp2 = pe.RvaToPtr(tb, scan2);
+                                        bool has_lxadd = false;
+                                        if (lp2) {
+                                            for (uint32_t m = 0; m + 3u <= scan2; ++m) {
+                                                if (lp2[m] == 0xF0u &&
+                                                    ((lp2[m + 1u] == 0x0Fu && lp2[m + 2u] == 0xC1u) ||
+                                                     (m + 4u <= scan2 && (lp2[m + 1u] & 0xF0u) == 0x40u &&
+                                                      lp2[m + 2u] == 0x0Fu && lp2[m + 3u] == 0xC1u))) {
+                                                    has_lxadd = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (has_lxadd) return tgt;
+                                    }
+                                }
+                            }
                             uint32_t lb = 0, le = 0;
                             if (pe.IsTextRva(lam, 0x40u) && pe.LookupFunction(lam, lb, le) && lb == lam && (le - lb) >= 0x20u) {
-                                const uint8_t* lp = pe.RvaToPtr(lb, 0x40u);
-                                // Verify worker lambda loads ctx from [rcx+8] and contains lock xadd [reg], ebx.
+                                const uint32_t max_scan = std::min<uint32_t>(le - lb, 0x60u);
+                                const uint32_t scan_len = pe.IsTextRva(lb, max_scan)
+                                    ? max_scan
+                                    : std::min<uint32_t>(le - lb, 0x40u);
+                                const uint8_t* lp = pe.RvaToPtr(lb, scan_len);
+                                // Verify worker lambda loads ctx from [rcx+8] and contains lock xadd [reg], reg.
                                 bool has_ctx8 = false, has_lxadd = false;
                                 if (lp) {
-                                    for (uint32_t m = 0; m + 4u <= 0x40u; ++m) {
-                                        if (lp[m] == 0x48u && lp[m + 1u] == 0x8Bu && (lp[m + 2u] & 0xC7u) == 0x41u && lp[m + 3u] == 0x08u) {
+                                    for (uint32_t m = 0; m + 3u <= scan_len; ++m) {
+                                        if (m + 4u <= scan_len &&
+                                            (lp[m] == 0x48u || lp[m] == 0x4Cu) && lp[m + 1u] == 0x8Bu &&
+                                            (lp[m + 2u] & 0xC7u) == 0x41u && lp[m + 3u] == 0x08u) {
                                             has_ctx8 = true;
                                         }
-                                        if (lp[m] == 0xF0u && lp[m + 1u] == 0x0Fu && lp[m + 2u] == 0xC1u) {
+                                        if (lp[m] == 0xF0u &&
+                                            ((lp[m + 1u] == 0x0Fu && lp[m + 2u] == 0xC1u) ||
+                                             (m + 4u <= scan_len && (lp[m + 1u] & 0xF0u) == 0x40u &&
+                                              lp[m + 2u] == 0x0Fu && lp[m + 3u] == 0xC1u))) {
                                             has_lxadd = true;
                                         }
                                     }
@@ -6806,6 +7024,584 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe, ResolvedSi
             }
         }
     }
+
+    // 16. ScriptedGUI, P-WCH v2.0 threadpool/LPT, Supply Witness/S-FOLD, K-SWI/Layer-2 JIT, J-ZMC & ScriptVar
+    auto rtti_vslot = [&](const char* mangled, uint32_t slot) -> uint32_t {
+        const auto* vts = rtti.FindByMangledName(mangled);
+        if (!vts || vts->empty()) return 0u;
+        uint32_t fn = 0u;
+        if (pe.ReadPtrRva((*vts)[0] + slot * 8u, fn) && pe.IsTextRva(fn, 8u)) return fn;
+        return 0u;
+    };
+    auto extract_fallback_from_parfor = [&](uint32_t pf_rva) -> uint32_t {
+        if (!pf_rva || !pe.IsTextRva(pf_rva, 0x90u)) return 0u;
+        const uint8_t* pp = pe.RvaToPtr(pf_rva, 0x90u);
+        if (!pp) return 0u;
+        // `48 8D 95 <disp32> 48 8B CE E8 <rel32>`
+        for (uint32_t k = 0x40u; k + 15u <= 0x90u; ++k) {
+            if (pp[k] == 0x48u && pp[k + 1u] == 0x8Du && pp[k + 2u] == 0x95u &&
+                pp[k + 7u] == 0x48u && pp[k + 8u] == 0x8Bu && pp[k + 9u] == 0xCEu &&
+                pp[k + 10u] == 0xE8u) {
+                int32_t rel = 0;
+                std::memcpy(&rel, pp + k + 11u, 4u);
+                const uint32_t fb = resolve_rip(pf_rva + k + 15u, rel);
+                if (fb && pe.IsTextRva(fb, 16u)) return fb;
+            }
+        }
+        return 0u;
+    };
+    auto unwrap_lambda_thunk = [&](uint32_t lam_rva) -> uint32_t {
+        if (!lam_rva || !pe.IsTextRva(lam_rva, 9u)) return lam_rva;
+        const uint8_t* lp = pe.RvaToPtr(lam_rva, 9u);
+        if (lp && lp[0] == 0x48u && lp[1] == 0x8Bu && lp[2] == 0x49u && lp[3] == 0x08u && lp[4] == 0xE9u) {
+            int32_t rel = 0;
+            std::memcpy(&rel, lp + 5u, 4u);
+            const uint32_t tgt = resolve_rip(lam_rva + 9u, rel);
+            if (tgt && pe.IsTextRva(tgt, 16u)) return tgt;
+        }
+        return lam_rva;
+    };
+
+    // 16a. CScriptedWindowManager::v[7] ("scripted_gui.window")
+    {
+        const uint32_t fn_str = ResolveUniqueStringFn(pe, "scripted_gui.window", 19u, false);
+        const uint32_t fn_vt  = rtti_vslot(".?AVCScriptedWindowManager@@", 7u);
+        if (fn_str && (!fn_vt || fn_str == fn_vt)) {
+            out.rva_scripted_win_mgr_upd = fn_str;
+        }
+    }
+
+    // 16b. P-WCH v2.0 threadpool helpers from rva_worker_try_pop (0x0255D2A0)
+    if (out.rva_worker_try_pop && pe.IsTextRva(out.rva_worker_try_pop, 0xC0u)) {
+        const uint8_t* wp = pe.RvaToPtr(out.rva_worker_try_pop, 0xC0u);
+        static constexpr uint8_t kLockInc80[] = { 0xF0, 0xFF, 0x86, 0x80, 0x00, 0x00, 0x00 };
+        const int li = wp ? find_seq_in(wp, 0x60u, kLockInc80, sizeof(kLockInc80)) : -1;
+        if (li >= 0) {
+            uint32_t calls[4]{};
+            uint32_t cnt = 0u;
+            for (uint32_t k = static_cast<uint32_t>(li) + 7u; k + 5u <= 0xB8u && cnt < 3u; ++k) {
+                if (wp[k] != 0xE8u) continue;
+                int32_t rel = 0;
+                std::memcpy(&rel, wp + k + 1u, 4u);
+                const uint32_t dst = resolve_rip(out.rva_worker_try_pop + k + 5u, rel);
+                if (dst && pe.IsTextRva(dst, 16u)) calls[cnt++] = dst;
+            }
+            if (cnt == 3u && calls[0] != calls[1] && calls[1] != calls[2]) {
+                out.rva_localq_try_pop  = calls[0];
+                out.rva_globalq_try_pop = calls[1];
+                out.rva_worker_wake     = calls[2];
+            }
+        }
+    }
+
+    // 16c. Supply Witness + 3 Supply ParallelFor LPT sites (sup_nonlocal, sup_rail, sup_score)
+    {
+        auto find_parfor_via_callee = [&](uint32_t callee_rva, uint32_t& out_pf, uint32_t& out_fb, uint32_t& out_lam) {
+            out_pf = 0u; out_fb = 0u; out_lam = 0u;
+            if (!callee_rva) return;
+            for (uint32_t i = 0u; i + 5u <= tsz; ++i) {
+                if (t[i] != 0xE8u) continue;
+                int32_t rel = 0; std::memcpy(&rel, t + i + 1u, 4u);
+                if (resolve_rip(tva + i + 5u, rel) != callee_rva) continue;
+                const uint32_t caller = ResolveRootFunctionRva(pe, tva + i);
+                if (!caller) continue;
+                const uint32_t pf = find_unique_call_caller(caller);
+                if (!pf) continue;
+                const uint32_t fb = extract_fallback_from_parfor(pf);
+                if (fb != caller) continue;
+                const uint32_t lam = extract_lambda_from_parfor(pf);
+                if (lam) {
+                    out_pf = pf; out_fb = fb; out_lam = lam;
+                    return;
+                }
+            }
+        };
+
+        const uint32_t nl_fn = ResolveUniqueStringFn(pe, "!_NonLocalNodes.Contains( NodeProvince )", 40u, false);
+        if (nl_fn) {
+            out.rva_supply_nonlocal_route = nl_fn;
+            uint32_t pf_nl = 0u, fb_nl = 0u, lam_nl = 0u;
+            find_parfor_via_callee(nl_fn, pf_nl, fb_nl, lam_nl);
+            if (pf_nl && lam_nl && fb_nl) {
+                out.rva_parfor_sup_nonlocal = pf_nl;
+                out.rva_lambda_sup_nonlocal = lam_nl;
+                out.rva_fb_sup_nonlocal     = fb_nl;
+                const uint32_t upd_fn = find_unique_call_caller(pf_nl);
+                if (upd_fn) {
+                    out.rva_supply_update_main = upd_fn;
+                    const uint32_t usz = fn_size_of(upd_fn, 0x2A00u);
+                    const uint8_t* up = pe.RvaToPtr(upd_fn, usz);
+                    if (up) {
+                        uint32_t nl_call_off = 0u;
+                        for (uint32_t k = 0u; k + 5u <= usz; ++k) {
+                            if (up[k] != 0xE8u) continue;
+                            int32_t rel = 0; std::memcpy(&rel, up + k + 1u, 4u);
+                            if (resolve_rip(upd_fn + k + 5u, rel) == pf_nl) {
+                                nl_call_off = k;
+                                break;
+                            }
+                        }
+                        if (nl_call_off) {
+                            // Immediately after pf_nl: pf_sup_score (0x00F3A210)
+                            for (uint32_t k = nl_call_off + 5u; k + 5u <= usz && k < nl_call_off + 0x100u; ++k) {
+                                if (up[k] != 0xE8u) continue;
+                                int32_t rel = 0; std::memcpy(&rel, up + k + 1u, 4u);
+                                const uint32_t cand = resolve_rip(upd_fn + k + 5u, rel);
+                                const uint32_t fb = extract_fallback_from_parfor(cand);
+                                const uint32_t lam = fb ? extract_lambda_from_parfor(cand) : 0u;
+                                if (cand && fb && lam) {
+                                    out.rva_parfor_sup_score = cand;
+                                    out.rva_lambda_sup_score = lam;
+                                    out.rva_fb_sup_score     = fb;
+                                    break;
+                                }
+                            }
+                            // Before pf_nl: pf_sup_rail (0x00F38CA0), the unique ParFor whose fallback calls RebuildHubRailGraph
+                            if (out.rva_rail_river_dijk) {
+                                const uint32_t rh_fn = find_unique_call_caller(out.rva_rail_river_dijk);
+                                if (rh_fn) {
+                                    out.rva_rebuild_hub_rail = rh_fn;
+                                    const uint32_t start_scan = (nl_call_off > 0x200u) ? (nl_call_off - 0x200u) : 0u;
+                                    for (uint32_t k = start_scan; k + 5u <= nl_call_off; ++k) {
+                                        if (up[k] != 0xE8u) continue;
+                                        int32_t rel = 0; std::memcpy(&rel, up + k + 1u, 4u);
+                                        const uint32_t cand = resolve_rip(upd_fn + k + 5u, rel);
+                                        const uint32_t fb = extract_fallback_from_parfor(cand);
+                                        if (!fb) continue;
+                                        const uint32_t fbsz = fn_size_of(fb, 0x200u);
+                                        const uint8_t* fbp = pe.RvaToPtr(fb, fbsz);
+                                        bool calls_rh = false;
+                                        if (fbp) {
+                                            for (uint32_t j = 0u; j + 5u <= fbsz; ++j) {
+                                                if (fbp[j] != 0xE8u) continue;
+                                                int32_t r2 = 0; std::memcpy(&r2, fbp + j + 1u, 4u);
+                                                if (resolve_rip(fb + j + 5u, r2) == rh_fn) { calls_rh = true; break; }
+                                            }
+                                        }
+                                        if (calls_rh) {
+                                            const uint32_t lam = unwrap_lambda_thunk(extract_lambda_from_parfor(cand));
+                                            if (lam) {
+                                                out.rva_parfor_sup_rail = cand;
+                                                out.rva_lambda_sup_rail = lam;
+                                                out.rva_fb_sup_rail     = fb;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active countries ParallelFor -> 0x00CA0280 (string has 2 xrefs; pick the main-thread caller referencing "Should not be called in a thread")
+        if (const uint32_t ac_str = pe.FindUniqueStringRdata("!ActiveCountryIndices.IsEmpty() && \"Expected some active countries.\"", 68u)) {
+            const uint32_t mt_str = pe.FindUniqueStringRdata("ThreadIsMainThread() && \"Should not be called in a thread\"", 58u);
+            std::vector<std::vector<sig_engine::RipXrefHit>> ahits;
+            sig_engine::BatchFindRipXrefs(pe, &ac_str, 1u, ahits);
+            if (!ahits.empty()) {
+                for (const auto& h : ahits[0]) {
+                    const uint32_t ac_fn = ResolveRootFunctionRva(pe, h.insn_rva);
+                    if (!ac_fn) continue;
+                    const uint32_t asz = fn_size_of(ac_fn, 0x800u);
+                    const uint8_t* ap = pe.RvaToPtr(ac_fn, asz);
+                    if (!ap) continue;
+                    if (mt_str) {
+                        bool has_mt = false;
+                        for (uint32_t k = 0u; k + 7u <= asz; ++k) {
+                            if ((ap[k] == 0x48u || ap[k] == 0x4Cu) && ap[k + 1u] == 0x8Du && (ap[k + 2u] & 0xC7u) == 0x05u) {
+                                int32_t d = 0; std::memcpy(&d, ap + k + 3u, 4u);
+                                if (resolve_rip(ac_fn + k + 7u, d) == mt_str) { has_mt = true; break; }
+                            }
+                        }
+                        if (!has_mt) continue;
+                    }
+                    for (uint32_t k = 0u; k + 5u <= asz; ++k) {
+                        if (ap[k] != 0xE8u) continue;
+                        int32_t rel = 0; std::memcpy(&rel, ap + k + 1u, 4u);
+                        const uint32_t pf = resolve_rip(ac_fn + k + 5u, rel);
+                        const uint32_t fb = extract_fallback_from_parfor(pf);
+                        const uint32_t lam = fb ? extract_lambda_from_parfor(pf) : 0u;
+                        if (pf && fb && lam) {
+                            out.rva_parfor_active_ctry = pf;
+                            out.rva_lambda_active_ctry = lam;
+                            out.rva_fb_active_ctry     = fb;
+                            break;
+                        }
+                    }
+                    if (out.rva_parfor_active_ctry) break;
+                }
+            }
+        }
+        // Trade Phase 2 ParallelFor -> 0x001CF3B0 (immediately following Trade Phase 1 caller of rva_trade_eligible_scan)
+        if (out.rva_trade_eligible_scan) {
+            uint32_t pf_t1 = 0u, tr_drv = 0u;
+            for (uint32_t i = 0u; i + 5u <= tsz; ++i) {
+                if (t[i] != 0xE8u) continue;
+                int32_t rel = 0; std::memcpy(&rel, t + i + 1u, 4u);
+                if (resolve_rip(tva + i + 5u, rel) != out.rva_trade_eligible_scan) continue;
+                const uint32_t caller = ResolveRootFunctionRva(pe, tva + i);
+                const uint32_t drv = caller ? find_unique_call_caller(caller) : 0u;
+                if (drv) { pf_t1 = caller; tr_drv = drv; break; }
+            }
+            if (tr_drv && pf_t1) {
+                const uint32_t tsz2 = fn_size_of(tr_drv, 0x1000u);
+                const uint8_t* tp = pe.RvaToPtr(tr_drv, tsz2);
+                if (tp) {
+                    uint32_t t1_off = 0u;
+                    for (uint32_t k = 0u; k + 5u <= tsz2; ++k) {
+                        if (tp[k] != 0xE8u) continue;
+                        int32_t rel = 0; std::memcpy(&rel, tp + k + 1u, 4u);
+                        if (resolve_rip(tr_drv + k + 5u, rel) == pf_t1) { t1_off = k; break; }
+                    }
+                    if (t1_off) {
+                        for (uint32_t k = t1_off + 5u; k + 5u <= tsz2; ++k) {
+                            if (tp[k] != 0xE8u) continue;
+                            int32_t rel = 0; std::memcpy(&rel, tp + k + 1u, 4u);
+                            const uint32_t pf = resolve_rip(tr_drv + k + 5u, rel);
+                            const uint32_t fb = extract_fallback_from_parfor(pf);
+                            const uint32_t lam = fb ? extract_lambda_from_parfor(pf) : 0u;
+                            if (pf && fb && lam) {
+                                out.rva_parfor_trade_p2 = pf;
+                                out.rva_lambda_trade_p2 = lam;
+                                out.rva_fb_trade_p2     = fb;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 16d. Remaining LPT ParallelFor site (ctry_daily2)
+    {
+        // country.daily_parallel -> 0x001CFD30
+        if (const uint32_t d_fn = ResolveUniqueStringFn(pe, "country.daily_parallel", 22u, false)) {
+            const uint32_t str_rva = pe.FindUniqueStringRdata("country.daily_parallel", 23u);
+            const uint32_t dsz = fn_size_of(d_fn, 0x2000u);
+            const uint8_t* dp = pe.RvaToPtr(d_fn, dsz);
+            if (dp && str_rva) {
+                uint32_t soff = 0u;
+                for (uint32_t k = 0u; k + 7u <= dsz; ++k) {
+                    if ((dp[k] == 0x48u || dp[k] == 0x4Cu) && dp[k + 1u] == 0x8Du && (dp[k + 2u] & 0xC7u) == 0x05u) {
+                        int32_t d = 0; std::memcpy(&d, dp + k + 3u, 4u);
+                        if (resolve_rip(d_fn + k + 7u, d) == str_rva) { soff = k; break; }
+                    }
+                }
+                if (soff) {
+                    for (uint32_t k = soff; k + 5u <= dsz && k < soff + 0x180u; ++k) {
+                        if (dp[k] != 0xE8u) continue;
+                        int32_t rel = 0; std::memcpy(&rel, dp + k + 1u, 4u);
+                        const uint32_t pf = resolve_rip(d_fn + k + 5u, rel);
+                        const uint32_t fb = extract_fallback_from_parfor(pf);
+                        const uint32_t lam = fb ? extract_lambda_from_parfor(pf) : 0u;
+                        if (pf && fb && lam) {
+                            out.rva_parfor_ctry_daily2 = pf;
+                            out.rva_lambda_ctry_daily2 = lam;
+                            out.rva_fb_ctry_daily2     = fb;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 16e. Supply S-FOLD targets: SupplyHubProvDist (0x0129FB60) & SupplyHubAllyMotor (0x012BB9D0)
+    {
+        if (out.rva_gauss_mul_leaf && out.rva_sparse_lookup && out.rva_sup_score_emplace16) {
+            uint32_t hit_fn = 0u, hits = 0u;
+            for (uint32_t i = 0u; i + 5u <= tsz; ++i) {
+                if (t[i] != 0xE8u) continue;
+                int32_t rel = 0; std::memcpy(&rel, t + i + 1u, 4u);
+                if (resolve_rip(tva + i + 5u, rel) != out.rva_gauss_mul_leaf) continue;
+                const uint32_t fn = ResolveRootFunctionRva(pe, tva + i);
+                if (!fn || fn == hit_fn) continue;
+                const uint32_t fsz = fn_size_of(fn, 0x350u);
+                const uint8_t* fp = pe.RvaToPtr(fn, fsz);
+                if (!fp) continue;
+                bool has_sp = false, has_em = false;
+                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
+                    if (fp[k] != 0xE8u) continue;
+                    int32_t r2 = 0; std::memcpy(&r2, fp + k + 1u, 4u);
+                    const uint32_t dst = resolve_rip(fn + k + 5u, r2);
+                    if (dst == out.rva_sparse_lookup)       has_sp = true;
+                    if (dst == out.rva_sup_score_emplace16) has_em = true;
+                }
+                if (has_sp && has_em) { hit_fn = fn; ++hits; }
+            }
+            if (hits == 1u && hit_fn) out.rva_supply_hub_prov_dist = hit_fn;
+        }
+        if (out.rva_tag_get_index) {
+            // SupplyHubAllyMotor (0x012BB9D0): unique function with `imul rax, rax, 0xE8` (stride 232B) calling rva_tag_get_index >= 4x
+            static constexpr uint8_t kImulE8[] = { 0x48, 0x69, 0xC0, 0xE8, 0x00, 0x00, 0x00 };
+            uint32_t hit_fn = 0u, hits = 0u;
+            for (uint32_t i = 0u; i + sizeof(kImulE8) <= tsz; ++i) {
+                if (std::memcmp(t + i, kImulE8, sizeof(kImulE8)) != 0) continue;
+                const uint32_t fn = ResolveRootFunctionRva(pe, tva + i);
+                if (!fn || fn == hit_fn) continue;
+                // Note: function is shrink-wrapped across chained .pdata entries, so scan a fixed 0x300B window.
+                const uint32_t fsz = 0x300u;
+                const uint8_t* fp = pe.IsTextRva(fn, fsz) ? pe.RvaToPtr(fn, fsz) : nullptr;
+                if (!fp) continue;
+                uint32_t tag_calls = 0u;
+                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
+                    if (fp[k] != 0xE8u) continue;
+                    int32_t r2 = 0; std::memcpy(&r2, fp + k + 1u, 4u);
+                    if (resolve_rip(fn + k + 5u, r2) == out.rva_tag_get_index) ++tag_calls;
+                }
+                if (tag_calls >= 4u) { hit_fn = fn; ++hits; }
+            }
+            if (hits == 1u && hit_fn) out.rva_supply_hub_ally_motor = hit_fn;
+        }
+    }
+
+    // 16f. K-SWI + Layer-2 W^X Bool-Trigger JIT RTTI triggers, FlagContainer & S-FOLD Offsite Trade
+    {
+        out.rva_trig_ret_false         = rtti_vslot(".?AVCAndTrigger@@", 2u);
+        out.rva_trig_req_zero          = rtti_vslot(".?AVCAndTrigger@@", 14u);
+        out.rva_scripted_trig_eval     = rtti_vslot(".?AVCScriptedTrigger@@", 22u);
+        out.rva_has_idea_trig_eval     = rtti_vslot(".?AVCHasIdeaTrigger@@", 22u);
+        out.rva_ctry_flag_trig_eval    = rtti_vslot(".?AVCCountryFlagTrigger@@", 22u);
+        out.rva_glob_flag_trig_eval    = rtti_vslot(".?AVCGlobalFlagTrigger@@", 22u);
+        out.rva_has_tech_trig_eval     = rtti_vslot(".?AVCHasTechTrigger@@", 22u);
+        out.rva_is_neighbor_trig_eval  = rtti_vslot(".?AVCIsNeighborOfTrigger@@", 22u);
+        out.rva_has_war_with_trig_eval = rtti_vslot(".?AVCHasWarWithTrigger@@", 22u);
+        out.rva_is_major_trig_eval     = rtti_vslot(".?AVCIsMajorTrigger@@", 22u);
+        out.rva_has_gov_trig_eval      = rtti_vslot(".?AVCHasGovernmentTrigger@@", 22u);
+        out.rva_orig_tag_trig_eval     = rtti_vslot(".?AVCOriginalTagTrigger@@", 22u);
+        out.rva_tag_trig_eval          = rtti_vslot(".?AVCTagTrigger@@", 22u);
+        out.rva_foreach_scope_eff_exec = rtti_vslot(".?AVCForEachScopeEffect@@", 13u);
+        out.rva_on_actions_fire        = ResolveUniqueStringFn(pe, "an on action is called during deletion", 38u, false);
+
+        // Extract IdeaDB IsCharacterAdvisorToken (0x00702200) from CHasIdeaTrigger::v[22] right before rva_tag_get_country
+        if (out.rva_has_idea_trig_eval && out.rva_tag_get_country) {
+            const uint32_t isz = fn_size_of(out.rva_has_idea_trig_eval, 0x300u);
+            const uint8_t* ip = pe.RvaToPtr(out.rva_has_idea_trig_eval, isz);
+            if (ip) {
+                uint32_t prev_call = 0u;
+                for (uint32_t k = 0u; k + 5u <= isz; ++k) {
+                    if (ip[k] != 0xE8u) continue;
+                    int32_t rel = 0; std::memcpy(&rel, ip + k + 1u, 4u);
+                    const uint32_t dst = resolve_rip(out.rva_has_idea_trig_eval + k + 5u, rel);
+                    if (dst == out.rva_tag_get_country && prev_call) {
+                        out.rva_idea_is_char_token = prev_call;
+                        break;
+                    }
+                    if (dst && pe.IsTextRva(dst, 16u)) prev_call = dst;
+                }
+            }
+        }
+        // Extract CFlagContainer::Find (0x00D21700) from CCountryFlagTrigger::v[22] right after rva_tag_get_country
+        if (out.rva_ctry_flag_trig_eval && out.rva_tag_get_country) {
+            const uint32_t fsz = fn_size_of(out.rva_ctry_flag_trig_eval, 0x80u);
+            const uint8_t* fp = pe.RvaToPtr(out.rva_ctry_flag_trig_eval, fsz);
+            if (fp) {
+                bool saw_get_ctry = false;
+                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
+                    if (fp[k] != 0xE8u) continue;
+                    int32_t rel = 0; std::memcpy(&rel, fp + k + 1u, 4u);
+                    const uint32_t dst = resolve_rip(out.rva_ctry_flag_trig_eval + k + 5u, rel);
+                    if (dst == out.rva_tag_get_country) { saw_get_ctry = true; continue; }
+                    if (saw_get_ctry && dst && pe.IsTextRva(dst, 0x40u)) {
+                        // Verify 0x30-stride scan (`48 83 C0 30`) inside CFlagContainer::Find
+                        const uint8_t* dp = pe.RvaToPtr(dst, 0x45u);
+                        static constexpr uint8_t kStride30[] = { 0x48, 0x83, 0xC0, 0x30 };
+                        if (dp && find_seq_in(dp, 0x45u, kStride30, sizeof(kStride30)) >= 0) {
+                            out.rva_flag_container_find = dst;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // Extract CFlagContainer::GetOrAdd (0x00D212A0) & SwapRemoveAt (0x00D21AE0) near Find
+        if (out.rva_flag_container_find) {
+            static constexpr uint8_t kPatFlagAdd[] = {
+                0x48, 0x63, 0x41, 0x14, 0x45, 0x33, 0xFF, 0x8B, 0xDA, 0x48, 0x8B, 0xE9
+            };
+            static constexpr uint8_t kPatFlagRem[] = {
+                0x4C, 0x8B, 0x09, 0x48, 0x8B, 0xF1, 0x48, 0x63, 0x41, 0x0C,
+                0x4C, 0x8D, 0x04, 0x40, 0x48, 0x63, 0xC2, 0x4D, 0x03, 0xC0
+            };
+            out.rva_flag_container_add = find_unique_pat_fn(kPatFlagAdd, sizeof(kPatFlagAdd));
+            out.rva_flag_container_rem = find_unique_pat_fn(kPatFlagRem, sizeof(kPatFlagRem));
+        }
+        // Extract UpdateCountryTrade (0x00F8B180): compact (~171B) 5-call wrapper calling rva_state_trade_sync
+        if (out.rva_state_trade_sync) {
+            uint32_t hit_fn = 0u, hits = 0u;
+            for (uint32_t i = 0u; i + 5u <= tsz; ++i) {
+                if (t[i] != 0xE8u) continue;
+                int32_t rel = 0; std::memcpy(&rel, t + i + 1u, 4u);
+                if (resolve_rip(tva + i + 5u, rel) != out.rva_state_trade_sync) continue;
+                const uint32_t fn = ResolveRootFunctionRva(pe, tva + i);
+                const uint32_t fsz = fn_size_of(fn, 0u);
+                if (fn && fsz >= 120u && fsz <= 240u) {
+                    const uint8_t* fp = pe.RvaToPtr(fn, fsz);
+                    uint32_t ncalls = 0u;
+                    if (fp) {
+                        for (uint32_t k = 0u; k + 5u <= fsz; ++k) if (fp[k] == 0xE8u) ++ncalls;
+                    }
+                    if (ncalls == 5u) { hit_fn = fn; ++hits; }
+                }
+            }
+            if (hits == 1u && hit_fn) out.rva_update_country_trade = hit_fn;
+        }
+    }
+
+    // 16g. J-ZMC Modifiers & ScriptVar Zero-Alloc targets
+    {
+        // CScriptedValue::GetOrCreateVariable (0x0058A990): unique string "IsReadOnly() == false"
+        if (const uint32_t fn = ResolveUniqueStringFn(pe, "IsReadOnly() == false", 21u, false)) {
+            const uint32_t fsz = fn_size_of(fn, 0x220u);
+            const uint8_t* fp = pe.RvaToPtr(fn, fsz);
+            bool has_bvn = false, has_ins = false;
+            if (fp) {
+                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
+                    if (fp[k] != 0xE8u) continue;
+                    int32_t rel = 0; std::memcpy(&rel, fp + k + 1u, 4u);
+                    const uint32_t dst = resolve_rip(fn + k + 5u, rel);
+                    if (dst == out.rva_build_var_name)    has_bvn = true;
+                    if (dst == out.rva_varmap_get_or_ins) has_ins = true;
+                }
+            }
+            if (has_bvn && has_ins) out.rva_sv_get_or_create_var = fn;
+        }
+        // CScriptedValue::ClearVariable (0x0058B830): calls rva_resolve_varmap + rva_build_var_name + CVariableMap::ClearArray
+        if (out.rva_resolve_varmap && out.rva_build_var_name) {
+            uint32_t hit_fn = 0u, clear_arr = 0u, hits = 0u;
+            for (uint32_t i = 0u; i + 5u <= tsz; ++i) {
+                if (t[i] != 0xE8u) continue;
+                int32_t rel = 0; std::memcpy(&rel, t + i + 1u, 4u);
+                if (resolve_rip(tva + i + 5u, rel) != out.rva_build_var_name) continue;
+                const uint32_t fn = ResolveRootFunctionRva(pe, tva + i);
+                if (!fn || fn == out.rva_sv_get_or_create_var || fn == out.rva_script_val_eval) continue;
+                const uint32_t fsz = fn_size_of(fn, 0u);
+                if (fsz < 0x150u || fsz > 0x200u) continue;
+                const uint8_t* fp = pe.RvaToPtr(fn, fsz);
+                if (!fp) continue;
+                bool has_res = false, after_bvn = false;
+                uint32_t next_c = 0u;
+                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
+                    if (fp[k] != 0xE8u) continue;
+                    int32_t r2 = 0; std::memcpy(&r2, fp + k + 1u, 4u);
+                    const uint32_t dst = resolve_rip(fn + k + 5u, r2);
+                    if (dst == out.rva_resolve_varmap) has_res = true;
+                    else if (dst == out.rva_build_var_name) after_bvn = true;
+                    else if (after_bvn && !next_c && dst && pe.IsTextRva(dst, 16u)) next_c = dst;
+                }
+                if (has_res && next_c && fn != hit_fn) {
+                    hit_fn = fn;
+                    clear_arr = next_c;
+                    ++hits;
+                }
+            }
+            if (hits == 1u && hit_fn && clear_arr) {
+                out.rva_sv_clear_var     = hit_fn;
+                out.rva_varmap_clear_arr = clear_arr;
+            }
+        }
+        // CScriptedValue::EvalSpecialToken (0x0058BB30): direct callee inside rva_script_val_eval whose body checks [rax+0xAC]
+        if (out.rva_script_val_eval) {
+            const uint32_t ssz = fn_size_of(out.rva_script_val_eval, 0x700u);
+            const uint8_t* sp = pe.RvaToPtr(out.rva_script_val_eval, ssz);
+            static constexpr uint8_t kCmpAC[] = { 0x80, 0xB8, 0xAC, 0x00, 0x00, 0x00, 0x00 };
+            if (sp) {
+                for (uint32_t k = 0u; k + 5u <= ssz; ++k) {
+                    if (sp[k] != 0xE8u) continue;
+                    int32_t rel = 0; std::memcpy(&rel, sp + k + 1u, 4u);
+                    const uint32_t dst = resolve_rip(out.rva_script_val_eval + k + 5u, rel);
+                    if (!dst || !pe.IsTextRva(dst, 0x40u)) continue;
+                    const uint8_t* dp = pe.RvaToPtr(dst, 0x40u);
+                    if (dp && find_seq_in(dp, 0x40u, kCmpAC, sizeof(kCmpAC)) >= 0) {
+                        out.rva_sv_special_token = dst;
+                        break;
+                    }
+                }
+            }
+        }
+        // CCountry::CalcModifier (0x00723AB0) via unique string "country.calc_modifier"
+        if (const uint32_t cm_fn = ResolveUniqueStringFn(pe, "country.calc_modifier", 21u, false)) {
+            out.rva_ctry_calc_modifier = cm_fn;
+            const uint32_t csz = fn_size_of(cm_fn, 0x2400u);
+            const uint8_t* cp = pe.RvaToPtr(cm_fn, csz);
+            if (cp) {
+                // First call near +0x69 to CModifier::Clear (0x005A03F0), last modifier call near +0x201f to AddToModifier (0x0059FC40)
+                // Identify CModifier::Clear: checks `48 8B 41 18` / clears 3 arrays; Identify AddToModifier: calls rva_script_val_eval!
+                std::vector<uint32_t> uniq_calls;
+                for (uint32_t k = 0u; k + 5u <= csz; ++k) {
+                    if (cp[k] != 0xE8u) continue;
+                    int32_t rel = 0; std::memcpy(&rel, cp + k + 1u, 4u);
+                    const uint32_t dst = resolve_rip(cm_fn + k + 5u, rel);
+                    if (dst && pe.IsTextRva(dst, 16u)) uniq_calls.push_back(dst);
+                }
+                // Identify AddToModifier: callee of CalcModifier that itself calls rva_script_val_eval
+                uint32_t dyn_add = 0u;
+                for (uint32_t dst : uniq_calls) {
+                    const uint32_t dsz = fn_size_of(dst, 0x550u);
+                    if (dsz < 0x350u || dsz > 0x700u) continue;
+                    const uint8_t* dp = pe.RvaToPtr(dst, dsz);
+                    if (!dp) continue;
+                    bool calls_sv = false;
+                    for (uint32_t j = 0u; j + 5u <= dsz; ++j) {
+                        if (dp[j] != 0xE8u) continue;
+                        int32_t r2 = 0; std::memcpy(&r2, dp + j + 1u, 4u);
+                        if (resolve_rip(dst + j + 5u, r2) == out.rva_script_val_eval) { calls_sv = true; break; }
+                    }
+                    if (calls_sv) { dyn_add = dst; break; }
+                }
+                if (dyn_add) {
+                    out.rva_dyn_mod_add_to = dyn_add;
+                    // Inside AddToModifier, extract CModifier::AddSingle (0x0059F990, called >= 2x) and CModifier::~CModifier (0x0059E700)
+                    // Also extract CModifier::Clear (0x005A03F0) from start of CalcModifier (offset < 0x100)
+                    for (uint32_t k = 0x40u; k + 5u <= 0x100u && k + 5u <= csz; ++k) {
+                        if (cp[k] != 0xE8u) continue;
+                        int32_t rel = 0; std::memcpy(&rel, cp + k + 1u, 4u);
+                        const uint32_t dst = resolve_rip(cm_fn + k + 5u, rel);
+                        if (dst && dst > (dyn_add > 0x2000u ? dyn_add - 0x2000u : 0u) && dst < dyn_add + 0x2000u) {
+                            out.rva_mod_clear = dst;
+                            break;
+                        }
+                    }
+                    const uint32_t dsz = fn_size_of(dyn_add, 0x550u);
+                    const uint8_t* dp = pe.RvaToPtr(dyn_add, dsz);
+                    if (dp) {
+                        // Inside AddToModifier:
+                        // - CModifier::AddSingle (0x0059F990) is called >= 2x in (dyn_add - 0x400, dyn_add)
+                        // - CModifier::~CModifier (0x0059E700) is called once in (dyn_add - 0x2000, dyn_add - 0x500)
+                        std::vector<uint32_t> near_calls;
+                        for (uint32_t j = 0x200u; j + 5u <= dsz; ++j) {
+                            if (dp[j] != 0xE8u) continue;
+                            int32_t r2 = 0; std::memcpy(&r2, dp + j + 1u, 4u);
+                            const uint32_t dst = resolve_rip(dyn_add + j + 5u, r2);
+                            if (!dst || dst >= dyn_add) continue;
+                            const uint32_t diff = dyn_add - dst;
+                            if (diff < 0x400u) {
+                                near_calls.push_back(dst);
+                            } else if (diff > 0x500u && diff < 0x2000u && !out.rva_mod_dtor) {
+                                // Verify ~CModifier checks `48 8B 8B 90 00 00 00` or `89 73 0C`
+                                const uint8_t* mp = pe.IsTextRva(dst, 0x40u) ? pe.RvaToPtr(dst, 0x40u) : nullptr;
+                                static constexpr uint8_t kModDtor90[] = { 0x48, 0x8B, 0x8B, 0x90, 0x00, 0x00, 0x00 };
+                                if (mp && find_seq_in(mp, 0x40u, kModDtor90, sizeof(kModDtor90)) >= 0) {
+                                    out.rva_mod_dtor = dst;
+                                }
+                            }
+                        }
+                        for (size_t a = 0; a < near_calls.size() && !out.rva_mod_add_single; ++a) {
+                            uint32_t freq = 0u;
+                            for (size_t b = 0; b < near_calls.size(); ++b) {
+                                if (near_calls[b] == near_calls[a]) ++freq;
+                            }
+                            if (freq >= 2u) out.rva_mod_add_single = near_calls[a];
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace
@@ -6933,7 +7729,7 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     ResolveWave20Targets(pe, out);
     ResolveWave27Targets(pe, out);
     ResolveMpTransferTargets(pe, out);
-    ResolveLateGameEffectAndGuiTargets(pe, out);
+    ResolveLateGameEffectAndGuiTargets(pe, rtti, out);
     AuditCoreStructOffsets(out);
 
     // Exact instruction-aligned relocatable hook prologue lengths
@@ -7118,6 +7914,38 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_diplo_has_special_rel  = ComputeSafeHookLen(pe, out.rva_diplo_has_special_rel);
     out.near_diplo_has_access_to    = ComputeSafeHookLen(pe, out.rva_diplo_has_access_to);
     out.near_diplo_has_wargoal_action = ComputeSafeHookLen(pe, out.rva_diplo_has_wargoal_action);
+    out.near_scripted_win_mgr_upd   = ComputeSafeHookLen(pe, out.rva_scripted_win_mgr_upd);
+    out.near_parfor_sup_nonlocal    = ComputeSafeHookLen(pe, out.rva_parfor_sup_nonlocal);
+    out.near_lambda_sup_nonlocal    = ComputeSafeHookLen(pe, out.rva_lambda_sup_nonlocal);
+    out.near_parfor_ctry_daily2     = ComputeSafeHookLen(pe, out.rva_parfor_ctry_daily2);
+    out.near_lambda_ctry_daily2     = ComputeSafeHookLen(pe, out.rva_lambda_ctry_daily2);
+    out.near_parfor_active_ctry     = ComputeSafeHookLen(pe, out.rva_parfor_active_ctry);
+    out.near_lambda_active_ctry     = ComputeSafeHookLen(pe, out.rva_lambda_active_ctry);
+    out.near_parfor_trade_p2        = ComputeSafeHookLen(pe, out.rva_parfor_trade_p2);
+    out.near_lambda_trade_p2        = ComputeSafeHookLen(pe, out.rva_lambda_trade_p2);
+    out.near_parfor_sup_score       = ComputeSafeHookLen(pe, out.rva_parfor_sup_score);
+    out.near_lambda_sup_score       = ComputeSafeHookLen(pe, out.rva_lambda_sup_score);
+    out.near_parfor_sup_rail        = ComputeSafeHookLen(pe, out.rva_parfor_sup_rail);
+    out.near_lambda_sup_rail        = ComputeSafeHookLen(pe, out.rva_lambda_sup_rail);
+    out.near_supply_update_main     = ComputeSafeHookLen(pe, out.rva_supply_update_main);
+    out.near_supply_nonlocal_route  = ComputeSafeHookLen(pe, out.rva_supply_nonlocal_route);
+    out.near_rebuild_hub_rail       = ComputeSafeHookLen(pe, out.rva_rebuild_hub_rail);
+    out.near_supply_hub_prov_dist   = ComputeSafeHookLen(pe, out.rva_supply_hub_prov_dist);
+    out.near_supply_hub_ally_motor  = ComputeSafeHookLen(pe, out.rva_supply_hub_ally_motor);
+    out.near_has_idea_trig_eval     = ComputeSafeHookLen(pe, out.rva_has_idea_trig_eval);
+    out.near_flag_container_find    = ComputeSafeHookLen(pe, out.rva_flag_container_find);
+    out.near_flag_container_add     = ComputeSafeHookLen(pe, out.rva_flag_container_add);
+    out.near_flag_container_rem     = ComputeSafeHookLen(pe, out.rva_flag_container_rem);
+    out.near_on_actions_fire        = ComputeSafeHookLen(pe, out.rva_on_actions_fire);
+    out.near_foreach_scope_eff_exec = ComputeSafeHookLen(pe, out.rva_foreach_scope_eff_exec);
+    out.near_update_country_trade   = ComputeSafeHookLen(pe, out.rva_update_country_trade);
+    out.near_sv_get_or_create_var   = ComputeSafeHookLen(pe, out.rva_sv_get_or_create_var);
+    out.near_sv_clear_var           = ComputeSafeHookLen(pe, out.rva_sv_clear_var);
+    out.near_ctry_calc_modifier     = ComputeSafeHookLen(pe, out.rva_ctry_calc_modifier);
+    out.near_dyn_mod_add_to         = ComputeSafeHookLen(pe, out.rva_dyn_mod_add_to);
+    out.near_mod_add_single         = ComputeSafeHookLen(pe, out.rva_mod_add_single);
+    out.near_mod_clear              = ComputeSafeHookLen(pe, out.rva_mod_clear);
+    out.near_mod_dtor               = ComputeSafeHookLen(pe, out.rva_mod_dtor);
 
     QueryPerformanceCounter(&t1);
     out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /

@@ -6,6 +6,9 @@
 #include "hoi4_save_accel.h"
 #include "hoi4_mp_accel.h"
 #include "hoi4_sim_accel.h"
+#include "hoi4_supply_pwch.h"
+#include "hoi4_kswi_jit.h"
+#include "hoi4_jzmc_accel.h"
 #include "hoi4_version.h"
 #include "slab_alloc.h"
 #include "os_tune.h"
@@ -145,6 +148,21 @@ int main(int argc, char** argv) {
         printf("[FAIL] Wave 1 SimAccel unit tests failed!\n");
         return 1;
     }
+    if (!hoi4_accel::RunSupplyPwchUnitTests()) {
+        printf("[FAIL] Module B Supply P-WCH unit tests failed!\n");
+        return 1;
+    }
+    printf("[PASS] Module B Supply P-WCH / Naval Diff / TLS FlatGenMemo / SparseRetain unit tests\n");
+    if (!hoi4_accel::RunKswiJitUnitTests()) {
+        printf("[FAIL] Module C K-SWI / Layer-2 W^X JIT / Idea SSE2 / S-FOLD Trade unit tests failed!\n");
+        return 1;
+    }
+    printf("[PASS] Module C K-SWI / Layer-2 W^X JIT / Idea SSE2 / S-FOLD Trade unit tests\n");
+    if (!hoi4_accel::RunJzmcAccelUnitTests()) {
+        printf("[FAIL] Module D J-ZMC / Zero-Alloc ScriptVar / StrHash / Trade BitMatrix unit tests failed!\n");
+        return 1;
+    }
+    printf("[PASS] Module D J-ZMC / Zero-Alloc ScriptVar / StrHash / Trade BitMatrix unit tests\n");
 
     if (argc < 2) {
         printf("[INFO] No hoi4.exe path passed; skipping live PE 0-RVA verification.\n");
@@ -992,6 +1010,96 @@ int main(int argc, char** argv) {
     check_near("diplo_has_access_to", cold.near_diplo_has_access_to);
     check_near("diplo_has_wargoal_action", cold.near_diplo_has_wargoal_action);
 
+    // ScriptedGUI, P-WCH v2.0 threadpool/LPT, Supply Witness/S-FOLD, K-SWI/Layer-2 JIT, J-ZMC & ScriptVar
+    check_nz("rva_scripted_win_mgr_upd", cold.rva_scripted_win_mgr_upd);
+    check_nz("rva_localq_try_pop", cold.rva_localq_try_pop);
+    check_nz("rva_globalq_try_pop", cold.rva_globalq_try_pop);
+    check_nz("rva_worker_wake", cold.rva_worker_wake);
+    check_nz("rva_parfor_sup_nonlocal", cold.rva_parfor_sup_nonlocal);
+    check_nz("rva_lambda_sup_nonlocal", cold.rva_lambda_sup_nonlocal);
+    check_nz("rva_fb_sup_nonlocal", cold.rva_fb_sup_nonlocal);
+    check_nz("rva_parfor_ctry_daily2", cold.rva_parfor_ctry_daily2);
+    check_nz("rva_lambda_ctry_daily2", cold.rva_lambda_ctry_daily2);
+    check_nz("rva_fb_ctry_daily2", cold.rva_fb_ctry_daily2);
+    check_nz("rva_parfor_active_ctry", cold.rva_parfor_active_ctry);
+    check_nz("rva_lambda_active_ctry", cold.rva_lambda_active_ctry);
+    check_nz("rva_fb_active_ctry", cold.rva_fb_active_ctry);
+    check_nz("rva_parfor_trade_p2", cold.rva_parfor_trade_p2);
+    check_nz("rva_lambda_trade_p2", cold.rva_lambda_trade_p2);
+    check_nz("rva_fb_trade_p2", cold.rva_fb_trade_p2);
+    check_nz("rva_parfor_sup_score", cold.rva_parfor_sup_score);
+    check_nz("rva_lambda_sup_score", cold.rva_lambda_sup_score);
+    check_nz("rva_fb_sup_score", cold.rva_fb_sup_score);
+    check_nz("rva_parfor_sup_rail", cold.rva_parfor_sup_rail);
+    check_nz("rva_lambda_sup_rail", cold.rva_lambda_sup_rail);
+    check_nz("rva_fb_sup_rail", cold.rva_fb_sup_rail);
+    check_nz("rva_supply_update_main", cold.rva_supply_update_main);
+    check_nz("rva_supply_nonlocal_route", cold.rva_supply_nonlocal_route);
+    check_nz("rva_rebuild_hub_rail", cold.rva_rebuild_hub_rail);
+    check_nz("rva_supply_hub_prov_dist", cold.rva_supply_hub_prov_dist);
+    check_nz("rva_supply_hub_ally_motor", cold.rva_supply_hub_ally_motor);
+    check_nz("rva_trig_ret_false", cold.rva_trig_ret_false);
+    check_nz("rva_trig_req_zero", cold.rva_trig_req_zero);
+    check_nz("rva_scripted_trig_eval", cold.rva_scripted_trig_eval);
+    check_nz("rva_has_idea_trig_eval", cold.rva_has_idea_trig_eval);
+    check_nz("rva_idea_is_char_token", cold.rva_idea_is_char_token);
+    check_nz("rva_ctry_flag_trig_eval", cold.rva_ctry_flag_trig_eval);
+    check_nz("rva_glob_flag_trig_eval", cold.rva_glob_flag_trig_eval);
+    check_nz("rva_flag_container_find", cold.rva_flag_container_find);
+    check_nz("rva_flag_container_add", cold.rva_flag_container_add);
+    check_nz("rva_flag_container_rem", cold.rva_flag_container_rem);
+    check_nz("rva_has_tech_trig_eval", cold.rva_has_tech_trig_eval);
+    check_nz("rva_is_neighbor_trig_eval", cold.rva_is_neighbor_trig_eval);
+    check_nz("rva_has_war_with_trig_eval", cold.rva_has_war_with_trig_eval);
+    check_nz("rva_is_major_trig_eval", cold.rva_is_major_trig_eval);
+    check_nz("rva_has_gov_trig_eval", cold.rva_has_gov_trig_eval);
+    check_nz("rva_orig_tag_trig_eval", cold.rva_orig_tag_trig_eval);
+    check_nz("rva_tag_trig_eval", cold.rva_tag_trig_eval);
+    check_nz("rva_on_actions_fire", cold.rva_on_actions_fire);
+    check_nz("rva_foreach_scope_eff_exec", cold.rva_foreach_scope_eff_exec);
+    check_nz("rva_update_country_trade", cold.rva_update_country_trade);
+    check_nz("rva_sv_get_or_create_var", cold.rva_sv_get_or_create_var);
+    check_nz("rva_sv_clear_var", cold.rva_sv_clear_var);
+    check_nz("rva_varmap_clear_arr", cold.rva_varmap_clear_arr);
+    check_nz("rva_sv_special_token", cold.rva_sv_special_token);
+    check_nz("rva_ctry_calc_modifier", cold.rva_ctry_calc_modifier);
+    check_nz("rva_dyn_mod_add_to", cold.rva_dyn_mod_add_to);
+    check_nz("rva_mod_add_single", cold.rva_mod_add_single);
+    check_nz("rva_mod_clear", cold.rva_mod_clear);
+    check_nz("rva_mod_dtor", cold.rva_mod_dtor);
+    check_near("scripted_win_mgr_upd", cold.near_scripted_win_mgr_upd);
+    check_near("parfor_sup_nonlocal", cold.near_parfor_sup_nonlocal);
+    check_near("lambda_sup_nonlocal", cold.near_lambda_sup_nonlocal);
+    check_near("parfor_ctry_daily2", cold.near_parfor_ctry_daily2);
+    check_near("lambda_ctry_daily2", cold.near_lambda_ctry_daily2);
+    check_near("parfor_active_ctry", cold.near_parfor_active_ctry);
+    check_near("lambda_active_ctry", cold.near_lambda_active_ctry);
+    check_near("parfor_trade_p2", cold.near_parfor_trade_p2);
+    check_near("lambda_trade_p2", cold.near_lambda_trade_p2);
+    check_near("parfor_sup_score", cold.near_parfor_sup_score);
+    check_near("lambda_sup_score", cold.near_lambda_sup_score);
+    check_near("parfor_sup_rail", cold.near_parfor_sup_rail);
+    check_near("lambda_sup_rail", cold.near_lambda_sup_rail);
+    check_near("supply_update_main", cold.near_supply_update_main);
+    check_near("supply_nonlocal_route", cold.near_supply_nonlocal_route);
+    check_near("rebuild_hub_rail", cold.near_rebuild_hub_rail);
+    check_near("supply_hub_prov_dist", cold.near_supply_hub_prov_dist);
+    check_near("supply_hub_ally_motor", cold.near_supply_hub_ally_motor);
+    check_near("has_idea_trig_eval", cold.near_has_idea_trig_eval);
+    check_near("flag_container_find", cold.near_flag_container_find);
+    check_near("flag_container_add", cold.near_flag_container_add);
+    check_near("flag_container_rem", cold.near_flag_container_rem);
+    check_near("on_actions_fire", cold.near_on_actions_fire);
+    check_near("foreach_scope_eff_exec", cold.near_foreach_scope_eff_exec);
+    check_near("update_country_trade", cold.near_update_country_trade);
+    check_near("sv_get_or_create_var", cold.near_sv_get_or_create_var);
+    check_near("sv_clear_var", cold.near_sv_clear_var);
+    check_near("ctry_calc_modifier", cold.near_ctry_calc_modifier);
+    check_near("dyn_mod_add_to", cold.near_dyn_mod_add_to);
+    check_near("mod_add_single", cold.near_mod_add_single);
+    check_near("mod_clear", cold.near_mod_clear);
+    check_near("mod_dtor", cold.near_mod_dtor);
+
     if (failures > 0) {
         printf("[FAIL] %d Wave 0-7 semantic checks failed!\n", failures);
         return 4;
@@ -1373,6 +1481,34 @@ int main(int argc, char** argv) {
         warm.near_diplo_has_special_rel != cold.near_diplo_has_special_rel ||
         warm.near_diplo_has_access_to != cold.near_diplo_has_access_to ||
         warm.near_diplo_has_wargoal_action != cold.near_diplo_has_wargoal_action ||
+        warm.rva_scripted_win_mgr_upd != cold.rva_scripted_win_mgr_upd ||
+        warm.rva_localq_try_pop != cold.rva_localq_try_pop ||
+        warm.rva_globalq_try_pop != cold.rva_globalq_try_pop ||
+        warm.rva_worker_wake != cold.rva_worker_wake ||
+        warm.rva_parfor_sup_nonlocal != cold.rva_parfor_sup_nonlocal ||
+        warm.rva_parfor_ctry_daily2 != cold.rva_parfor_ctry_daily2 ||
+        warm.rva_parfor_active_ctry != cold.rva_parfor_active_ctry ||
+        warm.rva_parfor_trade_p2 != cold.rva_parfor_trade_p2 ||
+        warm.rva_parfor_sup_score != cold.rva_parfor_sup_score ||
+        warm.rva_parfor_sup_rail != cold.rva_parfor_sup_rail ||
+        warm.rva_supply_update_main != cold.rva_supply_update_main ||
+        warm.rva_supply_nonlocal_route != cold.rva_supply_nonlocal_route ||
+        warm.rva_rebuild_hub_rail != cold.rva_rebuild_hub_rail ||
+        warm.rva_supply_hub_prov_dist != cold.rva_supply_hub_prov_dist ||
+        warm.rva_supply_hub_ally_motor != cold.rva_supply_hub_ally_motor ||
+        warm.rva_flag_container_find != cold.rva_flag_container_find ||
+        warm.rva_has_idea_trig_eval != cold.rva_has_idea_trig_eval ||
+        warm.rva_on_actions_fire != cold.rva_on_actions_fire ||
+        warm.rva_update_country_trade != cold.rva_update_country_trade ||
+        warm.rva_sv_get_or_create_var != cold.rva_sv_get_or_create_var ||
+        warm.rva_sv_clear_var != cold.rva_sv_clear_var ||
+        warm.rva_ctry_calc_modifier != cold.rva_ctry_calc_modifier ||
+        warm.rva_dyn_mod_add_to != cold.rva_dyn_mod_add_to ||
+        warm.rva_mod_add_single != cold.rva_mod_add_single ||
+        warm.rva_mod_clear != cold.rva_mod_clear ||
+        warm.rva_mod_dtor != cold.rva_mod_dtor ||
+        warm.near_scripted_win_mgr_upd != cold.near_scripted_win_mgr_upd ||
+        warm.near_mod_dtor != cold.near_mod_dtor ||
         !warm.struct_layout_ok ||
         warm.rva_gauss_a_ptr != cold.rva_gauss_a_ptr ||
         warm.rva_score_day_ptr != cold.rva_score_day_ptr ||
@@ -1582,8 +1718,20 @@ int main(int argc, char** argv) {
            cold.rva_diplo_has_special_rel, cold.near_diplo_has_special_rel,
            cold.rva_diplo_has_access_to, cold.near_diplo_has_access_to,
            cold.rva_diplo_has_wargoal_action, cold.near_diplo_has_wargoal_action);
+    printf("[INFO] 4-Algo 0-RVA: sgui=0x%08X(%u) tp=(0x%08X/0x%08X/0x%08X) lpt6=(0x%08X,0x%08X,0x%08X,0x%08X,0x%08X,0x%08X) sup=(0x%08X,0x%08X,0x%08X,0x%08X,0x%08X) kswi=(flag=0x%08X/0x%08X/0x%08X idea=0x%08X trade=0x%08X) jzmc=(sv=0x%08X/0x%08X/0x%08X cm=0x%08X dyn=0x%08X add=0x%08X clr=0x%08X dtor=0x%08X)\n",
+           cold.rva_scripted_win_mgr_upd, cold.near_scripted_win_mgr_upd,
+           cold.rva_localq_try_pop, cold.rva_globalq_try_pop, cold.rva_worker_wake,
+           cold.rva_parfor_sup_nonlocal, cold.rva_parfor_ctry_daily2, cold.rva_parfor_active_ctry,
+           cold.rva_parfor_trade_p2, cold.rva_parfor_sup_score, cold.rva_parfor_sup_rail,
+           cold.rva_supply_update_main, cold.rva_supply_nonlocal_route, cold.rva_rebuild_hub_rail,
+           cold.rva_supply_hub_prov_dist, cold.rva_supply_hub_ally_motor,
+           cold.rva_flag_container_find, cold.rva_flag_container_add, cold.rva_flag_container_rem,
+           cold.rva_has_idea_trig_eval, cold.rva_update_country_trade,
+           cold.rva_sv_get_or_create_var, cold.rva_sv_clear_var, cold.rva_sv_special_token,
+           cold.rva_ctry_calc_modifier, cold.rva_dyn_mod_add_to, cold.rva_mod_add_single,
+           cold.rva_mod_clear, cold.rva_mod_dtor);
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 3 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
-           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
+           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + 32u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
     return 0;
 }

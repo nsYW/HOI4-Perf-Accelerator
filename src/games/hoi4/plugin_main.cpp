@@ -9,6 +9,7 @@
 #include "hoi4_frame_gov.h"
 #include "hoi4_sim_accel.h"
 #include "hoi4_collapse_accel.h"
+#include "hoi4_kswi_jit.h"
 #include "hoi4_bench.h"
 #include "cpu_features.h"
 #include "os_tune.h"
@@ -241,7 +242,7 @@ void InitPlugin(HMODULE hMod) {
     hoi4_frame::FrameGovConfig fg_cfg{};
     fg_cfg.fg_speed5_decouple    = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
     fg_cfg.fg_speed5_render_ms   = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
-    fg_cfg.fg_idle_grace_ms      = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "fg_idle_grace_ms", 0, ini));
+    fg_cfg.fg_idle_grace_ms      = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "fg_idle_grace_ms", 200, ini));
     fg_cfg.bg_render_interval_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
     fg_cfg.startup_skip_vsync    = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;
     const bool fg_ok = hoi4_frame::InitFrameGovernor(hoi4_base, fg_cfg);
@@ -364,6 +365,7 @@ void ShutdownPlugin(bool process_terminating) {
         delete g_startup_vfs_cache;
         g_startup_vfs_cache = nullptr;
         ckit::jit::ShutdownJit(false);
+        hoi4_accel::ShutdownKswiJit(false);
         eng::patch::UninstallAllHooks();
         eng::slab::ShutdownSlabAllocator();
     }

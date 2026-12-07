@@ -24,6 +24,9 @@ struct FrameGovStats {
     bool     gmap_hooked           = false;
     bool     anim_hooked           = false;
     bool     present_hooked        = false;
+    uint64_t scripted_gui_calls    = 0;
+    uint64_t scripted_gui_skipped  = 0;
+    bool     scripted_gui_hooked   = false;
 };
 
 bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg);

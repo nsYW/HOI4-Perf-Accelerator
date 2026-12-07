@@ -19,6 +19,10 @@ bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx);
 
 void ResetLptSchedHistory() noexcept;
 
+inline void ResetLptSchedSession() noexcept {
+    ResetLptSchedHistory();
+}
+
 LptSchedStats GetLptSchedStats() noexcept;
 
 bool RunLptSchedUnitTests();

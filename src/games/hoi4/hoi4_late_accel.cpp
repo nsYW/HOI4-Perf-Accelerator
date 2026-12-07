@@ -4,6 +4,7 @@
 #include <intrin.h>
 
 #include "hoi4_late_accel.h"
+#include "hoi4_kswi_jit.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
@@ -291,6 +292,14 @@ uint8_t __fastcall DetourIsInArrayTrigger(const uint8_t* self, void* scope) noex
 // 3. CEffect::Execute (0x00585F50) & CScriptedEffectTemplate::v[13] (0x005866A0)
 // -----------------------------------------------------------------------------
 void __fastcall DetourEffectExecute(const uint8_t* eff, void* scope) noexcept {
+    // S-FOLD Offsite Trade Coalescer: strictly scope deferral to CAddOffsiteBuildingEffect;
+    // flush pending UpdateCountryTrade calls before any other effect executes.
+    const bool is_offsite = eff && hoi4_accel::IsOffsiteBuildingEffect(const_cast<uint8_t*>(eff));
+    if (!is_offsite) {
+        hoi4_accel::FlushDeferredCountryTrades();
+    }
+    hoi4_accel::ScopedOffsiteBuildingEffect offsite_guard(is_offsite);
+
     const uint8_t* const gs = *g_ctx.gamestate_slot;
     if (!eff || !scope || !gs || *g_ctx.prof_enabled_slot != 0u || *g_effect_log_slot != 0u || gs[0xA3A] != 0u) {
         g_orig_effect_execute(eff, scope);
@@ -342,6 +351,7 @@ void __fastcall DetourScriptedEffectList(const uint8_t* self, void* scope) noexc
         if (fn12 == g_addr_effect_execute) {
             DetourEffectExecute(ch, scope);
         } else {
+            hoi4_accel::FlushDeferredCountryTrades();
             reinterpret_cast<FnEffectExecute>(fn12)(ch, scope);
         }
     }

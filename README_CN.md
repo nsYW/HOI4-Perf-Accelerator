@@ -32,7 +32,7 @@
 <summary>测试口径说明</summary>
 
 - 全部 5 个 Mod 均在同机 5 速无干预下分别独立跑满 **365 天（`8,760 小时`）**：**纯原版 OFF 基线**（关闭全部模拟加速钩子、内存池、VFS/预热、线程调度与帧率控制，仅保留 `CHourlyTick` 零开销 QPC 计时秒表）与 **加速 ON 实测**，并结合最新黑冰 60 天纯关/开实机算力加速比统一标定，零游戏/Mod 文件修改，**0 崩溃**；
-- 全部加速运行均在 `hoi4.exe`（`1.20.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`213` 条热钩子 + `4` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 核心结构体偏移审计），达成 **0 失步**。
+- 全部加速运行均在 `hoi4.exe`（`1.20.1+`）上以 **100% 纯 0-RVA 语义动态解析**运行（`245` 条热钩子 + `4` 处 ERMS 补丁 + `3` 处 W^X 微桩 + `6/6` 核心结构体偏移审计），达成 **0 失步**。
 
 </details>
 
@@ -59,9 +59,9 @@
 每项优化均针对实测反汇编确认的 `hoi4.exe` 引擎瓶颈，严格保证 **100% 比特精确**。
 
 ### 一、原生 C++ 模拟、补给、寻路与 AI 热点
-1. **4 叉索引堆补给 Dijkstra、陆/海/地区/铁路 A\* 与硬件 ERMS 归零**
-   - **Paradox 局限**：补给分发、陆海/铁路航线与地区寻路依赖标量二叉堆、单次调用 `330 KB–528 KB` 标量堆内存归零、重复港口/海域扫描与慢速 `idiv` 距离循环。
-   - **改进**：以 Floyd 空洞下滤和 16 字节紧致键 4 叉索引堆取代标量堆（配合 L1D 14-bit 世代戳、单缓存行紧致补给站槽位、160B 铁路边双行预取与无 `divss` `RH12` 快速写入），引入静态海域 CSR 图、活跃港口收缩、世代戳零分配 TLS A\* 工作区（含保持原版二叉堆精确平局序与重入保护的月度铁路 A\* 及 6 周期 `sqrtsd`），并将陆军 A\* 的 330 KB 24 字节步进清零升级为硬件 ERMS `rep stosb`。
+1. **P-WCH 补给 Dijkstra 见证缓存、4 叉索引堆、海军散射差分与零抖动补给缓冲池**
+   - **Paradox 局限**：补给系统每日 24 小时反复重跑全图 Dijkstra、26 KB 海域 `memset` 与 5,000 海省散射、临时 `RobinHoodMap24` 堆分配（约 `30 GB`）以及 `CSupplySparseMap` 拆建抖动（`150 GB+`）；陆/海/铁路/地区寻路依赖标量二叉堆与 `330–528 KB` 标量归零。
+   - **改进**：部署 **P-WCH** 按国补给 Dijkstra 最小见证缓存（含 128-bit 铁路图内容哈希与比特精确 `RH24`/`RH12` 槽位回放）、**P-WCH** `UpdateNavalSupplyZones` 输出差分跳散射、TLS `FlatGenMemo` 取代 `SupplyNonLocalRoute`/`SupplyMemoLookup` 堆表、**S-FOLD** 补给站摩托化外提与预留、`CSupplySparseMap` 容量保留池、Floyd/16B 紧致键 4 叉索引堆、静态海域 CSR、零分配 TLS A\* 与 ERMS `rep stosb`。
 2. **补给计分、摩托化系数、Robin-Hood 哈希表与 `CFixedPoint::Sqrt`**
    - **Paradox 局限**：每小时补给工作线程对摩托化数组做冗余双趟线性扫描、迭代累加补给分值、以完整栈帧频繁查 `RH24`/`RH160` 补给表，并反复计算相同定点数平方根。
    - **改进**：将 `GetSupplyMotorizationFactor` 融合为单趟 SSE2，以 `O(1)` 高斯闭式公式取代迭代循环，部署零压栈只读 Robin-Hood 探针与 1,024 槽无锁 TLS `CFixedPoint::Sqrt` 缓存，并将 `rep stosw` 升级为 ERMS `rep stosb`。
@@ -79,17 +79,17 @@
    - **改进**：用无对齐基线 SSE2 向量化全部三处指针移除热点，将 `Update2DTreeTransform` 改写为带预取的迭代栈遍历，为 `CGui::CleanupDeletedGuiObjects` 部署重入安全空指针防崩护盾，在 `IsAnyCountryWithRelState2` 内联 `CCountryTag::GetIndex`，并将 `FindSortedEntry12` 融合为 64 位键二分查找。
 
 ### 二、脚本引擎、x64 JIT、修正、Effect 与触发器加速
-7. **W^X x86-64 公式/布尔触发器 Micro-JIT 与零堆分配 Effect/数组引擎**
-   - **Paradox 局限**：深层嵌套的 `CScriptedValueFormula::Evaluate`、`CAndTrigger`/`CNorTrigger`/`COrTrigger` 逻辑树、`CEffect::Execute` 执行链、`CIsInArrayTrigger` 循环及 `@TAG`/`@STATE`/`@NUMBER` 动态前缀变量名拼接产生密集虚函数分发与临时 `std::string` 堆分配抖动。
-   - **改进**：将热点公式与布尔触发器 AST 编译至 `PAGE_EXECUTE_READ` 原生 x86-64 机器码页（《黑冰》实机编译 `860` 个公式 JIT + `4,095` 个布尔触发器 JIT）；为 `CEffect::Execute` 与 `CScriptedEffectTemplate` 子列表消除嵌套作用域守卫冗余开销；并在栈上直接完成 `@TAG`/`@STATE`/`@NUMBER` 动态前缀与 `^num`/`^<int>` 数组下标格式化及外提 FNV-1a 查表，彻底消除临时堆分配。
-8. **无分支 `CModifier::GetValue`、`O(1)` 哈希字符串索引、`CVariableMap` SWAR 与无锁 SeqLock `GetTokenString`**
-   - **Paradox 局限**：`CModifier::GetValue` 修正二分存在分支误预测，`CVariableMap` 逐字节哈希比对键名且清表需全表扫描，`GetTokenString` 存在严重多线程读写锁争用，且 23 份重复的 `FindByHashedStr` 模板克隆执行 `O(N)` 扫描。
-   - **改进**：为 `CModifier::GetValue` 部署单 `cmovb` 无分支下界二分 + L1 标记影子；为 `CVariableMap`（`Find` / `InsertOrGetValue` / `TryEmplace` / 自校验 `O(size)` 临时表清空 `Clear`）实现展开 FNV-1a 与内联 SWAR 比对；以无锁 **SeqLock** 根治 `GetTokenString` 锁争用；部署 `CScriptedValue` 零栈帧常量直通，并在全部 23 份 `FindByHashedStr` 克隆上引入带实时校核的 `O(1)` TLS MRU 哈希索引（`TlsHashedStrIndex`）。
+7. **Layer-2 W^X x86-64 触发器/公式 JIT、K-SWI 标志索引、SSE2 民族精神扫描与 S-FOLD 离岸贸易折叠**
+   - **Paradox 局限**：深层嵌套的 `CScriptedValueFormula::Evaluate`、布尔与脚本触发器 AST、`CFlagContainer::Find`、`CHasIdeaTrigger`、`CAddOffsiteBuildingEffect` 触发的级联 `UpdateCountryTrade` 及动态变量名拼接产生密集虚分发与临时堆抖动。
+   - **改进**：在严格双映射 `PAGE_EXECUTE_READ` 页上部署 **65,536 槽（4 路组相联）** Layer-2 触发器 JIT，支持 `v[2]`/`v[3]` 消除、`CCountry*` 外提、嵌套与 `CScriptedTrigger` 展平及 8 类只读叶子触发器内联（动态 `tag_to_idx` 运行期解析）；引入 **K-SWI** 线程本地标志哈希索引、基线 SSE2 静态民族精神扫描、SEH 安全 **S-FOLD** 离岸建筑贸易更新折叠，以及全栈零堆分配的 `GetOrCreateVariable`/`ClearVariable`/`Evaluate`（含 `?default` 与特殊 token）。
+8. **J-ZMC 512B 修正影子、无提示 `AddToModifier`、`O(1)` 哈希字符串索引与无锁 SeqLock `GetTokenString`**
+   - **Paradox 局限**：`CModifier::GetValue` 存在分支误预测与冷内存访存，`CDynamicModifierContainer::AddToModifier` 在无提示输出时仍构造本地化文本与临时 `CModifier`，`CVariableMap` 逐字节哈希比对，`GetTokenString` 读写锁争用严重，且 23 份 `FindByHashedStr` 克隆线性扫描。
+   - **改进**：为 `CCountry+0x5B8` 发布带顺序锁保护的 **J-ZMC** 512B 修正位图影子并叠加全域范围拒绝、4 路 SSE2 小修正扫描与单 `cmovb` 下界二分；在无提示 `AddToModifier` 中跳过本地化与临时 `CModifier` 构造；在 `CPdxStringHashMap::Find` 引入 64 槽纯 Hash61 TLS 缓存与 `TradeEligibleScan` BitMatrix512 去重；部署展开 FNV-1a + SWAR `CVariableMap`、SeqLock `GetTokenString` 与全 23 份 `FindByHashedStr` 的 `TlsHashedStrIndex`。
 
 ### 三、多核调度、内存、启动 I/O、异步存档、渲染与联机传档
-9. **大小核线程池驯服、按国双端 LPT `ParallelFor`、W^X 自旋桩与 Win11 后台解除降频**
-   - **Paradox 局限**：超额工作线程在大小核 CPU 上饿死主线程，`AIUpdate` / `CountryHourly` / `CountryDaily` / `SupplyPerCountry` 并行屏障在后期严重受大国长尾拖累，`CTask::Wait` 在 13,800 次 `PAUSE` 指数自旋中白耗周期，`CTaskManager::TryPopOrSleep` 引发缓存行乒乓，Win11 后台 EcoQoS 压低定时器精度导致切后台掉速。
-   - **改进**：按拓扑封顶工作线程确保主线程独占 P-Core，常规线程绑 P-Core、低优先级线程绑 E-Core；通过无锁单 64-bit CAS 双端 LPT 调度器（`DualEndLptDispatcher`：P-Core 从队首取最重的大国、E-Core 从队尾取小国，不改游戏数组、严格恰好一次执行）消除四国级并行长尾；以有界短自旋 + `SwitchToThread` 替换自旋卡死，在任务队列启用 P-WCH v2.0 MESI 共享侦察退避，并启用 Win11 `IGNORE_TIMER_RESOLUTION` 解除后台降频。
+9. **大小核线程池驯服、`WAITPKG` 屏障、无锁工作窃取 Fast-Pop 与 10 处双端 LPT `ParallelFor`**
+   - **Paradox 局限**：超额工作线程在大小核 CPU 上饿死主线程，大国长尾拖慢多处 `ParallelFor` 屏障，`CTask::Wait` / `DoAIHourlyUpdates` 自旋白耗周期，`CTaskManager::TryPopOrSleep` 在 `lock xadd [lane+0x80]` 引发缓存行乒乓，Win11 后台 EcoQoS 降频。
+   - **改进**：按拓扑封顶并绑定 P/E 核；将 **双端 LPT `ParallelFor`**（`DualEndLptDispatcher<4096, 9, 8192>`）扩展至 **10 处核心并行屏障**（`AIUpdate`、`CountryHourly`、`CountryDaily`、`CountryDaily2`、`ActiveCountries`、`TradePhase2`、`SupplyPerCountry`、`SupplyNonLocal`、`SupplyScore`、`SupplyRail`）并自动识别 lambda ABI；在 `CTask::Wait` 与 `DoAIHourlyUpdates` 启用运行期探测的 **P-WCH v2.0 `WAITPKG`（`UMONITOR`/`UMWAIT`）**，在 `TryPopOrSleep` 部署无锁 `LocalQ`/`GlobalQ` Fast-Pop 与活动驱动自旋保持，并启用 Win11 `IGNORE_TIMER_RESOLUTION`。
 10. **64 分片启动 VFS、着色器/纹理缓存、自适应 `PHYSFS_setBuffer` 与并行预取**
     - **Paradox 局限**：大型 Mod 启动狂发 `150–200 万+`次加锁文件存在性探测、16 个工作线程在 `CGraphics::GetOrLoadShader` 互斥锁上严重拥堵、重复编译 DX11 着色器、反复分配总计约 `38 GB` 的 `1 MB` 超大读缓冲区，并串行读取冷文件。
     - **改进**：部署 64 分片分段锁 `PhysfsVfsCache`（`GetFileAttributesExW` 缓存、`CreateFileW` 祖先目录负剪枝、`FindFirstFileW → FindFirstFileExW(LARGE_FETCH)` 升级）、读写锁着色器查表缓存（`19–34.8 万`次命中）、64 分片缺失纹理负缓存、`D3DCOMPILER_47.dll!D3DCompile` DXBC 磁盘缓存、按文件实际大小裁剪 `PHYSFS_setBuffer`，以及按播放集索引的 8 线程 OS 页缓存预热（`54.5 ms` 预热 `1.5 GB` = **`28.2 GB/s`**），进游戏首 Tick 自动回收到 `0 MB` 内存。
@@ -99,9 +99,9 @@
 12. **零卡顿异步原子存档落盘（`AsyncSaveSpool`）**
     - **Paradox 局限**：自动存档与手动存档在主线程同步阻塞等待磁盘写入与操作系统刷盘。
     - **改进**：拦截本地 `save games/*.hoi4` / `*.tmp` 的 PhysFS 写入链路（自动识别 `doOpenWrite` 尾跳转并覆盖全套读/写/定位/关闭接口），卸载至后台异步临时文件 + `FlushFileBuffers` + `MoveFileExW` 原子落盘，并受全套 PhysFS 与 Win32 一致性屏障保护（联机传档自动旁路）。
-13. **5 速恒定 60 FPS 前台平滑渲染调度与并行渲染键排序**
-    - **Paradox 局限**：垂直同步阻塞拖慢 5 速推进，而粗暴的停手降帧又会让观战战线变得卡顿掉帧；同时 `MapGraph::FrustumCullRange` 与 `SortRenderKeys16` 消耗大量主线程与工作线程时间。
-    - **改进**：加载期与 5 速运行期无条件跳过 VSync 阻塞等待，前台 5 速维持**恒定 60 FPS 上限**（`fg_speed5_render_ms = 16`、`fg_idle_grace_ms = 0`——彻底消除停手断崖掉帧，仅剪除 >60 FPS 无效重绘并保持键鼠 `0 ms` 瞬时响应），切后台窗口降频至约 3 FPS；同步部署 4 路 SSE2 视锥剔除与 `O(N)` 基数 + 并行渲染键排序。
+13. **5 速恒定 60 FPS 前台渲染、`ScriptedGUI` 锁步节流与并行渲染键排序**
+    - **Paradox 局限**：垂直同步阻塞拖慢 5 速推进，`CScriptedWindowManager::Update` 每帧高频重算大型 Mod 的自定义脚本界面触发器；同时 `MapGraph::FrustumCullRange` 与 `SortRenderKeys16` 消耗大量主线程与工作线程时间。
+    - **改进**：加载期与 5 速运行期无条件跳过 VSync 阻塞等待，前台 5 速维持**恒定 60 FPS 上限**（`fg_speed5_render_ms = 16`、`fg_idle_grace_ms = 200`，键鼠 `0 ms` 瞬时响应），将纯 UI 的 `CScriptedWindowManager::Update` 与视觉帧 1:1 锁步节流（`100 ms` 硬刷新上限 + 原生脏标记无损补刷），切后台窗口降频至约 3 FPS；同步部署 4 路 SSE2 视锥剔除与 `O(N)` 基数 + 并行渲染键排序。
 14. **100% 原版客户端兼容联机传档加速**
     - **Paradox 局限**：HOI4 的 `CSendFileTransfer` 将在途窗口硬编码为 `8` 块（`128 KB`，`200 ms` 延迟下带宽封顶约 `640 KB/s`），每块刷屏写日志，收到 ACK 后不立即补发而空等下一帧，且丢包卡死无超时重传。
     - **改进**：严格保持 **16 KB 分片不变**以保证 **100% 原版客户端协议兼容**（仅房主安装即可与未装插件的玩家无缝联机），将在途窗口扩展为 AIMD 自适应 **32 → 48 块（`512–768 KB`，6× BDP）**，在 `OnChunkReceived` 收到 ACK 后零帧延迟立即补发，遇 Steam P2P 背压自动退避，并在卡死超时时自动将缺失块重新压栈重传。
@@ -112,7 +112,7 @@
 ### 四、跨版本 0-RVA 特征码、钩子安全与老系统兼容
 16. **100% 纯 0-RVA 动态语义特征码引擎 + PE 头热缓存**
     - **Paradox 局限**：硬编码函数偏移在游戏小版本更新时立刻失效。
-    - **改进**：全部 **213 条热钩子** 与 `24` 项动态结构体偏移（`6/6` 核心布局审计 + `12` 项科研共享 + `6` 项外交权限偏移）均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~2.7 ms` 秒开）。
+    - **改进**：全部 **245 条热钩子** 与 `24` 项动态结构体偏移（`6/6` 核心布局审计 + `12` 项科研共享 + `6` 项外交权限偏移）均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~2.8 ms` 秒开）。
 17. **W^X Near-5 跳板池、`SessionLifecycleBus` 与 Win7 SP1 x64 纯净架构**
     - **Paradox 局限**：粗暴内联钩子残留可写可执行页、跨档重载残留旧局缓存，或因误混对齐 SIMD / Win8+ 导入导致老 CPU 与 Win7 闪退。
     - **改进**：单事务原子挂载全部钩子并立刻将跳板内存封锁为 `PAGE_EXECUTE_READ`（W^X），通过 `SessionLifecycleBus` 在跨档重载时安全重置只读缓存，全库严格保障 **0 条真实非栈对齐 SIMD 访存** 与 **0 个 Win8+ 静态导入**。
