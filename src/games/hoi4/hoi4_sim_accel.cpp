@@ -7,7 +7,7 @@
 #include "hoi4_supply_pwch.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_jzmc_accel.h"
-#include "hoi4_md_sim_accel.h"
+#include "hoi4_unit_ai_accel.h"
 #include "hoi4_render_accel.h"
 #include "hoi4_late_accel.h"
 #include "hoi4_lpt_sched.h"
@@ -65,9 +65,9 @@ const uint8_t* const* g_mod_def_db_slot  = nullptr;
 FnGetDlcMask const*   g_dlc_mask_fn_slot = nullptr;
 FnModGetVal           g_orig_mod_get     = nullptr;
 
-// Compact L1-resident flag shadow: 1 byte per modifier ID (4 KB = 64 L1D lines).
+// Compact L1-resident flag shadow: 1 byte per modifier ID (8 KB = 128 L1D lines).
 // Bit 7 (0x80): populated | Bit 0 (0x01): allowed by DLC | Bit 1 (0x02): clamp [0, 100000]
-constexpr uint32_t kMaxCachedModIds = 4096u;
+constexpr uint32_t kMaxCachedModIds = 8192u;
 alignas(64) uint8_t          g_mod_flags[kMaxCachedModIds]{};
 alignas(64) std::atomic_flag g_mod_flags_reset_lock = ATOMIC_FLAG_INIT;
 std::atomic<const uint8_t*>  g_cached_db_ptr{nullptr};
@@ -127,92 +127,18 @@ __declspec(noinline) int64_t* ResolveAndApplyModSlow(
     return out;
 }
 
-int64_t* __fastcall DetourModifierGetValue(const CModifierView* mod, int64_t* out, uint32_t id) noexcept {
-    const int32_t sz = mod->size;
-    const ModEntry* const data = mod->data;
-    if (sz <= 0 || !data) {
-        *out = 0;
-        return out;
-    }
-
-    // Fast sorted range-reject right in L1 (zero cross-TU call, zero shadow probe)
-    if (id < data[0].id || id > data[sz - 1].id) {
-        *out = 0;
-        return out;
-    }
-
-    // Inline baseline SSE2 4-wide scan for small CModifiers (size <= 8)
-    if (sz <= 8) {
-        const __m128i v_id = _mm_set1_epi32(static_cast<int32_t>(id));
-        int32_t i = 0;
-        for (; i + 4 <= sz; i += 4) {
-            const ModEntry* const p = data + i;
-            const __m128i e0   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0));
-            const __m128i e1   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1));
-            const __m128i e2   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2));
-            const __m128i e3   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 3));
-            const __m128i id01 = _mm_unpacklo_epi32(e0, e1);
-            const __m128i id23 = _mm_unpacklo_epi32(e2, e3);
-            const __m128i ids  = _mm_unpacklo_epi64(id01, id23);
-            const int mask = _mm_movemask_epi8(_mm_cmpeq_epi32(ids, v_id));
-            if (mask != 0) {
-                unsigned long bit_pos = 0u;
-                _BitScanForward(&bit_pos, static_cast<unsigned long>(mask));
-                const ModEntry* const hit = data + i + static_cast<int32_t>(bit_pos >> 2u);
-                if (id < kMaxCachedModIds) {
-                    const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
-                    if (fl & 0x80u) {
-                        if ((fl & 0x01u) == 0u) {
-                            *out = 0;
-                            return out;
-                        }
-                        int64_t val = hit->val;
-                        if (fl & 0x02u) {
-                            if (val < 0) val = 0;
-                            else if (val > 100000) val = 100000;
-                        }
-                        *out = val;
-                        return out;
-                    }
-                }
-                return ResolveAndApplyModSlow(mod, out, id, hit->val);
-            }
-        }
-        for (; i < sz; ++i) {
-            if (data[i].id == id) {
-                if (id < kMaxCachedModIds) {
-                    const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
-                    if (fl & 0x80u) {
-                        if ((fl & 0x01u) == 0u) {
-                            *out = 0;
-                            return out;
-                        }
-                        int64_t val = data[i].val;
-                        if (fl & 0x02u) {
-                            if (val < 0) val = 0;
-                            else if (val > 100000) val = 100000;
-                        }
-                        *out = val;
-                        return out;
-                    }
-                }
-                return ResolveAndApplyModSlow(mod, out, id, data[i].val);
-            }
-        }
-        *out = 0;
-        return out;
-    }
-
+__declspec(noinline) int64_t* ModifierGetValueLargeSlow(
+    const CModifierView* mod, int64_t* out, uint32_t id) noexcept {
     int64_t jzmc_val = 0;
-    if (hoi4_accel::TryJzmcModifierGetValue(mod, id, &jzmc_val)) {
+    if (hoi4_accel::TryJzmcShadowOnly(mod, id, &jzmc_val)) {
         *out = jzmc_val;
         return out;
     }
 
-    size_t rem = static_cast<size_t>(sz);
-    const ModEntry* cur = data;
+    size_t rem = static_cast<size_t>(mod->size);
+    const ModEntry* cur = mod->data;
 
-    // Single-CMOV branchless strict-lower_bound (7 volatile GPRs -> zero callee-saved spills)
+    // Single-CMOV branchless strict-lower_bound
     while (rem > 1u) {
         const size_t half = rem >> 1;
         const ModEntry* const next = cur + half;
@@ -221,7 +147,6 @@ int64_t* __fastcall DetourModifierGetValue(const CModifierView* mod, int64_t* ou
     }
 
     if (cur->id != id) {
-        // Reload size on the cold adjust/miss path so MSVC keeps the hot loop strictly in 7 volatile GPRs (0 pushes).
         const size_t end_n = static_cast<size_t>(*reinterpret_cast<const volatile int32_t*>(&mod->size));
         if (cur->id > id || ++cur == mod->data + end_n || cur->id != id) {
             *out = 0;
@@ -246,6 +171,76 @@ int64_t* __fastcall DetourModifierGetValue(const CModifierView* mod, int64_t* ou
         }
     }
     return ResolveAndApplyModSlow(mod, out, id, cur->val);
+}
+
+int64_t* __fastcall DetourModifierGetValue(const CModifierView* mod, int64_t* out, uint32_t id) noexcept {
+    const int32_t sz = mod->size;
+    const ModEntry* const data = mod->data;
+    if (sz <= 0 || !data) {
+        *out = 0;
+        return out;
+    }
+
+    // Fast sorted range-reject right in L1 (zero cross-TU call, zero shadow probe)
+    if (id < data[0].id || id > data[sz - 1].id) {
+        *out = 0;
+        return out;
+    }
+
+    // Inline baseline SSE2 4-wide scan for small CModifiers (size <= 8), pointer-driven for 0-push leaf!
+    if (sz <= 8) {
+        const ModEntry* p = data;
+        const ModEntry* const end = data + sz;
+        const __m128i v_id = _mm_set1_epi32(static_cast<int32_t>(id));
+        const ModEntry* hit = nullptr;
+        while (p + 4 <= end) {
+            const __m128i e0   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0));
+            const __m128i e1   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1));
+            const __m128i e2   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2));
+            const __m128i e3   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 3));
+            const __m128i id01 = _mm_unpacklo_epi32(e0, e1);
+            const __m128i id23 = _mm_unpacklo_epi32(e2, e3);
+            const __m128i ids  = _mm_unpacklo_epi64(id01, id23);
+            const int mask = _mm_movemask_epi8(_mm_cmpeq_epi32(ids, v_id));
+            if (mask != 0) {
+                unsigned long bit_pos = 0u;
+                _BitScanForward(&bit_pos, static_cast<unsigned long>(mask));
+                hit = p + (bit_pos >> 2u);
+                goto small_hit;
+            }
+            p += 4;
+        }
+        while (p < end) {
+            if (p->id == id) {
+                hit = p;
+                goto small_hit;
+            }
+            ++p;
+        }
+        *out = 0;
+        return out;
+
+    small_hit:
+        if (id < kMaxCachedModIds) {
+            const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
+            if (fl & 0x80u) {
+                if ((fl & 0x01u) == 0u) {
+                    *out = 0;
+                    return out;
+                }
+                int64_t val = hit->val;
+                if (fl & 0x02u) {
+                    if (val < 0) val = 0;
+                    else if (val > 100000) val = 100000;
+                }
+                *out = val;
+                return out;
+            }
+        }
+        return ResolveAndApplyModSlow(mod, out, id, hit->val);
+    }
+
+    return ModifierGetValueLargeSlow(mod, out, id);
 }
 
 // CPdxArray<Pair8>::InsertAt (0x00F062E0) (0x00EA4670) (0x010D83C0)
@@ -1205,12 +1200,8 @@ const void*    g_small_alloc_vtbl   = nullptr;
 // 2) Insert fast path (slot < 0 && size < cap): inlines 0xD8 zero-init + ctor1/ctor2 fields
 // state/region linked-list insertion with 0 calls, 0 TLS static guards, 0 asserts!
 // 3) Rare growth (size == cap): tail-calls vanilla g_orig_sparse_lookup.
-uint8_t* __fastcall DetourSparseIndexedLookup(uint8_t* obj, int32_t key) noexcept {
+__declspec(noinline) uint8_t* SparseIndexedLookupInsertSlow(uint8_t* obj, int32_t key) noexcept {
     int32_t* const idx_map = *reinterpret_cast<int32_t* const*>(obj);
-    const int32_t slot = idx_map[key];
-    if (slot >= 0) {
-        return *reinterpret_cast<uint8_t* const*>(obj + 0x18) + static_cast<int64_t>(slot) * 0xD8LL;
-    }
     const int32_t sz  = *reinterpret_cast<const int32_t*>(obj + 0x24);
     const int32_t cap = *reinterpret_cast<const int32_t*>(obj + 0x20);
     if (sz < cap && g_pdx_new_del_alloc && g_small_alloc_vtbl && g_gamestate_slot) {
@@ -1256,6 +1247,15 @@ uint8_t* __fastcall DetourSparseIndexedLookup(uint8_t* obj, int32_t key) noexcep
     }
     hoi4_accel::OnSparseMapGrowing(obj);
     return g_orig_sparse_lookup(obj, key);
+}
+
+uint8_t* __fastcall DetourSparseIndexedLookup(uint8_t* obj, int32_t key) noexcept {
+    const int32_t* const idx_map = *reinterpret_cast<const int32_t* const*>(obj);
+    const int32_t slot = idx_map[key];
+    if (slot >= 0) {
+        return *reinterpret_cast<uint8_t* const*>(obj + 0x18) + static_cast<int64_t>(slot) * 0xD8LL;
+    }
+    return SparseIndexedLookupInsertSlow(obj, key);
 }
 
 // CCountry::IsAtWarWith (0x00749580)
@@ -1661,30 +1661,39 @@ __declspec(noinline) void FreeTree48SubtreeSlow(Tree48Node* cur) noexcept {
     }
 }
 
+__declspec(noinline) void Tree48ClearNonEmptySlow(Tree48* tree, Tree48Node* head, Tree48Node* cur) noexcept {
+    Tree48Node* stack[128];
+    uint32_t top = 0;
+    for (;;) {
+        while (cur->isnil == 0) {
+            Tree48Node* const left  = cur->left;
+            Tree48Node* const right = cur->right;
+            _mm_prefetch(reinterpret_cast<const char*>(left), _MM_HINT_T0);
+            if (right->isnil == 0) {
+                if (top < 128u) {
+                    stack[top++] = right;
+                } else {
+                    FreeTree48SubtreeSlow(right);
+                }
+            }
+            FastFreeSized(cur, 0x30u);
+            cur = left;
+        }
+        if (top == 0) break;
+        cur = stack[--top];
+    }
+    head->parent = head;
+    head->left   = head;
+    head->right  = head;
+    tree->size   = 0;
+}
+
 void __fastcall DetourTree48Clear(Tree48* tree) noexcept {
     Tree48Node* const head = tree->head;
-    Tree48Node* cur = head->parent;
+    Tree48Node* const cur  = head->parent;
     if (cur->isnil == 0) {
-        Tree48Node* stack[128];
-        uint32_t top = 0;
-        for (;;) {
-            while (cur->isnil == 0) {
-                Tree48Node* const left  = cur->left;
-                Tree48Node* const right = cur->right;
-                _mm_prefetch(reinterpret_cast<const char*>(left), _MM_HINT_T0);
-                if (right->isnil == 0) {
-                    if (top < 128u) {
-                        stack[top++] = right;
-                    } else {
-                        FreeTree48SubtreeSlow(right);
-                    }
-                }
-                FastFreeSized(cur, 0x30u);
-                cur = left;
-            }
-            if (top == 0) break;
-            cur = stack[--top];
-        }
+        Tree48ClearNonEmptySlow(tree, head, cur);
+        return;
     }
     head->parent = head;
     head->left   = head;
@@ -7440,6 +7449,11 @@ struct NavalZonesTls {
     std::vector<uint8_t>          queued_avoid;
     std::vector<int32_t>          seed_regs;
     std::vector<NavalPortKey16>   ports;
+    struct PortNode8 {
+        int32_t prov_id;
+        int32_t sr_idx;
+    };
+    std::vector<PortNode8>        port_nodes;
     std::vector<PairU32I32>       allies;
     std::vector<const uint8_t*>   work_q;
     std::vector<NavalAvoidSeed16> avoid_seeds;
@@ -7482,23 +7496,25 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
 
     std::memset(zone_id, 0xFF, nr * sizeof(int16_t));
     std::memset(seen_reg, 0, nr);
-    std::memset(queued_avoid, 0, nr);
 
     int16_t* const prov_zone = *reinterpret_cast<int16_t* const*>(supply_sys + 0x230);
     const int32_t pz_cnt = *reinterpret_cast<const int32_t*>(supply_sys + 0x23C);
     *reinterpret_cast<int32_t*>(supply_sys + 0x284) = 0;
 
-    // Loop 1: Collect naval base seed regions & port keys
+    // Loop 1 (fused with Loop 5): Collect naval base seed regions, port keys, and port_nodes
     const uint8_t* const nodes_base = *reinterpret_cast<const uint8_t* const*>(supply_sys + 0xB8);
     const int32_t node_cnt = *reinterpret_cast<const int32_t*>(supply_sys + 0xC4);
     int32_t seed_cnt = 0;
     tls.ports.clear();
+    tls.port_nodes.clear();
     if (node_cnt > 0) {
         const uint8_t* cur = nodes_base;
         const uint8_t* const end = cur + static_cast<int64_t>(node_cnt) * 0xE8LL;
         for (; cur != end; cur += 0xE8) {
-            if (*reinterpret_cast<const int32_t*>(cur + 8) != 3) continue;
-            const uint8_t* const p = get_prov(*reinterpret_cast<const int32_t*>(cur + 4));
+            const int32_t t = *reinterpret_cast<const int32_t*>(cur + 8);
+            if (((t - 3) & ~2) != 0) continue; // only type == 3 || type == 5
+            const int32_t np = *reinterpret_cast<const int32_t*>(cur + 4);
+            const uint8_t* const p = get_prov(np);
             if (!p) continue;
             const uint8_t* const p_b8 = *reinterpret_cast<const uint8_t* const*>(p + 0xB8);
             if (!p_b8) continue;
@@ -7506,18 +7522,55 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
             if (!sp) continue;
             const uint8_t* const sr = *reinterpret_cast<const uint8_t* const*>(sp + 0xC8);
             if (!sr) continue;
-            const int32_t reg_id = *reinterpret_cast<const int32_t*>(sr + 0x60);
-            if (seen_reg[reg_id] == 0u) {
-                seen_reg[reg_id] = 1u;
-                seed_regs[seed_cnt++] = reg_id;
-            }
-            tls.ports.push_back(NavalPortKey16{
-                *reinterpret_cast<const int64_t*>(cur + 0x10),
-                *reinterpret_cast<const int32_t*>(cur + 0x00),
-                0
+            tls.port_nodes.push_back(NavalZonesTls::PortNode8{
+                np,
+                *reinterpret_cast<const int32_t*>(sr + 0x58)
             });
+            if (t == 3) {
+                const int32_t reg_id = *reinterpret_cast<const int32_t*>(sr + 0x60);
+                if (seen_reg[reg_id] == 0u) {
+                    seen_reg[reg_id] = 1u;
+                    seed_regs[seed_cnt++] = reg_id;
+                }
+                tls.ports.push_back(NavalPortKey16{
+                    *reinterpret_cast<const int64_t*>(cur + 0x10),
+                    *reinterpret_cast<const int32_t*>(cur + 0x00),
+                    0
+                });
+            }
         }
     }
+
+    int16_t* const prov_avoid = *reinterpret_cast<int16_t* const*>(supply_sys + 0x248);
+    const int32_t pa_cnt = *reinterpret_cast<const int32_t*>(supply_sys + 0x254);
+
+    // Landlocked fast-exit: skip allies scan, SNavalPassContext, BFS, avoid DFS, and UF compression!
+    if (seed_cnt == 0) {
+        PdxGrowInt16Array(supply_sys + 0x260, 2);
+        *reinterpret_cast<int32_t*>(supply_sys + 0x26C) = 2;
+        int16_t* const uf = *reinterpret_cast<int16_t* const*>(supply_sys + 0x260);
+        uf[0] = 0;
+        uf[1] = 1;
+
+        std::memset(avoid_zone, 0xFF, nr * sizeof(int16_t));
+        const uint32_t cidx = hoi4_accel::ResolveSupplyCountryIndex(arg_rdx);
+        if (!hoi4_accel::TrySkipNavalSupplyScatter(supply_sys, zone_id, avoid_zone,
+                                                   static_cast<uint32_t>(num_regions), cidx)) {
+            if (pz_cnt > 0 && prov_zone) {
+                std::memset(prov_zone, 0xFF, static_cast<size_t>(pz_cnt) * sizeof(int16_t));
+            }
+            if (pa_cnt > 0 && prov_avoid) {
+                std::memset(prov_avoid, 0xFF, static_cast<size_t>(pa_cnt) * sizeof(int16_t));
+            }
+        }
+        for (const auto& pn : tls.port_nodes) {
+            if (prov_zone)  prov_zone[pn.prov_id]  = -1;
+            if (prov_avoid) prov_avoid[pn.prov_id] = -1;
+        }
+        return;
+    }
+
+    std::memset(queued_avoid, 0, nr);
 
     // Sort ports descending by score (+0), tie-break ascending by id (+8) (exact 0x12A80FA)
     const int32_t ports_cnt = static_cast<int32_t>(tls.ports.size());
@@ -7626,8 +7679,6 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
 
     // Reset avoid_zone in TLS; prov_zone & prov_avoid memsets/scatters are gated by P-WCH output diff!
     std::memset(avoid_zone, 0xFF, nr * sizeof(int16_t));
-    int16_t* const prov_avoid = *reinterpret_cast<int16_t* const*>(supply_sys + 0x248);
-    const int32_t pa_cnt = *reinterpret_cast<const int32_t*>(supply_sys + 0x254);
 
     // Loop 3: DFS avoid regions
     for (const auto& seed : tls.avoid_seeds) {
@@ -7701,26 +7752,10 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
         }
     }
 
-    // Loop 5: Copy sea-region zone_id & avoid_zone onto naval base / port supply nodes (type 3 or 5)
-    if (node_cnt > 0) {
-        const uint8_t* cur = nodes_base;
-        const uint8_t* const end = cur + static_cast<int64_t>(node_cnt) * 0xE8LL;
-        for (; cur != end; cur += 0xE8) {
-            const int32_t t = *reinterpret_cast<const int32_t*>(cur + 8);
-            if (((t - 3) & ~2) != 0) continue; // only type == 3 || type == 5
-            const int32_t np = *reinterpret_cast<const int32_t*>(cur + 4);
-            const uint8_t* const p = get_prov(np);
-            if (!p) continue;
-            const uint8_t* const p_b8 = *reinterpret_cast<const uint8_t* const*>(p + 0xB8);
-            if (!p_b8) continue;
-            const uint8_t* const sp = get_prov(*reinterpret_cast<const int32_t*>(p_b8 + 0xC8));
-            if (!sp) continue;
-            const uint8_t* const sr = *reinterpret_cast<const uint8_t* const*>(sp + 0xC8);
-            if (!sr) continue;
-            const int32_t sr_idx = *reinterpret_cast<const int32_t*>(sr + 0x58);
-            prov_zone[np]  = zone_id[sr_idx];
-            prov_avoid[np] = avoid_zone[sr_idx];
-        }
+    // Loop 5 (fused with Loop 1): Copy sea-region zone_id & avoid_zone onto cached port_nodes
+    for (const auto& pn : tls.port_nodes) {
+        if (prov_zone)  prov_zone[pn.prov_id]  = zone_id[pn.sr_idx];
+        if (prov_avoid) prov_avoid[pn.prov_id] = avoid_zone[pn.sr_idx];
     }
 }
 
@@ -8853,7 +8888,7 @@ uint32_t          g_wave27_hooked        = 0;
 uint32_t g_supply_pwch_hooked = 0u;
 uint32_t g_kswi_jit_hooked    = 0u;
 uint32_t g_jzmc_accel_hooked  = 0u;
-uint32_t g_md_sim_accel_hooked = 0u;
+uint32_t g_unit_ai_accel_hooked = 0u;
 uint32_t g_render_accel_hooked = 0u;
 
 void OnSessionReadOnlyReset() noexcept {
@@ -8862,7 +8897,7 @@ void OnSessionReadOnlyReset() noexcept {
     hoi4_accel::OnSupplyPwchSessionReset();
     hoi4_accel::OnKswiJitSessionReset();
     hoi4_accel::OnJzmcSessionReset();
-    hoi4_accel::OnMdSimSessionReset();
+    hoi4_accel::OnUnitAiSessionReset();
     hoi4_accel::OnRenderAccelSessionReset();
     while (g_mod_flags_reset_lock.test_and_set(std::memory_order_acquire)) {
         _mm_pause();
@@ -11213,8 +11248,8 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     // Module E: AI Role Hoist, Scripted Diplo Fast-Return, Fused Reinforcement/Attrition & Naval Spotting/Comp
     if (cfg.wave27_stutter_and_workers) {
         uint32_t inst = 0u, fail = 0u;
-        hoi4_accel::InstallMdSimAccelHooks(host_base, s, inst, fail);
-        g_md_sim_accel_hooked = inst;
+        hoi4_accel::InstallUnitAiAccelHooks(host_base, s, inst, fail);
+        g_unit_ai_accel_hooked = inst;
         if (inst > 0u) any = true;
     }
 
@@ -11279,7 +11314,7 @@ SimAccelStats GetSimAccelStats() {
     st.supply_pwch_hooked  = g_supply_pwch_hooked;
     st.kswi_jit_hooked     = g_kswi_jit_hooked;
     st.jzmc_accel_hooked   = g_jzmc_accel_hooked;
-    st.md_sim_accel_hooked = g_md_sim_accel_hooked;
+    st.unit_ai_accel_hooked = g_unit_ai_accel_hooked;
     st.render_accel_hooked = g_render_accel_hooked;
     st.cgui_null_rescued   = late_st.cgui_null_rescued;
     st.lifecycle_world_resets = g_lifecycle_world_resets.load(std::memory_order_relaxed);

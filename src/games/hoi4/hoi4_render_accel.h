@@ -1,10 +1,10 @@
 #pragma once
 // -----------------------------------------------------------------------------
-// HOI4-Perf-Accelerator: 60 FPS Render, 3D QuadTree & Decision UI Acceleration
+// HOI4-Perf-Accelerator: 60 FPS Render, Decision UI & Localisation Acceleration
 //
 // 1. CGraphics::Render2dTree single-pass iterative pre-order DFS
-// 2. CEntityQuadTree::Update lightweight iterative frustum walker
-// 3. Decision category alert per-frame open-addressed bucket index
+// 2. Persistent epoch-invalidated Decision category alert bucket index
+// 3. CLocalisation::FindByHash wait-free O(1) flat hash table
 // 4. GatherOverlayGuiObjs 2-stage software-prefetched reverse scan
 //
 // Baseline x86-64 C++20 (SSE2-only, /fp:precise), bit-exact, zero heap leaks.
@@ -27,10 +27,11 @@ struct RenderAccelStats {
     uint64_t quadtree_empty_skip = 0;
     uint64_t dec_cat_bucket_hits = 0;
     uint64_t overlay_gather_hits = 0;
+    uint64_t loc_hash_hits       = 0;
 };
 
-// Installs the 60 FPS render, quadtree, and decision UI hooks using validated
-// RVAs and dynamically extracted callees/globals.
+// Installs the 60 FPS render, decision UI, localisation, and overlay hooks
+// using validated RVAs and dynamically extracted callees/globals.
 void InstallRenderAccelHooks(uintptr_t base,
                              const hoi4_sigs::ResolvedSigs& sigs,
                              uint32_t& hooks_installed,
@@ -42,7 +43,7 @@ void OnRenderAccelSessionReset() noexcept;
 // Aggregates lock-free per-thread telemetry counters into `out`.
 void GetRenderAccelStats(RenderAccelStats& out) noexcept;
 
-// Comprehensive offline bit-exact unit test suite covering all 4 hooks.
+// Comprehensive offline bit-exact unit test suite covering all active paths.
 bool RunRenderAccelUnitTests() noexcept;
 
 } // namespace hoi4_accel

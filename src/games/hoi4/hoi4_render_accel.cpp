@@ -8,12 +8,15 @@
 #include "hook_util.h"
 #include "x64_len_dec.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
 #include <vector>
 
 namespace hoi4_accel {
@@ -27,11 +30,12 @@ constexpr uint32_t kStatShards = 64u;
 struct alignas(64) RenderStatShard {
     std::atomic<uint64_t> render2d_calls{0u};
     std::atomic<uint64_t> render2d_leaf_skips{0u};
-    std::atomic<uint64_t> quadtree_calls{0u};
-    std::atomic<uint64_t> quadtree_empty_skip{0u};
     std::atomic<uint64_t> dec_cat_bucket_hits{0u};
     std::atomic<uint64_t> overlay_gather_hits{0u};
+    std::atomic<uint64_t> loc_hash_hits{0u};
+    uint8_t               pad[24]{};
 };
+static_assert(sizeof(RenderStatShard) == 64u, "RenderStatShard must fit one 64B cache line");
 
 alignas(64) RenderStatShard g_stat_shards[kStatShards]{};
 std::atomic<uint32_t>       g_next_stat_shard{0u};
@@ -121,35 +125,104 @@ __forceinline void PushBackPtr(PdxPtrArray* arr, void* ptr, FnPtrArrPushBack slo
     }
 }
 
-__forceinline void EvalNode2d(uint8_t* node,
-                              uint8_t is_visible,
-                              bool has_children,
-                              uint8_t mode_flags,
-                              uint8_t b_gui_flag,
-                              const int32_t viewport_wh[2],
-                              const float gui_scale_vec[2],
-                              const float mouse_pos[2],
-                              float in_x,
-                              float in_y,
-                              float in_s,
-                              const int32_t* parent_clip,
-                              PdxPtrArray* out_render,
-                              PdxPtrArray* out_hit,
-                              PdxPtrArray* out_overlay,
-                              FnPtrArrPushBack slow_push,
-                              float& out_x,
-                              float& out_y,
-                              float& out_s,
-                              int32_t out_clip[4],
-                              bool& has_out_clip) noexcept {
-    const float s = in_s;
-    out_s = s;
-    if (is_visible == 0u && has_children) {
-        const float node_scale = *reinterpret_cast<const float*>(node + 0x124);
-        if (std::fabs(node_scale) > 0.001f) {
-            out_s = node_scale * s;
+__forceinline void Prefetch2dChildrenHead(uint8_t* const* kids, int32_t cnt) noexcept {
+    const int32_t n = (cnt < 4) ? cnt : 4;
+    for (int32_t k = 0; k < n; ++k) {
+        const uint8_t* const g = kids[k];
+        if (g != nullptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(g + 0x140), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(g + 0xC0), _MM_HINT_T0);
         }
     }
+}
+
+// Tight transform + clip path for invisible containers (vis == 0, ccnt > 0).
+// Contains zero out_render / out_hit / out_overlay branches or node[0x155] writes.
+__forceinline void EvalInvisibleContainer2d(uint8_t* node,
+                                            const int32_t viewport_wh[2],
+                                            float in_x,
+                                            float in_y,
+                                            float in_s,
+                                            const int32_t* parent_clip,
+                                            float& out_x,
+                                            float& out_y,
+                                            float& out_s,
+                                            int32_t out_clip[4],
+                                            bool& has_out_clip) noexcept {
+    const float s = in_s;
+    out_s = s;
+    const float node_scale = *reinterpret_cast<const float*>(node + 0x124);
+    if (std::fabs(node_scale) > 0.001f) {
+        out_s = node_scale * s;
+    }
+
+    const float local_x = *reinterpret_cast<const float*>(node + 0x80);
+    const float local_y = *reinterpret_cast<const float*>(node + 0x84);
+    float x = in_x + local_x;
+    float y = local_y + in_y;
+    const float ds = s - 1.0f;
+    if (std::fabs(ds) > 0.001f) {
+        if (node[0x144] != 0u) {
+            x = (ds * local_x) + x;
+            y = (ds * local_y) + y;
+        } else {
+            const float half_w = static_cast<float>(viewport_wh[0]) * 0.5f;
+            x = ((half_w + local_x) * ds) + x;
+            const float half_h = static_cast<float>(viewport_wh[1]) * 0.5f;
+            y = ((local_y - half_h) * ds) + y;
+        }
+    }
+
+    out_x = x;
+    out_y = y;
+
+    *reinterpret_cast<float*>(node + 0x90) = out_s;
+    *reinterpret_cast<float*>(node + 0xA4) = out_s;
+    *reinterpret_cast<float*>(node + 0xC0) = x;
+    *reinterpret_cast<float*>(node + 0xC4) = y;
+    *reinterpret_cast<float*>(node + 0xC8) = 0.0f;
+
+    has_out_clip = false;
+    const int32_t clip_mode = *reinterpret_cast<const int32_t*>(node + 0x168);
+    if (clip_mode == 0) {
+        if (parent_clip != nullptr) {
+            std::memcpy(out_clip, parent_clip, 16u);
+            has_out_clip = true;
+        }
+    } else if (clip_mode == 1) {
+        std::memcpy(out_clip, node + 0x158, 16u);
+        if (parent_clip != nullptr) {
+            if (out_clip[0] < parent_clip[0]) out_clip[0] = parent_clip[0];
+            if (out_clip[1] < parent_clip[1]) out_clip[1] = parent_clip[1];
+            if (parent_clip[2] < out_clip[2]) out_clip[2] = parent_clip[2];
+            if (parent_clip[3] < out_clip[3]) out_clip[3] = parent_clip[3];
+        }
+        has_out_clip = true;
+    }
+}
+
+// Transform + clip + emit + hit-test path for visible nodes (vis != 0).
+__forceinline void EvalVisibleNode2d(uint8_t* node,
+                                     uint8_t mode_flags,
+                                     uint8_t b_gui_flag,
+                                     const int32_t viewport_wh[2],
+                                     const float gui_scale_vec[2],
+                                     const float mouse_pos[2],
+                                     float in_x,
+                                     float in_y,
+                                     float in_s,
+                                     const int32_t* parent_clip,
+                                     PdxPtrArray* out_render,
+                                     PdxPtrArray* out_hit,
+                                     PdxPtrArray* out_overlay,
+                                     FnPtrArrPushBack slow_push,
+                                     float& out_x,
+                                     float& out_y,
+                                     float& out_s,
+                                     int32_t out_clip[4],
+                                     bool& has_out_clip) noexcept {
+    const float s = in_s;
+    out_s = s;
 
     const float local_x = *reinterpret_cast<const float*>(node + 0x80);
     const float local_y = *reinterpret_cast<const float*>(node + 0x84);
@@ -196,12 +269,6 @@ __forceinline void EvalNode2d(uint8_t* node,
             write_node_clip = true;
         }
         has_out_clip = true;
-    }
-
-    // Re-read visibility byte after transform writes (matches original load sequence).
-    const uint8_t vis_now = node[0x154];
-    if (vis_now == 0u) {
-        return;
     }
 
     if (write_node_clip) {
@@ -301,9 +368,15 @@ void Render2dTreeIterative(const uint8_t* gfx,
     const uint8_t mode_flags = static_cast<uint8_t>(
         (out_hit != nullptr ? 2u : 0u) | (out_overlay != nullptr ? 1u : 0u));
 
+    // Check CL 5 (+0x154) and CL 3 (+0xDC) before touching CL 4 (+0x138).
     const uint8_t root_vis = root[0x154];
-    const int32_t root_ccnt = (root[0x138] != 0u) ? *reinterpret_cast<const int32_t*>(root + 0xDC) : 0;
-    if (root_vis == 0u && root_ccnt <= 0) {
+    const int32_t root_raw_ccnt = *reinterpret_cast<const int32_t*>(root + 0xDC);
+    if (root_vis == 0u && root_raw_ccnt <= 0) {
+        out_leaf_skips += 1u;
+        return;
+    }
+    const int32_t root_ccnt = (root_raw_ccnt > 0 && root[0x138] != 0u) ? root_raw_ccnt : 0;
+    if (root_vis == 0u && root_ccnt == 0) {
         out_leaf_skips += 1u;
         return;
     }
@@ -314,11 +387,17 @@ void Render2dTreeIterative(const uint8_t* gfx,
     int32_t root_clip[4]{};
     bool root_has_clip = false;
 
-    EvalNode2d(root, root_vis, root_ccnt > 0, mode_flags, b_gui_flag,
-               viewport_wh, gui_scale_vec, mouse_pos,
-               init_pos[0], init_pos[1], init_scale, init_clip,
-               out_render, out_hit, out_overlay, slow_push,
-               root_x, root_y, root_s, root_clip, root_has_clip);
+    if (root_vis == 0u) {
+        EvalInvisibleContainer2d(root, viewport_wh,
+                                 init_pos[0], init_pos[1], init_scale, init_clip,
+                                 root_x, root_y, root_s, root_clip, root_has_clip);
+    } else {
+        EvalVisibleNode2d(root, mode_flags, b_gui_flag,
+                          viewport_wh, gui_scale_vec, mouse_pos,
+                          init_pos[0], init_pos[1], init_scale, init_clip,
+                          out_render, out_hit, out_overlay, slow_push,
+                          root_x, root_y, root_s, root_clip, root_has_clip);
+    }
 
     if (root_ccnt <= 0) {
         return;
@@ -328,6 +407,8 @@ void Render2dTreeIterative(const uint8_t* gfx,
     if (root_children == nullptr) {
         return;
     }
+
+    Prefetch2dChildrenHead(root_children, root_ccnt);
 
     constexpr size_t kInlineStackCap = 128u;
     RenderDfsFrame inline_stack[kInlineStackCap];
@@ -352,82 +433,112 @@ void Render2dTreeIterative(const uint8_t* gfx,
     uint64_t leaf_skips = 0u;
     while (sp > 0u) {
         RenderDfsFrame& top = get_frame(sp - 1u);
-        if (top.next_idx >= top.count) {
-            --sp;
-            continue;
-        }
+        uint8_t* const* const children = top.children;
+        int32_t idx                    = top.next_idx;
+        const int32_t count            = top.count;
+        const float px                 = top.px;
+        const float py                 = top.py;
+        const float ps                 = top.ps;
+        const uint8_t has_clip         = top.has_clip;
+        const int32_t* const pclip     = (has_clip != 0u) ? top.clip : nullptr;
 
-        uint8_t* const child = top.children[top.next_idx++];
-        if (top.next_idx + 2 < top.count) {
-            const uint8_t* const pf = top.children[top.next_idx + 2];
-            if (pf != nullptr) {
-                _mm_prefetch(reinterpret_cast<const char*>(pf + 0x140), _MM_HINT_T0);
-            }
-        }
-        if (child == nullptr) {
-            continue;
-        }
-
-        const uint8_t vis = child[0x154];
-        const int32_t ccnt = (child[0x138] != 0u) ? *reinterpret_cast<const int32_t*>(child + 0xDC) : 0;
-        if (vis == 0u && ccnt <= 0) {
-            ++leaf_skips;
-            continue;
-        }
-
-        float cx = 0.0f;
-        float cy = 0.0f;
-        float cs = top.ps;
-        int32_t cclip[4]{};
-        bool chas_clip = false;
-        const int32_t* const pclip = (top.has_clip != 0u) ? top.clip : nullptr;
-
-        EvalNode2d(child, vis, ccnt > 0, mode_flags, b_gui_flag,
-                   viewport_wh, gui_scale_vec, mouse_pos,
-                   top.px, top.py, top.ps, pclip,
-                   out_render, out_hit, out_overlay, slow_push,
-                   cx, cy, cs, cclip, chas_clip);
-
-        if (ccnt > 0) {
-            uint8_t* const* const gchildren = *reinterpret_cast<uint8_t* const* const*>(child + 0xD0);
-            if (gchildren != nullptr) {
-                if (top.next_idx >= top.count) {
-                    // Tail-frame reuse: parent has no remaining siblings.
-                    top.children = gchildren;
-                    top.next_idx = 0;
-                    top.count    = ccnt;
-                    top.px       = cx;
-                    top.py       = cy;
-                    top.ps       = cs;
-                    top.has_clip = chas_clip ? 1u : 0u;
-                    if (chas_clip) {
-                        std::memcpy(top.clip, cclip, sizeof(cclip));
-                    }
-                } else {
-                    RenderDfsFrame nf{};
-                    nf.children = gchildren;
-                    nf.next_idx = 0;
-                    nf.count    = ccnt;
-                    nf.px       = cx;
-                    nf.py       = cy;
-                    nf.ps       = cs;
-                    nf.has_clip = chas_clip ? 1u : 0u;
-                    if (chas_clip) {
-                        std::memcpy(nf.clip, cclip, sizeof(cclip));
-                    }
-                    if (sp < kInlineStackCap) {
-                        inline_stack[sp] = nf;
-                    } else {
-                        const size_t oidx = sp - kInlineStackCap;
-                        if (oidx == overflow_stack.size()) {
-                            overflow_stack.push_back(nf);
-                        } else {
-                            overflow_stack[oidx] = nf;
-                        }
-                    }
-                    ++sp;
+        bool descended = false;
+        for (; idx < count; ++idx) {
+            if (idx < count - 12) {
+                const uint8_t* const pf = children[idx + 12];
+                if (pf != nullptr) {
+                    _mm_prefetch(reinterpret_cast<const char*>(pf + 0x140), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(pf + 0xC0), _MM_HINT_T0);
                 }
             }
+
+            uint8_t* const child = children[idx];
+            if (child == nullptr) {
+                continue;
+            }
+
+            // Skip CL 4 (+0x138) on all skipped leaves by checking CL 5 & CL 3 first.
+            const uint8_t vis = child[0x154];
+            const int32_t raw_ccnt = *reinterpret_cast<const int32_t*>(child + 0xDC);
+            if (vis == 0u && raw_ccnt <= 0) {
+                ++leaf_skips;
+                continue;
+            }
+            const int32_t ccnt = (raw_ccnt > 0 && child[0x138] != 0u) ? raw_ccnt : 0;
+            if (vis == 0u && ccnt == 0) {
+                ++leaf_skips;
+                continue;
+            }
+
+            float cx = 0.0f;
+            float cy = 0.0f;
+            float cs = ps;
+            int32_t cclip[4]{};
+            bool chas_clip = false;
+
+            if (vis == 0u) {
+                EvalInvisibleContainer2d(child, viewport_wh,
+                                         px, py, ps, pclip,
+                                         cx, cy, cs, cclip, chas_clip);
+            } else {
+                EvalVisibleNode2d(child, mode_flags, b_gui_flag,
+                                  viewport_wh, gui_scale_vec, mouse_pos,
+                                  px, py, ps, pclip,
+                                  out_render, out_hit, out_overlay, slow_push,
+                                  cx, cy, cs, cclip, chas_clip);
+            }
+
+            if (ccnt > 0) {
+                uint8_t* const* const gchildren = *reinterpret_cast<uint8_t* const* const*>(child + 0xD0);
+                if (gchildren != nullptr) {
+                    Prefetch2dChildrenHead(gchildren, ccnt);
+                    const int32_t next_sibling = idx + 1;
+                    if (next_sibling >= count) {
+                        // Tail-frame reuse: parent has no remaining siblings.
+                        top.children = gchildren;
+                        top.next_idx = 0;
+                        top.count    = ccnt;
+                        top.px       = cx;
+                        top.py       = cy;
+                        top.ps       = cs;
+                        top.has_clip = chas_clip ? 1u : 0u;
+                        if (chas_clip) {
+                            std::memcpy(top.clip, cclip, sizeof(cclip));
+                        }
+                    } else {
+                        // Save parent resume index before any overflow_stack push_back.
+                        top.next_idx = next_sibling;
+                        RenderDfsFrame nf{};
+                        nf.children = gchildren;
+                        nf.next_idx = 0;
+                        nf.count    = ccnt;
+                        nf.px       = cx;
+                        nf.py       = cy;
+                        nf.ps       = cs;
+                        nf.has_clip = chas_clip ? 1u : 0u;
+                        if (chas_clip) {
+                            std::memcpy(nf.clip, cclip, sizeof(cclip));
+                        }
+                        if (sp < kInlineStackCap) {
+                            inline_stack[sp] = nf;
+                        } else {
+                            const size_t oidx = sp - kInlineStackCap;
+                            if (oidx == overflow_stack.size()) {
+                                overflow_stack.push_back(nf);
+                            } else {
+                                overflow_stack[oidx] = nf;
+                            }
+                        }
+                        ++sp;
+                    }
+                    descended = true;
+                    break;
+                }
+            }
+        }
+
+        if (!descended) {
+            --sp;
         }
     }
 
@@ -519,215 +630,7 @@ bool ValidateAndBindRender2dTree(uintptr_t base, const hoi4_sigs::ResolvedSigs& 
 }
 
 // =============================================================================
-// 2. CEntityQuadTree::Update — Lightweight Iterative Frustum Walker
-// =============================================================================
-using FnEntityQuadTreeUpdate = void(__fastcall*)(
-    int32_t node_idx,
-    int32_t depth,
-    uint8_t* tree,
-    uint8_t parent_vis,
-    void* sys,
-    double dt,
-    const uint8_t* cam,
-    int32_t cam_idx);
-
-FnEntityQuadTreeUpdate g_orig_entity_quadtree_upd = nullptr;
-
-// Exact 4-plane frustum test matching CEntityQuadTree::Update (cam + 0x1B8).
-__forceinline bool QuadTreeFrustumTest(const float* aabb, const uint8_t* cam) noexcept {
-    const float* plane = reinterpret_cast<const float*>(cam + 0x1B8);
-    for (int i = 0; i < 4; ++i, plane += 4) {
-        const float nx = plane[0];
-        const float ny = plane[1];
-        const float nz = plane[2];
-        const float d  = plane[3];
-        const float px = (nx > 0.0f) ? aabb[0] : aabb[3];
-        const float py = (ny > 0.0f) ? aabb[1] : aabb[4];
-        const float pz = (nz > 0.0f) ? aabb[2] : aabb[5];
-        const float dist = ((ny * py + nx * px) + nz * pz) + d;
-        if (dist > 0.0f) {
-            return false;
-        }
-    }
-    return true;
-}
-
-struct QuadTreeFrame {
-    int32_t idx;
-    int32_t depth;
-    uint8_t parent_vis;
-};
-
-template <typename NodeFn, typename RootFallbackFn>
-void WalkEntityQuadTreeIterative(int32_t start_idx,
-                                 int32_t start_depth,
-                                 uint8_t* tree,
-                                 uint8_t start_parent_vis,
-                                 const uint8_t* cam,
-                                 NodeFn&& invoke_single_node,
-                                 RootFallbackFn&& invoke_root_fallback,
-                                 uint64_t& out_empty_skips) noexcept {
-    uint32_t cur_max_depth = *reinterpret_cast<const uint32_t*>(tree);
-    uint8_t* nodes = *reinterpret_cast<uint8_t* const*>(tree + 0x10);
-
-    QuadTreeFrame stack[256];
-    int32_t sp = 1;
-    stack[0] = { start_idx, start_depth, start_parent_vis };
-
-    uint64_t empty_skips = 0u;
-    while (sp > 0) {
-        const QuadTreeFrame f = stack[--sp];
-        const uint8_t* const nd = nodes + static_cast<ptrdiff_t>(f.idx) * 0x30;
-
-        uint8_t vis = 0u;
-        bool frustum_passed = false;
-        if (f.parent_vis != 0u) {
-            if (cam == nullptr) {
-                vis = 1u;
-                frustum_passed = true;
-            } else if (QuadTreeFrustumTest(reinterpret_cast<const float*>(nd), cam)) {
-                vis = 1u;
-                frustum_passed = true;
-            } else {
-                vis = (f.depth == 0) ? 1u : 0u;
-            }
-        } else {
-            vis = (f.depth == 0) ? 1u : 0u;
-        }
-
-        const int32_t ent_cnt = *reinterpret_cast<const int32_t*>(nd + 0x24);
-        if (ent_cnt > 0) {
-            if (f.depth == 0 && cam != nullptr && !frustum_passed) {
-                // Root forced visible despite failed frustum (or parent_vis==0):
-                // delegate root with depth=0 so orig computes vis=1 and recurses.
-                out_empty_skips += empty_skips;
-                invoke_root_fallback(f.idx, 0, f.parent_vis);
-                return;
-            }
-            invoke_single_node(f.idx, static_cast<int32_t>(cur_max_depth - 1u), vis);
-            cur_max_depth = *reinterpret_cast<const uint32_t*>(tree);
-            nodes = *reinterpret_cast<uint8_t* const*>(tree + 0x10);
-            if (!nodes || cur_max_depth <= 1u) {
-                break;
-            }
-        } else {
-            ++empty_skips;
-        }
-
-        const uint32_t next_depth = static_cast<uint32_t>(f.depth + 1);
-        if (next_depth < cur_max_depth && cur_max_depth <= 12u) {
-            const int32_t c0 = f.idx * 4 + 1;
-            if (next_depth + 1u == cur_max_depth) {
-                // Leaf level: 4-way empty skip avoids pushing/frustum-testing empty leaves.
-                const int32_t e0 = *reinterpret_cast<const int32_t*>(nodes + static_cast<ptrdiff_t>(c0 + 0) * 0x30 + 0x24);
-                const int32_t e1 = *reinterpret_cast<const int32_t*>(nodes + static_cast<ptrdiff_t>(c0 + 1) * 0x30 + 0x24);
-                const int32_t e2 = *reinterpret_cast<const int32_t*>(nodes + static_cast<ptrdiff_t>(c0 + 2) * 0x30 + 0x24);
-                const int32_t e3 = *reinterpret_cast<const int32_t*>(nodes + static_cast<ptrdiff_t>(c0 + 3) * 0x30 + 0x24);
-                if ((e0 | e1 | e2 | e3) == 0) {
-                    empty_skips += 4u;
-                } else {
-                    for (int32_t ci = 0; ci < 4; ++ci) {
-                        const int32_t cidx = c0 + ci;
-                        const int32_t ec = *reinterpret_cast<const int32_t*>(
-                            nodes + static_cast<ptrdiff_t>(cidx) * 0x30 + 0x24);
-                        if (ec <= 0) {
-                            ++empty_skips;
-                            continue;
-                        }
-                        uint8_t cvis = 0u;
-                        if (vis != 0u) {
-                            if (cam == nullptr ||
-                                QuadTreeFrustumTest(
-                                    reinterpret_cast<const float*>(nodes + static_cast<ptrdiff_t>(cidx) * 0x30), cam)) {
-                                cvis = 1u;
-                            }
-                        }
-                        invoke_single_node(cidx, static_cast<int32_t>(cur_max_depth - 1u), cvis);
-                        cur_max_depth = *reinterpret_cast<const uint32_t*>(tree);
-                        nodes = *reinterpret_cast<uint8_t* const*>(tree + 0x10);
-                        if (!nodes || cur_max_depth <= 1u || next_depth >= cur_max_depth || cur_max_depth > 12u) {
-                            out_empty_skips += empty_skips;
-                            return;
-                        }
-                    }
-                }
-            } else if (sp + 4 <= 256) {
-                // Push in reverse so children pop in exact original order 0, 1, 2, 3.
-                stack[sp++] = { c0 + 3, static_cast<int32_t>(next_depth), vis };
-                stack[sp++] = { c0 + 2, static_cast<int32_t>(next_depth), vis };
-                stack[sp++] = { c0 + 1, static_cast<int32_t>(next_depth), vis };
-                stack[sp++] = { c0 + 0, static_cast<int32_t>(next_depth), vis };
-            }
-        }
-    }
-
-    out_empty_skips += empty_skips;
-}
-
-void __fastcall DetourEntityQuadTreeUpdate(int32_t node_idx,
-                                           int32_t depth,
-                                           uint8_t* tree,
-                                           uint8_t parent_vis,
-                                           void* sys,
-                                           double dt,
-                                           const uint8_t* cam,
-                                           int32_t cam_idx) noexcept {
-    if (!tree) {
-        g_orig_entity_quadtree_upd(node_idx, depth, tree, parent_vis, sys, dt, cam, cam_idx);
-        return;
-    }
-    const uint32_t max_depth = *reinterpret_cast<const uint32_t*>(tree);
-    uint8_t* const nodes = *reinterpret_cast<uint8_t* const*>(tree + 0x10);
-    if (max_depth <= 1u || max_depth > 12u || !nodes ||
-        node_idx < 0 || depth < 0 || static_cast<uint32_t>(depth) >= max_depth) {
-        g_orig_entity_quadtree_upd(node_idx, depth, tree, parent_vis, sys, dt, cam, cam_idx);
-        return;
-    }
-
-    uint64_t empty_skips = 0u;
-    WalkEntityQuadTreeIterative(
-        node_idx,
-        depth,
-        tree,
-        parent_vis,
-        cam,
-        [&](int32_t idx, int32_t fake_depth, uint8_t vis) noexcept {
-            g_orig_entity_quadtree_upd(idx, fake_depth, tree, vis, sys, dt, cam, cam_idx);
-        },
-        [&](int32_t idx, int32_t orig_depth, uint8_t pvis) noexcept {
-            g_orig_entity_quadtree_upd(idx, orig_depth, tree, pvis, sys, dt, cam, cam_idx);
-        },
-        empty_skips);
-
-    RenderStatShard& st = LocalStats();
-    AddStat(st.quadtree_calls, 1u);
-    if (empty_skips != 0u) {
-        AddStat(st.quadtree_empty_skip, empty_skips);
-    }
-}
-
-bool ValidateEntityQuadTree(uintptr_t base, const hoi4_sigs::ResolvedSigs& sigs) noexcept {
-    if (!sigs.rva_entity_quadtree_upd) {
-        return false;
-    }
-    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(base + sigs.rva_entity_quadtree_upd);
-    bool seen_1c0 = false;
-    bool seen_24  = false;
-    size_t off = 0u;
-    while (off < 0x180u) {
-        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x180u - off);
-        if (ins.len == 0u) break;
-        if (!ins.has_rip_rel && ins.disp_size > 0u) {
-            if (ins.disp32 == 0x1C0) seen_1c0 = true;
-            if (ins.disp32 == 0x24)  seen_24  = true;
-        }
-        off += ins.len;
-    }
-    return seen_1c0 && seen_24;
-}
-
-// =============================================================================
-// 3. Decision Category Alert — Per-Frame Open-Addressed Bucket Index
+// 2. Decision Category Alert — Persistent Epoch-Invalidated Bucket Index
 // =============================================================================
 using FnDecisionCatListUpdate  = void(__fastcall*)(uint8_t* list_view);
 using FnDecisionCatAlertUpdate = void(__fastcall*)(uint8_t* cat_ui, uint8_t* icon_widget);
@@ -736,16 +639,43 @@ using FnGetDecisionMgr         = uint8_t*(__fastcall*)(uint8_t* country);
 using FnCheckDecision          = uint8_t(__fastcall*)(uint8_t* decision, const void* want_cat, uint8_t* dec_mgr);
 using FnWidgetBoolV            = uint8_t(__fastcall*)(uint8_t* widget);
 using FnWidgetVoidV            = void(__fastcall*)(uint8_t* widget);
+using FnDecMgrVoid             = void(__fastcall*)(void* self);
+using FnDecMgrDtor             = void*(__fastcall*)(void* self, uint32_t flags);
 
 FnDecisionCatListUpdate  g_orig_decision_cat_list_upd  = nullptr;
 FnDecisionCatAlertUpdate g_orig_decision_cat_alert_upd = nullptr;
+FnDecMgrVoid             g_orig_dec_mgr_rebuild        = nullptr;
+FnDecMgrVoid             g_orig_dec_mgr_clear          = nullptr;
+FnDecMgrDtor             g_orig_dec_mgr_dtor           = nullptr;
 
-uint8_t* const*    g_dec_gamestate_slot  = nullptr;
-FnGetPlayerCountry g_fn_dec_get_country  = nullptr;
-FnGetDecisionMgr   g_fn_dec_get_mgr      = nullptr;
-FnCheckDecision    g_fn_dec_check        = nullptr;
-uint32_t           g_off_decision_cat    = 0xAA0u;
-bool               g_dec_alert_ready     = false;
+uint8_t* const*    g_dec_gamestate_slot      = nullptr;
+FnGetPlayerCountry g_fn_dec_get_country      = nullptr;
+FnGetDecisionMgr   g_fn_dec_get_mgr          = nullptr;
+FnCheckDecision    g_fn_dec_check            = nullptr;
+uint32_t           g_off_decision_cat        = 0xAA0u;
+bool               g_dec_alert_ready         = false;
+bool               g_dec_mgr_invalidators_ok = false;
+
+alignas(64) std::atomic<uint32_t> g_dec_mgr_epoch{1u};
+
+void __fastcall DetourDecMgrRebuild(void* self) noexcept {
+    g_dec_mgr_epoch.fetch_add(1u, std::memory_order_release);
+    g_orig_dec_mgr_rebuild(self);
+    g_dec_mgr_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+void __fastcall DetourDecMgrClear(void* self) noexcept {
+    g_dec_mgr_epoch.fetch_add(1u, std::memory_order_release);
+    g_orig_dec_mgr_clear(self);
+    g_dec_mgr_epoch.fetch_add(1u, std::memory_order_release);
+}
+
+void* __fastcall DetourDecMgrDtor(void* self, uint32_t flags) noexcept {
+    g_dec_mgr_epoch.fetch_add(1u, std::memory_order_release);
+    void* const ret = g_orig_dec_mgr_dtor(self, flags);
+    g_dec_mgr_epoch.fetch_add(1u, std::memory_order_release);
+    return ret;
+}
 
 class DecisionCatBucketIndex {
 public:
@@ -765,26 +695,84 @@ public:
         cached_mgr_     = nullptr;
         cached_data_    = nullptr;
         cached_count_   = -1;
+        cached_first_   = nullptr;
+        cached_last_    = nullptr;
+        dec_mgr_epoch_  = 0u;
         built_          = false;
         session_epoch_  = g_session_epoch.load(std::memory_order_acquire);
     }
 
-    bool Matches(const uint8_t* mgr, uint8_t* const* data, int32_t count, uint32_t cur_sess) const noexcept {
+    bool Matches(const uint8_t* mgr,
+                 uint8_t* const* data,
+                 int32_t count,
+                 uint32_t dec_mgr_epoch,
+                 uint32_t cur_sess,
+                 const uint8_t* first_ptr,
+                 const uint8_t* last_ptr) const noexcept {
         return built_ &&
+               dec_mgr_epoch_ == dec_mgr_epoch &&
                session_epoch_ == cur_sess &&
                cached_mgr_ == mgr &&
                cached_data_ == data &&
-               cached_count_ == count;
+               cached_count_ == count &&
+               cached_first_ == first_ptr &&
+               cached_last_ == last_ptr;
     }
 
+    // Returns true if rebuilt, false if served directly from persistent cache.
+    bool EnsureBuilt(const uint8_t* mgr,
+                     uint8_t* const* decisions,
+                     int32_t count,
+                     uint32_t cat_off,
+                     uint32_t dec_mgr_epoch,
+                     uint32_t cur_sess) noexcept {
+        const uint8_t* const first_ptr = (count > 0 && decisions != nullptr) ? decisions[0] : nullptr;
+        const uint8_t* const last_ptr  = (count > 0 && decisions != nullptr) ? decisions[count - 1] : nullptr;
+        if (Matches(mgr, decisions, count, dec_mgr_epoch, cur_sess, first_ptr, last_ptr)) {
+            return false;
+        }
+        Build(mgr, decisions, count, cat_off, dec_mgr_epoch, cur_sess, first_ptr, last_ptr);
+        return true;
+    }
+
+    int32_t FindHead(uintptr_t cat_key) const noexcept {
+        if (!built_ || unique_cats_ == 0u || slots_.empty()) {
+            return -1;
+        }
+        const uint32_t mask = static_cast<uint32_t>(slots_.size() - 1u);
+        const uint32_t ep   = epoch_;
+        uint32_t idx = HashKey(cat_key, mask);
+        for (;;) {
+            const Slot& s = slots_[idx];
+            if (s.epoch != ep) {
+                return -1;
+            }
+            if (s.cat_key == cat_key) {
+                return s.head;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    const Node* Nodes() const noexcept {
+        return nodes_.data();
+    }
+
+private:
     void Build(const uint8_t* mgr,
                uint8_t* const* decisions,
                int32_t count,
                uint32_t cat_off,
-               uint32_t cur_sess) noexcept {
+               uint32_t dec_mgr_epoch,
+               uint32_t cur_sess,
+               const uint8_t* first_ptr,
+               const uint8_t* last_ptr) noexcept {
         cached_mgr_    = mgr;
         cached_data_   = decisions;
         cached_count_  = count;
+        cached_first_  = first_ptr;
+        cached_last_   = last_ptr;
+        dec_mgr_epoch_ = dec_mgr_epoch;
         session_epoch_ = cur_sess;
         built_         = true;
 
@@ -811,7 +799,7 @@ public:
         const uint32_t ep = epoch_;
 
         for (int32_t i = 0; i < count; ++i) {
-            if (i + 4 < count) {
+            if (i < count - 4) {
                 const uint8_t* const pf = decisions[i + 4];
                 if (pf != nullptr) {
                     _mm_prefetch(reinterpret_cast<const char*>(pf + cat_off), _MM_HINT_T0);
@@ -852,30 +840,6 @@ public:
         }
     }
 
-    int32_t FindHead(uintptr_t cat_key) const noexcept {
-        if (!built_ || unique_cats_ == 0u || slots_.empty()) {
-            return -1;
-        }
-        const uint32_t mask = static_cast<uint32_t>(slots_.size() - 1u);
-        const uint32_t ep   = epoch_;
-        uint32_t idx = HashKey(cat_key, mask);
-        for (;;) {
-            const Slot& s = slots_[idx];
-            if (s.epoch != ep) {
-                return -1;
-            }
-            if (s.cat_key == cat_key) {
-                return s.head;
-            }
-            idx = (idx + 1u) & mask;
-        }
-    }
-
-    const Node* Nodes() const noexcept {
-        return nodes_.data();
-    }
-
-private:
     static __forceinline uint32_t HashKey(uintptr_t key, uint32_t mask) noexcept {
         uint64_t x = static_cast<uint64_t>(key);
         x ^= x >> 33u;
@@ -904,9 +868,12 @@ private:
     std::vector<Node> nodes_;
     const uint8_t*    cached_mgr_    = nullptr;
     uint8_t* const*   cached_data_   = nullptr;
+    const uint8_t*    cached_first_  = nullptr;
+    const uint8_t*    cached_last_   = nullptr;
     int32_t           cached_count_  = -1;
     uint32_t          epoch_         = 1u;
     uint32_t          unique_cats_   = 0u;
+    uint32_t          dec_mgr_epoch_ = 0u;
     uint32_t          session_epoch_ = 0u;
     bool              built_         = false;
 };
@@ -918,13 +885,13 @@ thread_local DecisionCatBucketIndex t_dec_cat_index;
 struct CatListScopeGuard {
     CatListScopeGuard() noexcept {
         ++t_cat_list_depth;
-        if (t_cat_list_depth == 1u && !t_in_alert_check) {
+        if (!g_dec_mgr_invalidators_ok && t_cat_list_depth == 1u && !t_in_alert_check) {
             t_dec_cat_index.Reset();
         }
     }
     ~CatListScopeGuard() noexcept {
         --t_cat_list_depth;
-        if (t_cat_list_depth == 0u && !t_in_alert_check) {
+        if (!g_dec_mgr_invalidators_ok && t_cat_list_depth == 0u && !t_in_alert_check) {
             t_dec_cat_index.Reset();
         }
     }
@@ -995,10 +962,9 @@ void __fastcall DetourDecisionCatAlertUpdate(uint8_t* cat_ui, uint8_t* icon_widg
     uint8_t* const* const decisions = *reinterpret_cast<uint8_t* const* const*>(dec_mgr + 0x38);
     const int32_t count = *reinterpret_cast<const int32_t*>(dec_mgr + 0x44);
 
-    const uint32_t cur_sess = g_session_epoch.load(std::memory_order_acquire);
-    if (!t_dec_cat_index.Matches(dec_mgr, decisions, count, cur_sess)) {
-        t_dec_cat_index.Build(dec_mgr, decisions, count, g_off_decision_cat, cur_sess);
-    }
+    const uint32_t cur_dec_ep = g_dec_mgr_epoch.load(std::memory_order_acquire);
+    const uint32_t cur_sess   = g_session_epoch.load(std::memory_order_acquire);
+    t_dec_cat_index.EnsureBuilt(dec_mgr, decisions, count, g_off_decision_cat, cur_dec_ep, cur_sess);
 
     const uintptr_t want_cat = *reinterpret_cast<const uintptr_t*>(cat_ui + 0x608);
     int32_t idx = t_dec_cat_index.FindHead(want_cat);
@@ -1113,6 +1079,466 @@ bool ExtractDecisionAlertHelpers(uintptr_t base, const hoi4_sigs::ResolvedSigs& 
 }
 
 // =============================================================================
+// 3. CLocalisation::FindByHash — Wait-Free O(1) Flat Hash Table
+// =============================================================================
+struct LocHashEntry {
+    uint64_t hash64;
+    int32_t  off;
+    int32_t  pad;
+};
+static_assert(sizeof(LocHashEntry) == 16u, "LocHashEntry must be 16 bytes");
+
+struct LocHashSlot {
+    uint64_t hash64 = 0u;
+    int32_t  off    = 0;
+    uint32_t tag    = 0u; // 0 = empty, 1 = occupied
+};
+static_assert(sizeof(LocHashSlot) == 16u, "LocHashSlot must be 16 bytes");
+
+using FnLocFindByHash = const char*(__fastcall*)(const uint8_t* self, uint64_t hash64);
+using FnLocMutator1   = void(__fastcall*)(void* self);
+using FnLocMutator2   = uint8_t(__fastcall*)(void* self, const char* key, const char* val, uint32_t a4, uint32_t a5);
+using FnLocMutator3   = uint8_t(__fastcall*)(void* a1, void* a2);
+
+FnLocFindByHash       g_orig_loc_find_by_hash = nullptr;
+FnLocMutator1         g_orig_loc_mutator1     = nullptr;
+FnLocMutator2         g_orig_loc_mutator2     = nullptr;
+FnLocMutator3         g_orig_loc_mutator3     = nullptr;
+const uint8_t* const* g_loc_buf_slot          = nullptr;
+uint32_t              g_loc_buf_field_off     = 0x20u;
+
+alignas(64) std::atomic<uint32_t> g_loc_mutating{0u};
+alignas(64) std::atomic<uint32_t> g_loc_epoch{1u};
+
+struct LocMutateGuard {
+    LocMutateGuard() noexcept {
+        g_loc_mutating.fetch_add(1u, std::memory_order_acq_rel);
+        g_loc_epoch.fetch_add(1u, std::memory_order_release);
+    }
+    ~LocMutateGuard() noexcept {
+        g_loc_epoch.fetch_add(1u, std::memory_order_release);
+        g_loc_mutating.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    LocMutateGuard(const LocMutateGuard&) = delete;
+    LocMutateGuard& operator=(const LocMutateGuard&) = delete;
+};
+
+void __fastcall DetourLocMutator1(void* self) noexcept {
+    LocMutateGuard guard;
+    g_orig_loc_mutator1(self);
+}
+
+uint8_t __fastcall DetourLocMutator2(void* self,
+                                     const char* key,
+                                     const char* val,
+                                     uint32_t a4,
+                                     uint32_t a5) noexcept {
+    LocMutateGuard guard;
+    return g_orig_loc_mutator2(self, key, val, a4, a5);
+}
+
+uint8_t __fastcall DetourLocMutator3(void* a1, void* a2) noexcept {
+    LocMutateGuard guard;
+    return g_orig_loc_mutator3(a1, a2);
+}
+
+struct LocHashSnapshot {
+    const uint8_t*                 obj           = nullptr;
+    const LocHashEntry*            data          = nullptr;
+    int32_t                        count         = 0;
+    uint32_t                       epoch         = 0u;
+    uint32_t                       session_epoch = 0u;
+    uint32_t                       shift         = 60u;
+    uint32_t                       mask          = 0u;
+    std::unique_ptr<LocHashSlot[]> slots;
+
+    __forceinline bool Matches(const uint8_t* q_obj,
+                               const LocHashEntry* q_data,
+                               int32_t q_count,
+                               uint32_t q_epoch,
+                               uint32_t q_sess) const noexcept {
+        return obj == q_obj &&
+               data == q_data &&
+               count == q_count &&
+               epoch == q_epoch &&
+               session_epoch == q_sess;
+    }
+
+    bool Build(const uint8_t* in_obj,
+               const LocHashEntry* in_data,
+               int32_t in_count,
+               uint32_t in_epoch,
+               uint32_t in_sess) noexcept {
+        constexpr int32_t kMaxLocEntries = 1 << 24;
+        if (!in_obj || !in_data || in_count <= 0 || in_count > kMaxLocEntries) {
+            return false;
+        }
+
+        size_t cap = 16u;
+        const size_t min_cap = static_cast<size_t>(in_count) * 2u;
+        while (cap < min_cap && cap < (size_t(1) << 26u)) {
+            cap <<= 1u;
+        }
+        if (cap < min_cap) {
+            return false;
+        }
+
+        auto* raw_slots = new (std::nothrow) LocHashSlot[cap]();
+        if (!raw_slots) {
+            return false;
+        }
+
+        uint32_t log2_cap = 0u;
+        for (size_t t = cap; t > 1u; t >>= 1u) {
+            ++log2_cap;
+        }
+        const uint32_t sh = 64u - log2_cap;
+        const uint32_t mk = static_cast<uint32_t>(cap - 1u);
+
+        // Forward insertion preserves FIRST-entry semantics matching std::lower_bound.
+        for (int32_t i = 0; i < in_count; ++i) {
+            const uint64_t h = in_data[i].hash64;
+            uint32_t idx = static_cast<uint32_t>((h * 0x9E3779B97F4A7C15ULL) >> sh);
+            for (;;) {
+                LocHashSlot& s = raw_slots[idx];
+                if (s.tag == 0u) {
+                    s.hash64 = h;
+                    s.off    = in_data[i].off;
+                    s.tag    = 1u;
+                    break;
+                }
+                if (s.hash64 == h) {
+                    break;
+                }
+                idx = (idx + 1u) & mk;
+            }
+        }
+
+        obj           = in_obj;
+        data          = in_data;
+        count         = in_count;
+        epoch         = in_epoch;
+        session_epoch = in_sess;
+        shift         = sh;
+        mask          = mk;
+        slots.reset(raw_slots);
+        return true;
+    }
+
+    __forceinline bool FindOffset(uint64_t h, int32_t& out_off) const noexcept {
+        const LocHashSlot* const tbl = slots.get();
+        const uint32_t mk = mask;
+        uint32_t idx = static_cast<uint32_t>((h * 0x9E3779B97F4A7C15ULL) >> shift);
+        for (;;) {
+            const LocHashSlot& s = tbl[idx];
+            if (s.tag == 0u) {
+                return false;
+            }
+            if (s.hash64 == h) {
+                out_off = s.off;
+                return true;
+            }
+            idx = (idx + 1u) & mk;
+        }
+    }
+};
+
+// Wait-free reader cache (0 LOCK instructions on hot path, zero UAF ever).
+// Active snapshots live in `snaps_`; replaced snapshots are retained in
+// `retired_` and destroyed only at process exit.
+class LocHashTableCache {
+public:
+    static constexpr size_t kMaxSlots   = 4u;
+    static constexpr size_t kMaxRetired = 32u;
+
+    ~LocHashTableCache() noexcept {
+        for (size_t i = 0u; i < kMaxSlots; ++i) {
+            const LocHashSnapshot* const p = snaps_[i].exchange(nullptr, std::memory_order_acq_rel);
+            delete p;
+        }
+        retired_.clear();
+    }
+
+    // Returns a matching immutable snapshot, building one under a non-blocking
+    // try-lock if needed. Returns nullptr if caller should delegate to orig.
+    const LocHashSnapshot* AcquireSnapshot(const uint8_t* self,
+                                           const LocHashEntry* data,
+                                           int32_t count,
+                                           uint32_t cur_epoch,
+                                           uint32_t cur_sess,
+                                           const std::atomic<uint32_t>& mutating_flag,
+                                           const std::atomic<uint32_t>& epoch_flag,
+                                           uint32_t build_threshold = 64u) noexcept {
+        // Hot path: slot 0 hit with a single acquire load.
+        const LocHashSnapshot* s0 = snaps_[0].load(std::memory_order_acquire);
+        if (s0 != nullptr && s0->Matches(self, data, count, cur_epoch, cur_sess)) {
+            return s0;
+        }
+        for (size_t i = 1u; i < kMaxSlots; ++i) {
+            const LocHashSnapshot* si = snaps_[i].load(std::memory_order_acquire);
+            if (si != nullptr && si->Matches(self, data, count, cur_epoch, cur_sess)) {
+                return si;
+            }
+        }
+
+        // Cold path: try-lock to build snapshot; never block concurrent readers.
+        if (build_lock_.exchange(1u, std::memory_order_acquire) != 0u) {
+            return nullptr;
+        }
+
+        const LocHashSnapshot* result = nullptr;
+        do {
+            if (mutating_flag.load(std::memory_order_acquire) != 0u ||
+                epoch_flag.load(std::memory_order_acquire) != cur_epoch) {
+                break;
+            }
+
+            // Re-check slots after acquiring build_lock_.
+            for (size_t i = 0u; i < kMaxSlots; ++i) {
+                const LocHashSnapshot* si = snaps_[i].load(std::memory_order_acquire);
+                if (si != nullptr && si->Matches(self, data, count, cur_epoch, cur_sess)) {
+                    result = si;
+                    break;
+                }
+            }
+            if (result != nullptr) {
+                break;
+            }
+
+            // Defer snapshot build until cur_epoch has remained stable across `build_threshold`
+            // lookups so interleaved startup .yml insertions never churn/exhaust retired_.
+            if (build_threshold > 1u) {
+                if (stable_epoch_ != cur_epoch || stable_obj_ != self) {
+                    stable_epoch_ = cur_epoch;
+                    stable_obj_   = self;
+                    stable_hits_  = 1u;
+                    break;
+                }
+                if (++stable_hits_ < build_threshold) {
+                    break;
+                }
+            }
+
+            // Pick a target slot: reuse matching obj slot first, then empty/stale slot.
+            size_t target_slot = kMaxSlots;
+            for (size_t i = 0u; i < kMaxSlots; ++i) {
+                const LocHashSnapshot* si = snaps_[i].load(std::memory_order_relaxed);
+                if (si != nullptr && si->obj == self) {
+                    target_slot = i;
+                    break;
+                }
+            }
+            if (target_slot == kMaxSlots) {
+                for (size_t i = 0u; i < kMaxSlots; ++i) {
+                    const LocHashSnapshot* si = snaps_[i].load(std::memory_order_relaxed);
+                    if (si == nullptr || si->epoch != cur_epoch || si->session_epoch != cur_sess) {
+                        target_slot = i;
+                        break;
+                    }
+                }
+            }
+            if (target_slot == kMaxSlots) {
+                break;
+            }
+
+            const LocHashSnapshot* const old_snap = snaps_[target_slot].load(std::memory_order_relaxed);
+            if (old_snap != nullptr && retired_.size() >= kMaxRetired) {
+                break;
+            }
+
+            std::unique_ptr<LocHashSnapshot> built(new (std::nothrow) LocHashSnapshot());
+            if (!built || !built->Build(self, data, count, cur_epoch, cur_sess)) {
+                break;
+            }
+
+            // Verify no mutator ran while we read `data[0..count-1]`.
+            if (mutating_flag.load(std::memory_order_acquire) != 0u ||
+                epoch_flag.load(std::memory_order_acquire) != cur_epoch) {
+                break;
+            }
+
+            if (old_snap != nullptr) {
+                retired_.emplace_back(const_cast<LocHashSnapshot*>(old_snap));
+            }
+            const LocHashSnapshot* const published = built.release();
+            snaps_[target_slot].store(published, std::memory_order_release);
+            result = published;
+        } while (false);
+
+        build_lock_.store(0u, std::memory_order_release);
+        return result;
+    }
+
+private:
+    std::atomic<const LocHashSnapshot*>           snaps_[kMaxSlots]{};
+    std::atomic<uint32_t>                         build_lock_{0u};
+    std::vector<std::unique_ptr<LocHashSnapshot>> retired_;
+    uint32_t                                      stable_epoch_ = 0xFFFFFFFFu;
+    const uint8_t*                                stable_obj_   = nullptr;
+    uint32_t                                      stable_hits_  = 0u;
+};
+
+LocHashTableCache g_loc_hash_cache;
+
+// Core fast-path lookup (separated so unit tests can exercise the full cache + fallback).
+template <typename OrigFn>
+const char* LocFindByHashFast(const uint8_t* self,
+                              uint64_t hash64,
+                              LocHashTableCache& cache,
+                              const uint8_t* const* buf_slot,
+                              uint32_t buf_field_off,
+                              const std::atomic<uint32_t>& mutating_flag,
+                              const std::atomic<uint32_t>& epoch_flag,
+                              uint32_t cur_sess,
+                              OrigFn&& orig_fallback,
+                              bool& out_handled_by_hash,
+                              uint32_t build_threshold = 64u) noexcept {
+    out_handled_by_hash = false;
+    if (!self || !buf_slot) {
+        return orig_fallback(self, hash64);
+    }
+    // Load cur_epoch BEFORE reading count/data so any concurrent mutator invalidates this lookup.
+    const uint32_t cur_epoch = epoch_flag.load(std::memory_order_acquire);
+    if (mutating_flag.load(std::memory_order_acquire) != 0u) {
+        return orig_fallback(self, hash64);
+    }
+
+    const int32_t count = *reinterpret_cast<const int32_t*>(self + 0x2C);
+    if (count == 0) {
+        if (epoch_flag.load(std::memory_order_acquire) != cur_epoch) {
+            return orig_fallback(self, hash64);
+        }
+        out_handled_by_hash = true;
+        return nullptr;
+    }
+    if (count < 0) {
+        return orig_fallback(self, hash64);
+    }
+
+    const LocHashEntry* const data = *reinterpret_cast<const LocHashEntry* const*>(self + 0x20);
+    if (!data) {
+        return orig_fallback(self, hash64);
+    }
+    if (epoch_flag.load(std::memory_order_acquire) != cur_epoch) {
+        return orig_fallback(self, hash64);
+    }
+
+    const LocHashSnapshot* const snap = cache.AcquireSnapshot(
+        self, data, count, cur_epoch, cur_sess, mutating_flag, epoch_flag, build_threshold);
+    if (!snap) {
+        return orig_fallback(self, hash64);
+    }
+
+    int32_t entry_off = 0;
+    const bool found = snap->FindOffset(hash64, entry_off);
+    if (!found) {
+        if (epoch_flag.load(std::memory_order_acquire) != cur_epoch) {
+            return orig_fallback(self, hash64);
+        }
+        out_handled_by_hash = true;
+        return nullptr;
+    }
+
+    const uint8_t* const loc_mgr = *buf_slot;
+    if (!loc_mgr) {
+        return orig_fallback(self, hash64);
+    }
+    const char* const buf = *reinterpret_cast<const char* const*>(loc_mgr + buf_field_off);
+    if (!buf) {
+        return orig_fallback(self, hash64);
+    }
+    if (epoch_flag.load(std::memory_order_acquire) != cur_epoch) {
+        return orig_fallback(self, hash64);
+    }
+
+    out_handled_by_hash = true;
+    return buf + static_cast<ptrdiff_t>(entry_off);
+}
+
+const char* __fastcall DetourLocFindByHash(const uint8_t* self, uint64_t hash64) noexcept {
+    bool handled = false;
+    const char* const res = LocFindByHashFast(
+        self,
+        hash64,
+        g_loc_hash_cache,
+        g_loc_buf_slot,
+        g_loc_buf_field_off,
+        g_loc_mutating,
+        g_loc_epoch,
+        0u,
+        [](const uint8_t* s, uint64_t h) noexcept -> const char* {
+            return g_orig_loc_find_by_hash(s, h);
+        },
+        handled,
+        64u);
+    if (handled) {
+        AddStat(LocalStats().loc_hash_hits, 1u);
+    }
+    return res;
+}
+
+bool ValidateAndBindLocFindByHash(uintptr_t base, const hoi4_sigs::ResolvedSigs& sigs) noexcept {
+    if (!sigs.rva_loc_find_by_hash || !sigs.rva_loc_mutator1 ||
+        !sigs.rva_loc_mutator2 || !sigs.rva_loc_mutator3) {
+        return false;
+    }
+    if (sigs.near_loc_find_by_hash < 5u || sigs.near_loc_mutator1 < 5u ||
+        sigs.near_loc_mutator2 < 5u || sigs.near_loc_mutator3 < 5u) {
+        return false;
+    }
+
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(base + sigs.rva_loc_find_by_hash);
+    bool      seen_count_2c   = false;
+    bool      seen_data_20    = false;
+    bool      seen_stride_16  = false;
+    bool      seen_post_off8  = false;
+    bool      seen_post_buf   = false;
+    uintptr_t buf_slot        = 0u;
+    uint32_t  buf_field_off   = 0u;
+
+    size_t off = 0u;
+    while (off < 0x90u) {
+        if (fn[off] == 0xCCu) {
+            break;
+        }
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x90u - off);
+        if (ins.len == 0u) break;
+
+        const uint8_t op = fn[off + ins.opcode_off];
+        if (!ins.has_rip_rel && ins.disp_size > 0u) {
+            if (buf_slot == 0u) {
+                if (ins.base_reg == 1u && ins.disp32 == 0x2C) seen_count_2c = true;
+                if (ins.base_reg == 1u && ins.disp32 == 0x20) seen_data_20  = true;
+            } else {
+                if (op == 0x63u && ins.disp32 == 0x08) {
+                    seen_post_off8 = true;
+                }
+                if (op == 0x03u && ins.disp32 > 0) {
+                    buf_field_off = static_cast<uint32_t>(ins.disp32);
+                    seen_post_buf = true;
+                }
+            }
+        }
+        if (op == 0xC1u && ins.imm_size == 1u && fn[off + ins.imm_off] == 4u) {
+            seen_stride_16 = true;
+        }
+        if (ins.has_rip_rel && ins.disp_size == 4u && op == 0x8Bu) {
+            buf_slot = reinterpret_cast<uintptr_t>(fn + off + ins.len) + static_cast<ptrdiff_t>(ins.disp32);
+        }
+        off += ins.len;
+    }
+
+    if (!seen_count_2c || !seen_data_20 || !seen_stride_16 ||
+        !seen_post_off8 || !seen_post_buf || buf_slot == 0u || buf_field_off != 0x20u) {
+        return false;
+    }
+
+    g_loc_buf_slot      = reinterpret_cast<const uint8_t* const*>(buf_slot);
+    g_loc_buf_field_off = buf_field_off;
+    return true;
+}
+
+// =============================================================================
 // 4. GatherOverlayGuiObjs — 2-Stage Software-Prefetched Reverse Scan
 // =============================================================================
 using FnGatherOverlayGuiObjs = int32_t(__fastcall*)(const uint8_t* self, void** out_buf);
@@ -1222,8 +1648,8 @@ bool ValidateGatherOverlayGuiObjs(uintptr_t base, const hoi4_sigs::ResolvedSigs&
 // Offline Unit Tests — Bit-Exact Parity Against Independent Reference Models
 // =============================================================================
 struct TestPtrArray {
-    PdxPtrArray          hdr{};
-    std::vector<void*>   storage;
+    PdxPtrArray        hdr{};
+    std::vector<void*> storage;
 
     void Init(int32_t initial_cap) {
         storage.resize(static_cast<size_t>(initial_cap > 0 ? initial_cap : 1));
@@ -1242,7 +1668,7 @@ struct TestPtrArray {
     }
 };
 
-struct alignas(16) Mock2dNode {
+struct Mock2dNode {
     uint8_t  raw[0x180]{};
     float    mock_pos[2]{0.0f, 0.0f};
     int32_t  mock_size[2]{0, 0};
@@ -1309,7 +1735,7 @@ void InitMock2dNode(Mock2dNode& n,
     n.raw[0x41] = force_hit;
     *reinterpret_cast<float*>(n.raw + 0x80) = lx;
     *reinterpret_cast<float*>(n.raw + 0x84) = ly;
-    *reinterpret_cast<float*>(n.raw + 0x90) = -123.0f; // sentinel to detect unwanted writes
+    *reinterpret_cast<float*>(n.raw + 0x90) = -123.0f;
     *reinterpret_cast<float*>(n.raw + 0xA4) = -123.0f;
     *reinterpret_cast<float*>(n.raw + 0xC0) = -123.0f;
     *reinterpret_cast<float*>(n.raw + 0xC4) = -123.0f;
@@ -1338,7 +1764,7 @@ void InitMock2dNode(Mock2dNode& n,
 void LinkMockChildren(Mock2dNode& parent, std::initializer_list<Mock2dNode*> kids) {
     parent.child_storage.clear();
     for (Mock2dNode* k : kids) {
-        parent.child_storage.push_back(k->raw);
+        parent.child_storage.push_back(k ? k->raw : nullptr);
     }
     *reinterpret_cast<uint8_t***>(parent.raw + 0xD0) =
         parent.child_storage.empty() ? nullptr : parent.child_storage.data();
@@ -1346,7 +1772,7 @@ void LinkMockChildren(Mock2dNode& parent, std::initializer_list<Mock2dNode*> kid
         static_cast<int32_t>(parent.child_storage.size());
 }
 
-// Independent 3-pass BFS reference matching original CGraphics::Render2dTree + 0x2320030 + 0x22A7330.
+// Independent 3-pass BFS reference matching original CGraphics::Render2dTree.
 struct RefBfsEntry {
     uint8_t* node        = nullptr;
     int32_t  parent_idx  = -1;
@@ -1365,6 +1791,9 @@ uint8_t RefEvalNode(uint8_t* node,
                     const int32_t* parent_clip,
                     float pos_scale[3],
                     int32_t out_clip[4]) noexcept {
+    if (!node) {
+        return 0u;
+    }
     const bool has_children = (node[0x138] != 0u) && (*reinterpret_cast<const int32_t*>(node + 0xDC) != 0);
     const uint8_t is_vis = node[0x154];
     if (is_vis == 0u && !has_children) {
@@ -1577,7 +2006,7 @@ bool TestRender2dTree() noexcept {
     g_mock_2d_vtable[0x158u / 8u] = reinterpret_cast<void*>(&Mock2dNode::MockGetSize);
 
     uint8_t gfx[0x200]{};
-    const int32_t vp[2]    = { 1920, 1080 };
+    const int32_t vp[2]     = { 1920, 1080 };
     const float   gscale[2] = { 1.5f, 1.25f };
     const float   mouse[2]  = { 100.0f, 80.0f };
     std::memcpy(gfx + 0x178, vp, sizeof(vp));
@@ -1592,12 +2021,26 @@ bool TestRender2dTree() noexcept {
     const int32_t rect_init[4]   = { 20, 20, 300, 250 };
     const float   nan_f = std::numeric_limits<float>::quiet_NaN();
 
+    // Case 0: Invisible root leaf with node[0x138] = 1 and ccnt = 0.
+    {
+        Mock2dNode inv_root{};
+        InitMock2dNode(inv_root, 10.0f, 20.0f, 0u, 1u, 1.5f, 0u, 0, nullptr, 0u, 0u, &dummy_owner_a, 1.0f);
+        const float init_pos[2] = { 0.0f, 0.0f };
+        TestPtrArray f_render;
+        f_render.Init(4);
+        uint64_t skips = 0u;
+        Render2dTreeIterative(gfx, init_pos, inv_root.raw, nullptr, &f_render.hdr, nullptr, nullptr,
+                              1.0f, 0u, &TestPtrArray::SlowPush, skips);
+        if (skips != 1u || f_render.hdr.size != 0) return false;
+        if (*reinterpret_cast<const float*>(inv_root.raw + 0x90) != -123.0f) return false;
+    }
+
     struct Scenario {
-        bool           has_init_clip;
-        bool           want_hit;
-        bool           want_overlay;
-        uint8_t        b_gui_flag;
-        float          init_scale;
+        bool    has_init_clip;
+        bool    want_hit;
+        bool    want_overlay;
+        uint8_t b_gui_flag;
+        float   init_scale;
     };
 
     const Scenario scenarios[] = {
@@ -1608,38 +2051,72 @@ bool TestRender2dTree() noexcept {
         { false, false, false, 1u, 1.5f  },
     };
 
+    // 25 nodes total: root has 18 direct children (>12 prefetch path!) + grandchildren.
+    constexpr size_t kNumNodes = 25u;
     for (const Scenario& sc : scenarios) {
-        Mock2dNode fast_nodes[11]{};
-        Mock2dNode ref_nodes[11]{};
+        std::vector<Mock2dNode> fast_nodes(kNumNodes);
+        std::vector<Mock2dNode> ref_nodes(kNumNodes);
 
-        auto setup_tree = [&](Mock2dNode (&nodes)[11]) {
+        auto setup_tree = [&](std::vector<Mock2dNode>& nodes) {
             // 0: root (invisible container with clip_mode=1 and node_scale=1.25f)
             InitMock2dNode(nodes[0], 12.0f, -8.0f, 0u, 1u, 1.25f, 0u, 1, rect_root, 0u, 0u, nullptr, 0.0f);
             // 1: visible child, clip_mode=0 (inherits), anchor_local=1, hit returns 1.0f
             InitMock2dNode(nodes[1], 15.0f, 20.0f, 1u, 1u, 2.0f, 1u, 0, nullptr, 0u, 0u, &dummy_owner_a, 1.0f, 30.0f, 40.0f, 100, 60);
-            // 2: invisible leaf (should be skipped without writing coords!)
+            // 2: invisible leaf with node[0x138]=1 and ccnt=0 (CL 4 skip!)
             InitMock2dNode(nodes[2], 99.0f, 99.0f, 0u, 1u, 0.5f, 0u, 0, nullptr, 0u, 0u, &dummy_owner_a, 1.0f);
-            // 3: invisible leaf with traverse_children=0 even though it has a child pointer
+            // 3: invisible leaf with traverse_children=0 even though raw_ccnt=1
             InitMock2dNode(nodes[3], 50.0f, 50.0f, 0u, 0u, 0.5f, 0u, 0, nullptr, 0u, 0u, nullptr, 0.0f);
             // 4: visible child with clip_mode=1 (intersects parent), hit returns NaN -> MUST HIT!
             InitMock2dNode(nodes[4], -10.0f, 5.0f, 1u, 1u, 0.0f, 0u, 1, rect_tight, 0u, 0u, &dummy_owner_b, nan_f, 10.0f, 20.0f, 80, 40);
             // 5: visible child with bForceHit=1, owner_gui=nullptr (hits only when b_gui_flag==0)
             InitMock2dNode(nodes[5], 3.0f, 4.0f, 1u, 0u, 0.0f, 1u, 2, nullptr, 0u, 1u, nullptr, 0.0f);
-            // 6: visible child with clip_mode=1 rect_miss (mouse*scale = 150, 100 outside [300..400] -> clip reject!)
+            // 6: visible child with clip_mode=1 rect_miss (outside mouse*scale -> clip reject)
             InitMock2dNode(nodes[6], 1.0f, 2.0f, 1u, 0u, 0.0f, 0u, 1, rect_miss, 1u, 0u, &dummy_owner_a, 1.0f);
             // 7: invisible container with tiny node_scale=0.0005f (<=0.001f, must NOT alter scale)
             InitMock2dNode(nodes[7], 7.0f, -3.0f, 0u, 1u, 0.0005f, 0u, 0, nullptr, 0u, 0u, nullptr, 0.0f);
             // 8: grandchild under 1, hit returns 0.0f (miss)
             InitMock2dNode(nodes[8], 4.0f, 6.0f, 1u, 0u, 0.0f, 0u, 0, nullptr, 0u, 0u, &dummy_owner_b, 0.0f, 5.0f, 5.0f, 20, 20);
-            // 9: grandchild under 7, hit returns -0.25f (hit), clip_mode=2 (no clip)
+            // 9: grandchild under 7, hit returns -0.25f (hit), clip_mode=2
             InitMock2dNode(nodes[9], 8.0f, 9.0f, 1u, 0u, 0.0f, 1u, 2, nullptr, 0u, 0u, &dummy_owner_a, -0.25f, 12.0f, 14.0f, 50, 30);
             // 10: unreachable child under node 3 (traverse_children=0)
             InitMock2dNode(nodes[10], 1.0f, 1.0f, 1u, 0u, 0.0f, 0u, 0, nullptr, 0u, 0u, &dummy_owner_a, 1.0f);
 
-            LinkMockChildren(nodes[0], { &nodes[1], &nodes[2], &nodes[3], &nodes[4], &nodes[5], &nodes[6], &nodes[7] });
+            // 11..20: 10 additional direct children under root (total 18 children > 12 prefetch!)
+            // Mix invisible leaves (with [0x138]=1, ccnt=0), visible leaves, and an invisible container.
+            for (size_t k = 11u; k <= 20u; ++k) {
+                const bool vis = ((k % 3u) == 0u);
+                const float lx = static_cast<float>(k) * 1.5f;
+                const float ly = -static_cast<float>(k) * 0.75f;
+                InitMock2dNode(nodes[k], lx, ly, vis ? 1u : 0u, 1u,
+                               (k == 19u) ? 0.75f : 0.0f,
+                               static_cast<uint8_t>(k & 1u),
+                               static_cast<int32_t>(k % 3u),
+                               rect_tight, 0u, 0u,
+                               vis ? &dummy_owner_b : nullptr,
+                               ((k & 1u) != 0u) ? 2.0f : 0.0f,
+                               5.0f, 6.0f, 40, 30);
+            }
+            // 21..24: 4 grandchildren under node 19 (exercises descent head prefetch of 4 children)
+            for (size_t k = 21u; k <= 24u; ++k) {
+                const bool vis = (k != 22u);
+                InitMock2dNode(nodes[k], static_cast<float>(k), -2.0f, vis ? 1u : 0u, 1u,
+                               0.0f, 0u, 0, nullptr, 0u, 0u,
+                               vis ? &dummy_owner_a : nullptr,
+                               (k == 23u) ? nan_f : 0.0f,
+                               8.0f, 9.0f, 30, 20);
+            }
+
+            // Root gets 18 children (including 1 nullptr slot to exercise null-child handling).
+            LinkMockChildren(nodes[0], {
+                &nodes[1], &nodes[2], &nodes[3], &nodes[4], &nodes[5], &nodes[6], &nodes[7],
+                nullptr,
+                &nodes[11], &nodes[12], &nodes[13], &nodes[14], &nodes[15], &nodes[16],
+                &nodes[17], &nodes[18], &nodes[19], &nodes[20]
+            });
             LinkMockChildren(nodes[1], { &nodes[8] });
             LinkMockChildren(nodes[3], { &nodes[10] });
             LinkMockChildren(nodes[7], { &nodes[9] });
+            LinkMockChildren(nodes[19], { &nodes[21], &nodes[22], &nodes[23], &nodes[24] });
         };
 
         setup_tree(fast_nodes);
@@ -1649,7 +2126,7 @@ bool TestRender2dTree() noexcept {
         const int32_t* const iclip = sc.has_init_clip ? rect_init : nullptr;
 
         TestPtrArray f_render, f_hit, f_overlay;
-        f_render.Init(2); // Force slow_push growth path too!
+        f_render.Init(2); // Force slow_push growth path too.
         f_hit.Init(1);
         f_overlay.Init(1);
 
@@ -1671,16 +2148,16 @@ bool TestRender2dTree() noexcept {
             sc.want_overlay ? &r_overlay : nullptr,
             sc.init_scale, sc.b_gui_flag);
 
-        // Verify invisible leaf skips counted (>= 2: nodes[2] and nodes[3]).
-        if (leaf_skips != 2u) {
+        // Skipped invisible leaves: nodes 2, 3, 11, 13, 14, 16, 17, 20, 22 = 9 leaves.
+        if (leaf_skips != 9u) {
             return false;
         }
 
         auto check_array = [&](const TestPtrArray& fa, const std::vector<void*>& ra) -> bool {
             if (static_cast<size_t>(fa.hdr.size) != ra.size()) return false;
             for (size_t i = 0u; i < ra.size(); ++i) {
-                const ptrdiff_t f_idx = reinterpret_cast<Mock2dNode*>(fa.hdr.data[i]) - fast_nodes;
-                const ptrdiff_t r_idx = reinterpret_cast<Mock2dNode*>(ra[i]) - ref_nodes;
+                const ptrdiff_t f_idx = reinterpret_cast<Mock2dNode*>(fa.hdr.data[i]) - fast_nodes.data();
+                const ptrdiff_t r_idx = reinterpret_cast<Mock2dNode*>(ra[i]) - ref_nodes.data();
                 if (f_idx != r_idx) return false;
             }
             return true;
@@ -1690,8 +2167,8 @@ bool TestRender2dTree() noexcept {
         if (sc.want_hit && !check_array(f_hit, r_hit)) return false;
         if (sc.want_overlay && !check_array(f_overlay, r_overlay)) return false;
 
-        // Verify bit-exact field parity across EVERY node (including untouched invisible leaves!).
-        for (int i = 0; i < 11; ++i) {
+        // Verify bit-exact field parity across EVERY node (including untouched invisible leaves).
+        for (size_t i = 0u; i < kNumNodes; ++i) {
             if (std::memcmp(fast_nodes[i].raw + 0x90, ref_nodes[i].raw + 0x90, 4u) != 0) return false;
             if (std::memcmp(fast_nodes[i].raw + 0xA4, ref_nodes[i].raw + 0xA4, 4u) != 0) return false;
             if (std::memcmp(fast_nodes[i].raw + 0xC0, ref_nodes[i].raw + 0xC0, 12u) != 0) return false;
@@ -1702,160 +2179,6 @@ bool TestRender2dTree() noexcept {
                 if (std::memcmp(&fast_nodes[i].last_hit_x, &ref_nodes[i].last_hit_x, 4u) != 0) return false;
                 if (std::memcmp(&fast_nodes[i].last_hit_y, &ref_nodes[i].last_hit_y, 4u) != 0) return false;
             }
-        }
-    }
-
-    return true;
-}
-
-bool TestEntityQuadTree() noexcept {
-    // 4-level quadtree: 1 + 4 + 16 + 64 = 85 nodes (stride 0x30 = 48B)
-    constexpr uint32_t kMaxDepth  = 4u;
-    constexpr int32_t  kNodeCount = 1 + 4 + 16 + 64;
-    std::vector<uint8_t> node_buf(static_cast<size_t>(kNodeCount) * 0x30u, 0u);
-
-    // Populate AABBs and mixed empty / non-empty entity counts.
-    for (int32_t i = 0; i < kNodeCount; ++i) {
-        uint8_t* const nd = node_buf.data() + static_cast<size_t>(i) * 0x30u;
-        float* const aabb = reinterpret_cast<float*>(nd);
-        // Spread nodes across X in [-100, 100], Y in [0, 10], Z in [-50, 50]
-        const float x0 = -100.0f + static_cast<float>((i * 17) % 180);
-        aabb[0] = x0;
-        aabb[1] = 0.0f;
-        aabb[2] = -20.0f + static_cast<float>((i * 11) % 40);
-        aabb[3] = x0 + 15.0f;
-        aabb[4] = 10.0f;
-        aabb[5] = aabb[2] + 15.0f;
-
-        // Leave most leaves empty so 4-way empty skip triggers heavily.
-        int32_t ent_cnt = 0;
-        if (i == 0 || i == 2 || i == 7 || i == 21 || i == 24 || i == 37 || i == 60 || i == 84) {
-            ent_cnt = (i % 5) + 1;
-        }
-        *reinterpret_cast<int32_t*>(nd + 0x24) = ent_cnt;
-    }
-
-    alignas(16) uint8_t tree[0x20]{};
-    *reinterpret_cast<uint32_t*>(tree + 0x00) = kMaxDepth;
-    *reinterpret_cast<uint8_t**>(tree + 0x10) = node_buf.data();
-
-    // Camera A: normal frustum (root passes, some subtrees culled)
-    alignas(16) uint8_t cam_normal[0x200]{};
-    {
-        float* const p = reinterpret_cast<float*>(cam_normal + 0x1B8);
-        // Plane 0: +x - 40 > 0 culls x0 > 40
-        p[0] = 1.0f;  p[1] = 0.0f;  p[2] = 0.0f;  p[3] = -40.0f;
-        // Plane 1: -x - 60 > 0 culls x1 < -60
-        p[4] = -1.0f; p[5] = 0.0f;  p[6] = 0.0f;  p[7] = -60.0f;
-        // Plane 2: +z - 25 > 0 culls z0 > 25
-        p[8] = 0.0f;  p[9] = 0.0f;  p[10] = 1.0f; p[11] = -25.0f;
-        // Plane 3: -y - 100 > 0 never culls
-        p[12] = 0.0f; p[13] = -1.0f; p[14] = 0.0f; p[15] = -100.0f;
-    }
-
-    // Camera B: root fails frustum (d = +500 always culls) -> depth==0 MUST still get vis=1!
-    alignas(16) uint8_t cam_cull_all[0x200]{};
-    {
-        float* const p = reinterpret_cast<float*>(cam_cull_all + 0x1B8);
-        p[0] = 1.0f; p[1] = 0.0f; p[2] = 0.0f; p[3] = 500.0f;
-        p[4] = 0.0f; p[5] = 0.0f; p[6] = 0.0f; p[7] = 0.0f;
-        p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f;
-        p[12] = 0.0f; p[13] = 0.0f; p[14] = 0.0f; p[15] = 0.0f;
-    }
-
-    struct Visit { int32_t idx; uint8_t vis; };
-
-    auto run_ref = [&](int32_t idx, int32_t depth, uint8_t pvis, const uint8_t* cam,
-                       std::vector<Visit>& out, auto& self_ref) -> void {
-        const uint8_t* const nd = node_buf.data() + static_cast<size_t>(idx) * 0x30u;
-        uint8_t vis = 0u;
-        if (pvis != 0u) {
-            if (cam == nullptr || QuadTreeFrustumTest(reinterpret_cast<const float*>(nd), cam)) {
-                vis = 1u;
-            } else {
-                vis = (depth == 0) ? 1u : 0u;
-            }
-        } else {
-            vis = (depth == 0) ? 1u : 0u;
-        }
-        if (*reinterpret_cast<const int32_t*>(nd + 0x24) > 0) {
-            out.push_back({ idx, vis });
-        }
-        if (static_cast<uint32_t>(depth + 1) < kMaxDepth) {
-            const int32_t c0 = idx * 4 + 1;
-            for (int32_t ci = 0; ci < 4; ++ci) {
-                self_ref(c0 + ci, depth + 1, vis, cam, out, self_ref);
-            }
-        }
-    };
-
-    struct QtCase {
-        int32_t        start_idx;
-        int32_t        start_depth;
-        uint8_t        parent_vis;
-        const uint8_t* cam;
-    };
-
-    const QtCase cases[] = {
-        { 0, 0, 1u, cam_normal   },
-        { 0, 0, 1u, cam_cull_all },
-        { 0, 0, 0u, cam_normal   },
-        { 0, 0, 1u, nullptr      },
-        { 0, 0, 0u, nullptr      },
-        { 2, 1, 1u, cam_normal   },
-        { 2, 1, 0u, nullptr      },
-    };
-
-    for (const QtCase& tc : cases) {
-        std::vector<Visit> ref_visits;
-        run_ref(tc.start_idx, tc.start_depth, tc.parent_vis, tc.cam, ref_visits, run_ref);
-
-        std::vector<Visit> fast_visits;
-        uint64_t empty_skips = 0u;
-
-        auto run_fast = [&](int32_t s_idx, int32_t s_depth, uint8_t s_pvis, auto& self_fast) -> void {
-            WalkEntityQuadTreeIterative(
-                s_idx, s_depth, tree, s_pvis, tc.cam,
-                [&](int32_t idx, int32_t fake_depth, uint8_t vis) noexcept {
-                    // Simulate exact g_orig single-node vis calculation with fake_depth = max_depth - 1!
-                    const uint8_t* const nd = node_buf.data() + static_cast<size_t>(idx) * 0x30u;
-                    uint8_t orig_vis = 0u;
-                    if (vis != 0u) {
-                        if (tc.cam == nullptr || QuadTreeFrustumTest(reinterpret_cast<const float*>(nd), tc.cam)) {
-                            orig_vis = 1u;
-                        } else {
-                            orig_vis = (fake_depth == 0) ? 1u : 0u;
-                        }
-                    } else {
-                        orig_vis = (fake_depth == 0) ? 1u : 0u;
-                    }
-                    fast_visits.push_back({ idx, orig_vis });
-                },
-                [&](int32_t idx, int32_t orig_depth, uint8_t pvis) noexcept {
-                    // Simulate exact g_orig root fallback: updates root with vis=1, recurses into 4 children via detour!
-                    (void)pvis;
-                    fast_visits.push_back({ idx, 1u });
-                    if (static_cast<uint32_t>(orig_depth + 1) < kMaxDepth) {
-                        const int32_t c0 = idx * 4 + 1;
-                        for (int32_t ci = 0; ci < 4; ++ci) {
-                            self_fast(c0 + ci, orig_depth + 1, 1u, self_fast);
-                        }
-                    }
-                },
-                empty_skips);
-        };
-
-        run_fast(tc.start_idx, tc.start_depth, tc.parent_vis, run_fast);
-
-        if (fast_visits.size() != ref_visits.size()) return false;
-        for (size_t i = 0u; i < ref_visits.size(); ++i) {
-            if (fast_visits[i].idx != ref_visits[i].idx ||
-                fast_visits[i].vis != ref_visits[i].vis) {
-                return false;
-            }
-        }
-        if (tc.start_depth == 0 && empty_skips < 60u) {
-            return false;
         }
     }
 
@@ -1879,7 +2202,6 @@ bool TestDecisionCatBucketIndex() noexcept {
     std::vector<uint8_t*>     dec_ptrs(static_cast<size_t>(kNumDecs));
 
     for (int32_t i = 0; i < kNumDecs; ++i) {
-        // Leave categories 50..59 empty, include cat==0 entries, duplicates, and late-matching entries.
         uintptr_t cat = 0u;
         if (i % 37 != 0) {
             cat = reinterpret_cast<uintptr_t>(&fake_cats[i % 50]);
@@ -1892,17 +2214,17 @@ bool TestDecisionCatBucketIndex() noexcept {
 
     DecisionCatBucketIndex idx_tbl;
     uint8_t fake_mgr = 0u;
-    const uint32_t sess = g_session_epoch.load(std::memory_order_acquire);
-    idx_tbl.Build(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, sess);
+    const uint32_t dec_ep1 = 7u;
+    const uint32_t sess1   = g_session_epoch.load(std::memory_order_acquire);
 
-    if (!idx_tbl.Matches(&fake_mgr, dec_ptrs.data(), kNumDecs, sess)) return false;
-    if (idx_tbl.Matches(&fake_mgr, dec_ptrs.data(), kNumDecs - 1, sess)) return false;
+    // First call must build; second identical call must be a persistent cache hit.
+    if (!idx_tbl.EnsureBuilt(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, dec_ep1, sess1)) return false;
+    if (idx_tbl.EnsureBuilt(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, dec_ep1, sess1)) return false;
 
     // Query all 60 categories plus nullptr (0).
     for (int32_t c = -1; c < kNumCats; ++c) {
         const uintptr_t want = (c < 0) ? 0u : reinterpret_cast<uintptr_t>(&fake_cats[c]);
 
-        // Linear reference scan
         std::vector<int32_t> ref_checked;
         int32_t ref_hit = -1;
         for (int32_t i = 0; i < kNumDecs; ++i) {
@@ -1915,7 +2237,6 @@ bool TestDecisionCatBucketIndex() noexcept {
             }
         }
 
-        // Bucket index query
         std::vector<int32_t> fast_checked;
         int32_t fast_hit = -1;
         int32_t cur = idx_tbl.FindHead(want);
@@ -1935,10 +2256,202 @@ bool TestDecisionCatBucketIndex() noexcept {
         }
     }
 
-    // Verify epoch reset invalidates cache cleanly.
+    // Bumping dec_mgr_epoch must immediately trigger a rebuild, then cache again.
+    const uint32_t dec_ep2 = dec_ep1 + 1u;
+    if (!idx_tbl.EnsureBuilt(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, dec_ep2, sess1)) return false;
+    if (idx_tbl.EnsureBuilt(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, dec_ep2, sess1)) return false;
+
+    // Changing first or last pointer in-place must also trigger a rebuild.
+    std::swap(dec_ptrs[0], dec_ptrs[1]);
+    if (!idx_tbl.EnsureBuilt(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, dec_ep2, sess1)) return false;
+    if (idx_tbl.EnsureBuilt(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, dec_ep2, sess1)) return false;
+
+    // Session reset must invalidate cache cleanly.
     OnRenderAccelSessionReset();
     const uint32_t sess2 = g_session_epoch.load(std::memory_order_acquire);
-    if (idx_tbl.Matches(&fake_mgr, dec_ptrs.data(), kNumDecs, sess2)) return false;
+    if (!idx_tbl.EnsureBuilt(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, dec_ep2, sess2)) return false;
+    return true;
+}
+
+bool TestLocFindByHash() noexcept {
+    // Build a synthetic string pool and sorted LocHashEntry array with:
+    // - hash64 == 0 and UINT64_MAX edge keys
+    // - 2x and 3x duplicate hash64 keys (must return FIRST entry's offset!)
+    // - deliberate Fibonacci hash collisions (same top bucket index)
+    std::vector<char> str_pool(65536u, 'x');
+    for (size_t i = 0u; i < str_pool.size(); ++i) {
+        str_pool[i] = static_cast<char>('A' + (i % 26u));
+    }
+
+    std::vector<LocHashEntry> entries;
+    entries.reserve(1200u);
+
+    // Edge keys + duplicates.
+    entries.push_back({ 0ULL, 10, 0 });
+    entries.push_back({ 0ULL, 20, 0 });
+    entries.push_back({ 0x123456789ABCDEF0ULL, 100, 0 });
+    entries.push_back({ 0x123456789ABCDEF0ULL, 200, 0 });
+    entries.push_back({ 0x123456789ABCDEF0ULL, 300, 0 });
+    entries.push_back({ UINT64_MAX, 500, 0 });
+    entries.push_back({ UINT64_MAX, 600, 0 });
+
+    // Generate 1000 pseudo-random hashes.
+    uint64_t rng = 0x5A17C0FFEE123456ULL;
+    for (int32_t i = 0; i < 1000; ++i) {
+        rng ^= rng >> 12u;
+        rng ^= rng << 25u;
+        rng ^= rng >> 27u;
+        const uint64_t h = rng * 0x2545F4914F6CDD1DULL;
+        const int32_t off = 1000 + i * 17;
+        entries.push_back({ h, off, 0 });
+    }
+
+    // Generate 16 keys that deliberately hash to the EXACT SAME bucket for cap=4096 (shift=52):
+    // Multiplicative inverse of 0x9E3779B97F4A7C15 mod 2^64 is 0xF1DE83E19937733D.
+    constexpr uint64_t kFibInv = 0xF1DE83E19937733DULL;
+    const uint64_t target_bucket = 0x555ULL << 52u;
+    std::vector<uint64_t> colliding_keys;
+    for (uint64_t k = 0u; k < 16u; ++k) {
+        const uint64_t desired_prod = target_bucket | (k * 0x10001ULL + 7ULL);
+        const uint64_t h = desired_prod * kFibInv;
+        colliding_keys.push_back(h);
+        if (k < 12u) {
+            entries.push_back({ h, 20000 + static_cast<int32_t>(k) * 31, 0 });
+        }
+    }
+
+    // Sort stably by ascending unsigned hash64 (matching HOI4's sorted table).
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const LocHashEntry& a, const LocHashEntry& b) noexcept {
+                         return a.hash64 < b.hash64;
+                     });
+
+    // Mock CLocalisation manager (+0x20 -> char* buf) and CLocalisationLanguage (+0x20 data, +0x2C count).
+    uint8_t loc_mgr[0x40]{};
+    *reinterpret_cast<const char**>(loc_mgr + 0x20) = str_pool.data();
+    const uint8_t* loc_mgr_ptr = loc_mgr;
+
+    uint8_t lang_obj[0x40]{};
+    *reinterpret_cast<const LocHashEntry**>(lang_obj + 0x20) = entries.data();
+    *reinterpret_cast<int32_t*>(lang_obj + 0x2C)             = static_cast<int32_t>(entries.size());
+
+    // Independent std::lower_bound reference matching 0x02422880 exactly.
+    auto ref_find = [&](const uint8_t* obj, uint64_t h) noexcept -> const char* {
+        const int32_t cnt = *reinterpret_cast<const int32_t*>(obj + 0x2C);
+        if (cnt <= 0) return nullptr;
+        const LocHashEntry* const beg = *reinterpret_cast<const LocHashEntry* const*>(obj + 0x20);
+        const LocHashEntry* const end = beg + cnt;
+        const LocHashEntry* const it = std::lower_bound(
+            beg, end, h, [](const LocHashEntry& e, uint64_t val) noexcept {
+                return e.hash64 < val;
+            });
+        if (it == end || it->hash64 != h) return nullptr;
+        return str_pool.data() + static_cast<ptrdiff_t>(it->off);
+    };
+
+    LocHashTableCache cache;
+    std::atomic<uint32_t> mutating{0u};
+    std::atomic<uint32_t> epoch{1u};
+    const uint32_t sess = 1u;
+
+    // Verify every present key (including duplicates -> must match FIRST entry).
+    for (const LocHashEntry& e : entries) {
+        bool handled = false;
+        const char* const fast = LocFindByHashFast(
+            lang_obj, e.hash64, cache, &loc_mgr_ptr, 0x20u, mutating, epoch, sess, ref_find, handled, 1u);
+        const char* const ref = ref_find(lang_obj, e.hash64);
+        if (!handled || fast != ref) {
+            return false;
+        }
+    }
+
+    // Verify misses, including colliding-bucket misses (colliding_keys[12..15]).
+    for (size_t k = 12u; k < colliding_keys.size(); ++k) {
+        bool handled = false;
+        const char* const fast = LocFindByHashFast(
+            lang_obj, colliding_keys[k], cache, &loc_mgr_ptr, 0x20u, mutating, epoch, sess, ref_find, handled, 1u);
+        const char* const ref = ref_find(lang_obj, colliding_keys[k]);
+        if (!handled || fast != nullptr || ref != nullptr) {
+            return false;
+        }
+    }
+    for (uint64_t m = 1u; m <= 200u; ++m) {
+        const uint64_t miss_h = m * 0x100000001B3ULL + 3ULL;
+        bool handled = false;
+        const char* const fast = LocFindByHashFast(
+            lang_obj, miss_h, cache, &loc_mgr_ptr, 0x20u, mutating, epoch, sess, ref_find, handled, 1u);
+        const char* const ref = ref_find(lang_obj, miss_h);
+        if (!handled || fast != ref) {
+            return false;
+        }
+    }
+
+    // Verify mutation guard causes immediate fallback (handled == false).
+    mutating.store(1u, std::memory_order_release);
+    {
+        bool handled = true;
+        const char* const fast = LocFindByHashFast(
+            lang_obj, 0x123456789ABCDEF0ULL, cache, &loc_mgr_ptr, 0x20u, mutating, epoch, sess, ref_find, handled, 1u);
+        if (handled || fast != str_pool.data() + 100) {
+            return false;
+        }
+    }
+
+    // Mutate an entry's offset in-place and bump epoch (simulating mutator2 overwrite).
+    for (LocHashEntry& e : entries) {
+        if (e.hash64 == 0x123456789ABCDEF0ULL) {
+            e.off = 4444;
+            break;
+        }
+    }
+    epoch.fetch_add(1u, std::memory_order_release);
+    mutating.store(0u, std::memory_order_release);
+
+    {
+        bool handled = false;
+        const char* const fast = LocFindByHashFast(
+            lang_obj, 0x123456789ABCDEF0ULL, cache, &loc_mgr_ptr, 0x20u, mutating, epoch, sess, ref_find, handled, 1u);
+        if (!handled || fast != str_pool.data() + 4444) {
+            return false;
+        }
+    }
+
+    // Verify empty table returns nullptr cleanly.
+    uint8_t empty_lang[0x40]{};
+    {
+        bool handled = false;
+        const char* const fast = LocFindByHashFast(
+            empty_lang, 0ULL, cache, &loc_mgr_ptr, 0x20u, mutating, epoch, sess, ref_find, handled, 1u);
+        if (!handled || fast != nullptr) {
+            return false;
+        }
+    }
+
+    // Verify stabilization threshold prevents transient startup churn from retiring snapshots.
+    {
+        LocHashTableCache startup_cache;
+        std::atomic<uint32_t> s_mut{0u};
+        std::atomic<uint32_t> s_ep{1u};
+        for (uint32_t step = 0u; step < 50u; ++step) {
+            s_ep.fetch_add(1u, std::memory_order_acq_rel);
+            bool handled = true;
+            const char* const r = LocFindByHashFast(
+                lang_obj, 0x123456789ABCDEF0ULL, startup_cache, &loc_mgr_ptr, 0x20u, s_mut, s_ep, 0u, ref_find, handled, 64u);
+            if (handled || r != str_pool.data() + 4444) {
+                return false;
+            }
+        }
+        bool built_hit = false;
+        for (uint32_t k = 0u; k < 66u; ++k) {
+            bool handled = false;
+            const char* const r = LocFindByHashFast(
+                lang_obj, 0x123456789ABCDEF0ULL, startup_cache, &loc_mgr_ptr, 0x20u, s_mut, s_ep, 0u, ref_find, handled, 64u);
+            if (r != str_pool.data() + 4444) return false;
+            if (handled) built_hit = true;
+        }
+        if (!built_hit) return false;
+    }
+
     return true;
 }
 
@@ -1960,7 +2473,6 @@ bool TestGatherOverlayGuiObjs() noexcept {
             if ((i % 7) == 0) {
                 *reinterpret_cast<uint8_t**>(nodes[static_cast<size_t>(i)].raw + 0x148) = nullptr;
             } else {
-                // Sweep all flag combinations across f74 and f75
                 gui_objs[static_cast<size_t>(i)].raw[0x74] = static_cast<uint8_t>((i * 3) & 0xFF);
                 gui_objs[static_cast<size_t>(i)].raw[0x75] = static_cast<uint8_t>((i * 5) & 0xFF);
                 *reinterpret_cast<uint8_t**>(nodes[static_cast<size_t>(i)].raw + 0x148) =
@@ -2018,20 +2530,8 @@ void InstallRenderAccelHooks(uintptr_t base,
             hooks_failed);
     }
 
-    // 2. CEntityQuadTree::Update lightweight iterative frustum walker
-    if (ValidateEntityQuadTree(base, sigs)) {
-        InstallOneInlineHook(
-            base,
-            "CEntityQuadTree::Update",
-            sigs.rva_entity_quadtree_upd,
-            sigs.near_entity_quadtree_upd,
-            reinterpret_cast<void*>(&DetourEntityQuadTreeUpdate),
-            reinterpret_cast<void**>(&g_orig_entity_quadtree_upd),
-            hooks_installed,
-            hooks_failed);
-    }
-
-    // 3. Decision category alert per-frame open-addressed bucket index
+    // 2. Decision category alert persistent epoch-invalidated bucket index
+    g_dec_mgr_invalidators_ok = false;
     if (ExtractDecisionAlertHelpers(base, sigs)) {
         const bool ok_list = InstallOneInlineHook(
             base,
@@ -2043,13 +2543,86 @@ void InstallRenderAccelHooks(uintptr_t base,
             hooks_installed,
             hooks_failed);
         if (ok_list) {
-            InstallOneInlineHook(
+            const bool ok_alert = InstallOneInlineHook(
                 base,
                 "DecisionCatAlertUpdate",
                 sigs.rva_decision_cat_alert_upd,
                 sigs.near_decision_cat_alert_upd,
                 reinterpret_cast<void*>(&DetourDecisionCatAlertUpdate),
                 reinterpret_cast<void**>(&g_orig_decision_cat_alert_upd),
+                hooks_installed,
+                hooks_failed);
+            if (ok_alert &&
+                sigs.rva_dec_mgr_rebuild && sigs.rva_dec_mgr_clear && sigs.rva_dec_mgr_dtor) {
+                const bool ok_reb = InstallOneInlineHook(
+                    base,
+                    "CDecisionManager::RebuildAvailableDecisions",
+                    sigs.rva_dec_mgr_rebuild,
+                    sigs.near_dec_mgr_rebuild,
+                    reinterpret_cast<void*>(&DetourDecMgrRebuild),
+                    reinterpret_cast<void**>(&g_orig_dec_mgr_rebuild),
+                    hooks_installed,
+                    hooks_failed);
+                const bool ok_clr = InstallOneInlineHook(
+                    base,
+                    "CDecisionManager::Clear",
+                    sigs.rva_dec_mgr_clear,
+                    sigs.near_dec_mgr_clear,
+                    reinterpret_cast<void*>(&DetourDecMgrClear),
+                    reinterpret_cast<void**>(&g_orig_dec_mgr_clear),
+                    hooks_installed,
+                    hooks_failed);
+                const bool ok_dtor = InstallOneInlineHook(
+                    base,
+                    "CDecisionManager::Dtor",
+                    sigs.rva_dec_mgr_dtor,
+                    sigs.near_dec_mgr_dtor,
+                    reinterpret_cast<void*>(&DetourDecMgrDtor),
+                    reinterpret_cast<void**>(&g_orig_dec_mgr_dtor),
+                    hooks_installed,
+                    hooks_failed);
+                g_dec_mgr_invalidators_ok = (ok_reb && ok_clr && ok_dtor);
+            }
+        }
+    }
+
+    // 3. CLocalisation::FindByHash wait-free O(1) flat hash table
+    if (ValidateAndBindLocFindByHash(base, sigs)) {
+        const bool ok_m1 = InstallOneInlineHook(
+            base,
+            "CLocalisation::Mutator1",
+            sigs.rva_loc_mutator1,
+            sigs.near_loc_mutator1,
+            reinterpret_cast<void*>(&DetourLocMutator1),
+            reinterpret_cast<void**>(&g_orig_loc_mutator1),
+            hooks_installed,
+            hooks_failed);
+        const bool ok_m2 = InstallOneInlineHook(
+            base,
+            "CLocalisation::Mutator2",
+            sigs.rva_loc_mutator2,
+            sigs.near_loc_mutator2,
+            reinterpret_cast<void*>(&DetourLocMutator2),
+            reinterpret_cast<void**>(&g_orig_loc_mutator2),
+            hooks_installed,
+            hooks_failed);
+        const bool ok_m3 = InstallOneInlineHook(
+            base,
+            "CLocalisation::Mutator3",
+            sigs.rva_loc_mutator3,
+            sigs.near_loc_mutator3,
+            reinterpret_cast<void*>(&DetourLocMutator3),
+            reinterpret_cast<void**>(&g_orig_loc_mutator3),
+            hooks_installed,
+            hooks_failed);
+        if (ok_m1 && ok_m2 && ok_m3) {
+            InstallOneInlineHook(
+                base,
+                "HOI4_LocFindByHash",
+                sigs.rva_loc_find_by_hash,
+                sigs.near_loc_find_by_hash,
+                reinterpret_cast<void*>(&DetourLocFindByHash),
+                reinterpret_cast<void**>(&g_orig_loc_find_by_hash),
                 hooks_installed,
                 hooks_failed);
         }
@@ -2071,6 +2644,7 @@ void InstallRenderAccelHooks(uintptr_t base,
 
 void OnRenderAccelSessionReset() noexcept {
     g_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_dec_mgr_epoch.fetch_add(1u, std::memory_order_acq_rel);
     t_dec_cat_index.Reset();
 }
 
@@ -2081,17 +2655,16 @@ void GetRenderAccelStats(RenderAccelStats& out) noexcept {
     for (uint32_t i = 0u; i < kStatShards; ++i) {
         out.render2d_calls      += g_stat_shards[i].render2d_calls.load(std::memory_order_relaxed);
         out.render2d_leaf_skips += g_stat_shards[i].render2d_leaf_skips.load(std::memory_order_relaxed);
-        out.quadtree_calls      += g_stat_shards[i].quadtree_calls.load(std::memory_order_relaxed);
-        out.quadtree_empty_skip += g_stat_shards[i].quadtree_empty_skip.load(std::memory_order_relaxed);
         out.dec_cat_bucket_hits += g_stat_shards[i].dec_cat_bucket_hits.load(std::memory_order_relaxed);
         out.overlay_gather_hits += g_stat_shards[i].overlay_gather_hits.load(std::memory_order_relaxed);
+        out.loc_hash_hits       += g_stat_shards[i].loc_hash_hits.load(std::memory_order_relaxed);
     }
 }
 
 bool RunRenderAccelUnitTests() noexcept {
     if (!TestRender2dTree())           return false;
-    if (!TestEntityQuadTree())         return false;
     if (!TestDecisionCatBucketIndex()) return false;
+    if (!TestLocFindByHash())          return false;
     if (!TestGatherOverlayGuiObjs())   return false;
     return true;
 }

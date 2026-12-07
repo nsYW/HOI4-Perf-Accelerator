@@ -16,13 +16,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 38u;
-constexpr uint32_t kRvaSlotCount = 455u;
+constexpr uint32_t kCacheVersion = 39u;
+constexpr uint32_t kRvaSlotCount = 462u;
 constexpr uint32_t kOffSlotCount = 24u;
 constexpr uint32_t kExtraBytes   = 320u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v38_20261207";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v39_20261207";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4690,6 +4690,13 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_decision_cat_list_upd);
     rvas.push_back(s.rva_decision_cat_alert_upd);
     rvas.push_back(s.rva_gather_overlay_gui);
+    rvas.push_back(s.rva_dec_mgr_rebuild);
+    rvas.push_back(s.rva_dec_mgr_clear);
+    rvas.push_back(s.rva_dec_mgr_dtor);
+    rvas.push_back(s.rva_loc_find_by_hash);
+    rvas.push_back(s.rva_loc_mutator1);
+    rvas.push_back(s.rva_loc_mutator2);
+    rvas.push_back(s.rva_loc_mutator3);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4958,6 +4965,13 @@ void PackToVectors(const ResolvedSigs& s,
     extra[261] = s.near_decision_cat_list_upd;
     extra[262] = s.near_decision_cat_alert_upd;
     extra[263] = s.near_gather_overlay_gui;
+    extra[264] = s.near_dec_mgr_rebuild;
+    extra[265] = s.near_dec_mgr_clear;
+    extra[266] = s.near_dec_mgr_dtor;
+    extra[267] = s.near_loc_find_by_hash;
+    extra[268] = s.near_loc_mutator1;
+    extra[269] = s.near_loc_mutator2;
+    extra[270] = s.near_loc_mutator3;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5397,6 +5411,13 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_decision_cat_list_upd   = rvas[452];
     s.rva_decision_cat_alert_upd  = rvas[453];
     s.rva_gather_overlay_gui      = rvas[454];
+    s.rva_dec_mgr_rebuild         = rvas[455];
+    s.rva_dec_mgr_clear           = rvas[456];
+    s.rva_dec_mgr_dtor            = rvas[457];
+    s.rva_loc_find_by_hash        = rvas[458];
+    s.rva_loc_mutator1            = rvas[459];
+    s.rva_loc_mutator2            = rvas[460];
+    s.rva_loc_mutator3            = rvas[461];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5664,6 +5685,13 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_decision_cat_list_upd  = extra[261];
     s.near_decision_cat_alert_upd = extra[262];
     s.near_gather_overlay_gui     = extra[263];
+    s.near_dec_mgr_rebuild        = extra[264];
+    s.near_dec_mgr_clear          = extra[265];
+    s.near_dec_mgr_dtor           = extra[266];
+    s.near_loc_find_by_hash       = extra[267];
+    s.near_loc_mutator1           = extra[268];
+    s.near_loc_mutator2           = extra[269];
+    s.near_loc_mutator3           = extra[270];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -8047,6 +8075,78 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             if (gog_hits == 1u) {
                 out.rva_gather_overlay_gui = gog_rva;
             }
+
+            // Decision manager lifecycle (Rebuild / Clear / Dtor)
+            static constexpr uint8_t kPatDecMgrRebuild[] = {
+                0x48, 0x8B, 0xD8, 0x80, 0x78, 0x38, 0x00, 0x74, 0x72,
+                0x48, 0x8B, 0x96, 0xC8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xC8, 0x48, 0x83, 0xC2, 0x08
+            };
+            out.rva_dec_mgr_rebuild = find_unique_pat_fn(kPatDecMgrRebuild, sizeof(kPatDecMgrRebuild));
+
+            static constexpr uint8_t kPatDecMgrClear[] = {
+                0x41, 0x8B, 0xF4, 0x44, 0x39, 0x63, 0x2C, 0x7E, 0x56,
+                0x4C, 0x89, 0x7C, 0x24, 0x50, 0x45, 0x8B, 0xF4,
+                0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x48, 0x8B, 0x43, 0x20, 0x4D, 0x8B, 0x3C, 0x06, 0x4D, 0x85, 0xFF, 0x74, 0x29,
+                0x49, 0x8B, 0x07, 0x33, 0xD2, 0x49, 0x8B, 0xCF, 0xFF, 0x10
+            };
+            out.rva_dec_mgr_clear = find_unique_pat_fn(kPatDecMgrClear, sizeof(kPatDecMgrClear));
+
+            static constexpr uint8_t kPatDecMgrDtor[] = {
+                0x48, 0x89, 0x83, 0xB0, 0x00, 0x00, 0x00,
+                0x48, 0x89, 0x83, 0x98, 0x00, 0x00, 0x00,
+                0x48, 0x8B, 0x93, 0x80, 0x00, 0x00, 0x00,
+                0x33, 0xED, 0x48, 0x85, 0xD2, 0x74, 0x20,
+                0x89, 0xAB, 0x8C, 0x00, 0x00, 0x00,
+                0x48, 0x8B, 0x8B, 0x90, 0x00, 0x00, 0x00,
+                0x48, 0x8B, 0x01, 0xFF, 0x50, 0x10
+            };
+            out.rva_dec_mgr_dtor = find_unique_pat_fn(kPatDecMgrDtor, sizeof(kPatDecMgrDtor));
+
+            // CLocalisation::FindByHash (frameless leaf, no .pdata entry): direct unique RIP-free match
+            static constexpr uint8_t kPatLocFindByHash[] = {
+                0x48, 0x63, 0x41, 0x2C, 0x4C, 0x8B, 0xD2, 0x85, 0xC0, 0x75, 0x03, 0x33, 0xC0, 0xC3,
+                0x4C, 0x8B, 0x41, 0x20, 0x4C, 0x8B, 0xD8, 0x49, 0xC1, 0xE3, 0x04, 0x4D, 0x03, 0xD8,
+                0x48, 0x85, 0xC0, 0x7E, 0x40
+            };
+            uint32_t loc_fn = 0u, loc_hits = 0u;
+            for (uint32_t i = 0u; i + sizeof(kPatLocFindByHash) <= tsz; ++i) {
+                if (t[i] == kPatLocFindByHash[0] &&
+                    std::memcmp(t + i, kPatLocFindByHash, sizeof(kPatLocFindByHash)) == 0) {
+                    loc_fn = tva + i;
+                    ++loc_hits;
+                }
+            }
+            if (loc_hits == 1u) {
+                out.rva_loc_find_by_hash = loc_fn;
+            }
+
+            // CLocalisation table mutators 1/2/3
+            static constexpr uint8_t kPatLocMutator1[] = {
+                0x48, 0x63, 0x41, 0x14, 0x45, 0x33, 0xFF, 0x48, 0x8B, 0xF1, 0x85, 0xC0,
+                0x0F, 0x8E, 0xC0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xE8, 0x41, 0x8B, 0xFF,
+                0x48, 0x8B, 0x5E, 0x08, 0x48, 0x8B, 0x1C, 0xFB, 0x48, 0x85, 0xDB,
+                0x0F, 0x84, 0x9D, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x4B, 0x50
+            };
+            out.rva_loc_mutator1 = find_unique_pat_fn(kPatLocMutator1, sizeof(kPatLocMutator1));
+
+            static constexpr uint8_t kPatLocMutator2[] = {
+                0x45, 0x8B, 0xF1, 0x4C, 0x8B, 0xE9, 0x48, 0xC7, 0xC5, 0xFF, 0xFF, 0xFF, 0xFF,
+                0x8B, 0x58, 0x2C, 0x89, 0x9C, 0x24, 0x90, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00,
+                0x48, 0xFF, 0xC5, 0x80, 0x3C, 0x2A, 0x00, 0x75, 0xF7, 0xFF, 0xC5,
+                0x49, 0xC7, 0xC7, 0xFF, 0xFF, 0xFF, 0xFF, 0x49, 0xFF, 0xC7,
+                0x43, 0x80, 0x3C, 0x38, 0x00, 0x75, 0xF6, 0x0F, 0xB6, 0x02, 0x41, 0xFF, 0xC7
+            };
+            out.rva_loc_mutator2 = find_unique_pat_fn(kPatLocMutator2, sizeof(kPatLocMutator2));
+
+            static constexpr uint8_t kPatLocMutator3[] = {
+                0x4C, 0x8B, 0x62, 0x08, 0x40, 0x32, 0xED, 0x4C, 0x8B, 0x32, 0x4C, 0x8B, 0xE9,
+                0x4C, 0x89, 0x64, 0x24, 0x58, 0x4D, 0x3B, 0xF4, 0x0F, 0x84, 0x47, 0x01, 0x00, 0x00,
+                0x48, 0x89, 0x5C, 0x24, 0x50, 0x48, 0x89, 0x74, 0x24, 0x60, 0x48, 0x89, 0x7C, 0x24, 0x68,
+                0x4C, 0x89, 0x7C, 0x24, 0x20, 0x0F, 0x1F, 0x44, 0x00, 0x00,
+                0x49, 0x8B, 0x1E, 0x49, 0x8B, 0xD5, 0x48, 0x8B, 0xCB
+            };
+            out.rva_loc_mutator3 = find_unique_pat_fn(kPatLocMutator3, sizeof(kPatLocMutator3));
         }
     }
 }
@@ -8418,6 +8518,13 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_decision_cat_list_upd  = ComputeSafeHookLen(pe, out.rva_decision_cat_list_upd);
     out.near_decision_cat_alert_upd = ComputeSafeHookLen(pe, out.rva_decision_cat_alert_upd);
     out.near_gather_overlay_gui     = ComputeSafeHookLen(pe, out.rva_gather_overlay_gui);
+    out.near_dec_mgr_rebuild        = ComputeSafeHookLen(pe, out.rva_dec_mgr_rebuild);
+    out.near_dec_mgr_clear          = ComputeSafeHookLen(pe, out.rva_dec_mgr_clear);
+    out.near_dec_mgr_dtor           = ComputeSafeHookLen(pe, out.rva_dec_mgr_dtor);
+    out.near_loc_find_by_hash       = ComputeSafeHookLen(pe, out.rva_loc_find_by_hash);
+    out.near_loc_mutator1           = ComputeSafeHookLen(pe, out.rva_loc_mutator1);
+    out.near_loc_mutator2           = ComputeSafeHookLen(pe, out.rva_loc_mutator2);
+    out.near_loc_mutator3           = ComputeSafeHookLen(pe, out.rva_loc_mutator3);
 
     QueryPerformanceCounter(&t1);
     out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /

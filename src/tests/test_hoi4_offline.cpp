@@ -9,7 +9,7 @@
 #include "hoi4_supply_pwch.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_jzmc_accel.h"
-#include "hoi4_md_sim_accel.h"
+#include "hoi4_unit_ai_accel.h"
 #include "hoi4_render_accel.h"
 #include "hoi4_version.h"
 #include "slab_alloc.h"
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Module D J-ZMC / Zero-Alloc ScriptVar / StrHash / Trade BitMatrix unit tests\n");
-    if (!hoi4_accel::RunMdSimAccelUnitTests()) {
+    if (!hoi4_accel::RunUnitAiAccelUnitTests()) {
         printf("[FAIL] Module E AI Role / Diplo / Reinforcement / Attrition / Naval Comp unit tests failed!\n");
         return 1;
     }
@@ -1170,11 +1170,25 @@ int main(int argc, char** argv) {
     check_nz("rva_decision_cat_list_upd", cold.rva_decision_cat_list_upd);
     check_nz("rva_decision_cat_alert_upd", cold.rva_decision_cat_alert_upd);
     check_nz("rva_gather_overlay_gui", cold.rva_gather_overlay_gui);
+    check_nz("rva_dec_mgr_rebuild", cold.rva_dec_mgr_rebuild);
+    check_nz("rva_dec_mgr_clear", cold.rva_dec_mgr_clear);
+    check_nz("rva_dec_mgr_dtor", cold.rva_dec_mgr_dtor);
+    check_nz("rva_loc_find_by_hash", cold.rva_loc_find_by_hash);
+    check_nz("rva_loc_mutator1", cold.rva_loc_mutator1);
+    check_nz("rva_loc_mutator2", cold.rva_loc_mutator2);
+    check_nz("rva_loc_mutator3", cold.rva_loc_mutator3);
     check_near("render_2d_tree", cold.near_render_2d_tree);
     check_near("entity_quadtree_upd", cold.near_entity_quadtree_upd);
     check_near("decision_cat_list_upd", cold.near_decision_cat_list_upd);
     check_near("decision_cat_alert_upd", cold.near_decision_cat_alert_upd);
     check_near("gather_overlay_gui", cold.near_gather_overlay_gui);
+    check_near("dec_mgr_rebuild", cold.near_dec_mgr_rebuild);
+    check_near("dec_mgr_clear", cold.near_dec_mgr_clear);
+    check_near("dec_mgr_dtor", cold.near_dec_mgr_dtor);
+    check_near("loc_find_by_hash", cold.near_loc_find_by_hash);
+    check_near("loc_mutator1", cold.near_loc_mutator1);
+    check_near("loc_mutator2", cold.near_loc_mutator2);
+    check_near("loc_mutator3", cold.near_loc_mutator3);
 
     if (failures > 0) {
         printf("[FAIL] %d Wave 0-7 semantic checks failed!\n", failures);
@@ -1638,11 +1652,25 @@ int main(int argc, char** argv) {
         warm.rva_decision_cat_list_upd != cold.rva_decision_cat_list_upd ||
         warm.rva_decision_cat_alert_upd != cold.rva_decision_cat_alert_upd ||
         warm.rva_gather_overlay_gui != cold.rva_gather_overlay_gui ||
+        warm.rva_dec_mgr_rebuild != cold.rva_dec_mgr_rebuild ||
+        warm.rva_dec_mgr_clear != cold.rva_dec_mgr_clear ||
+        warm.rva_dec_mgr_dtor != cold.rva_dec_mgr_dtor ||
+        warm.rva_loc_find_by_hash != cold.rva_loc_find_by_hash ||
+        warm.rva_loc_mutator1 != cold.rva_loc_mutator1 ||
+        warm.rva_loc_mutator2 != cold.rva_loc_mutator2 ||
+        warm.rva_loc_mutator3 != cold.rva_loc_mutator3 ||
         warm.near_render_2d_tree != cold.near_render_2d_tree ||
         warm.near_entity_quadtree_upd != cold.near_entity_quadtree_upd ||
         warm.near_decision_cat_list_upd != cold.near_decision_cat_list_upd ||
         warm.near_decision_cat_alert_upd != cold.near_decision_cat_alert_upd ||
         warm.near_gather_overlay_gui != cold.near_gather_overlay_gui ||
+        warm.near_dec_mgr_rebuild != cold.near_dec_mgr_rebuild ||
+        warm.near_dec_mgr_clear != cold.near_dec_mgr_clear ||
+        warm.near_dec_mgr_dtor != cold.near_dec_mgr_dtor ||
+        warm.near_loc_find_by_hash != cold.near_loc_find_by_hash ||
+        warm.near_loc_mutator1 != cold.near_loc_mutator1 ||
+        warm.near_loc_mutator2 != cold.near_loc_mutator2 ||
+        warm.near_loc_mutator3 != cold.near_loc_mutator3 ||
         !warm.struct_layout_ok ||
         warm.rva_gauss_a_ptr != cold.rva_gauss_a_ptr ||
         warm.rva_score_day_ptr != cold.rva_score_day_ptr ||
@@ -1864,6 +1892,14 @@ int main(int argc, char** argv) {
            cold.rva_sv_get_or_create_var, cold.rva_sv_clear_var, cold.rva_sv_special_token,
            cold.rva_ctry_calc_modifier, cold.rva_dyn_mod_add_to, cold.rva_mod_add_single,
            cold.rva_mod_clear, cold.rva_mod_dtor);
+    printf("[INFO] Decision/Loc 0-RVA: dec=(reb=0x%08X/%u clr=0x%08X/%u dtor=0x%08X/%u) loc=(find=0x%08X/%u m1=0x%08X/%u m2=0x%08X/%u m3=0x%08X/%u)\n",
+           cold.rva_dec_mgr_rebuild, cold.near_dec_mgr_rebuild,
+           cold.rva_dec_mgr_clear, cold.near_dec_mgr_clear,
+           cold.rva_dec_mgr_dtor, cold.near_dec_mgr_dtor,
+           cold.rva_loc_find_by_hash, cold.near_loc_find_by_hash,
+           cold.rva_loc_mutator1, cold.near_loc_mutator1,
+           cold.rva_loc_mutator2, cold.near_loc_mutator2,
+           cold.rva_loc_mutator3, cold.near_loc_mutator3);
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 3 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
            69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + 32u + cold.find_obj_by_id8_count + cold.find_hash_str_count);

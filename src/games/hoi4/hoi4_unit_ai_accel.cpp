@@ -4,7 +4,7 @@
 #include <emmintrin.h>
 #include <intrin.h>
 
-#include "hoi4_md_sim_accel.h"
+#include "hoi4_unit_ai_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
@@ -30,11 +30,13 @@ struct alignas(64) MdStatShard {
     std::atomic<uint64_t> attrition_fast_calls{0u};
     std::atomic<uint64_t> attrition_prng_skips{0u};
     std::atomic<uint64_t> comp_zero_alloc_hits{0u};
+    uint64_t              pad_[2]{};
 };
+static_assert(sizeof(MdStatShard) == 64u);
 
 alignas(64) MdStatShard   g_md_stat_shards[kMdStatShards]{};
 std::atomic<uint32_t>     g_md_next_stat_shard{0u};
-thread_local uint32_t     t_md_stat_shard_id = 0xFFFFFFFFu;
+thread_local MdStatShard* t_md_shard = nullptr;
 
 // Non-atomic telemetry counter updated by serial mid-function W^X near-stubs (zero LOCK prefix).
 alignas(64) uint64_t      g_naval_spot_skips_raw = 0u;
@@ -43,13 +45,20 @@ std::atomic<uint32_t>     g_md_hooks_installed{0u};
 std::atomic<uint32_t>     g_md_hooks_failed{0u};
 alignas(64) std::atomic<uint32_t> g_md_session_epoch{1u};
 
+__declspec(noinline) MdStatShard* InitLocalStatsSlow() noexcept {
+    const uint32_t id =
+        g_md_next_stat_shard.fetch_add(1u, std::memory_order_relaxed) & (kMdStatShards - 1u);
+    MdStatShard* const shard = &g_md_stat_shards[id];
+    t_md_shard = shard;
+    return shard;
+}
+
 __forceinline MdStatShard& LocalStats() noexcept {
-    uint32_t id = t_md_stat_shard_id;
-    if (id == 0xFFFFFFFFu) {
-        id = g_md_next_stat_shard.fetch_add(1u, std::memory_order_relaxed) & (kMdStatShards - 1u);
-        t_md_stat_shard_id = id;
+    MdStatShard* shard = t_md_shard;
+    if (shard == nullptr) {
+        shard = InitLocalStatsSlow();
     }
-    return g_md_stat_shards[id];
+    return *shard;
 }
 
 __forceinline void IncStat(std::atomic<uint64_t>& counter) noexcept {
@@ -718,6 +727,47 @@ const uint8_t* const* g_reinf_gamestate_slot  = nullptr;
 const int64_t*        g_reinf_max_dur_ptr     = nullptr;
 const int64_t*        g_reinf_step_ptr        = nullptr;
 const uint8_t*        g_reinf_assert_enabled  = nullptr;
+bool                  g_reinf_mp_skip_verified = false;
+
+struct ManpowerEntry {
+    int32_t tag; // +0x00
+    int32_t val; // +0x04
+};
+static_assert(sizeof(ManpowerEntry) == 8u);
+
+// Exact sufficient-condition fast-skip matching 0x015AD060 (UpdateManpower).
+// Returns true ONLY when 0x015AD060 is guaranteed to compute deficit <= 0 and perform zero mutations.
+__forceinline bool HasZeroManpowerDeficit(const uint8_t* unit) noexcept {
+    if (unit == nullptr) {
+        return false;
+    }
+    const uint8_t* const mp_pool = unit + 0x3D0;
+    const int32_t max_cnt = *reinterpret_cast<const int32_t*>(mp_pool + 0x3C);
+    if (max_cnt <= 0) {
+        return true;
+    }
+    if (max_cnt == 1) {
+        const ManpowerEntry* const max_arr =
+            *reinterpret_cast<const ManpowerEntry* const*>(mp_pool + 0x30);
+        if (max_arr == nullptr) {
+            return false;
+        }
+        const int32_t m_tag = max_arr[0].tag;
+        const int32_t m_val = max_arr[0].val;
+        const int32_t cur_cnt = *reinterpret_cast<const int32_t*>(mp_pool + 0x1C);
+        if (cur_cnt <= 0) {
+            return m_val <= 0;
+        }
+        const ManpowerEntry* const cur_arr =
+            *reinterpret_cast<const ManpowerEntry* const*>(mp_pool + 0x10);
+        if (cur_arr != nullptr && cur_arr[0].tag == m_tag) {
+            const int32_t diff = static_cast<int32_t>(
+                static_cast<uint32_t>(m_val) - static_cast<uint32_t>(cur_arr[0].val));
+            return diff <= 0;
+        }
+    }
+    return false;
+}
 
 void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
     if (*g_reinf_assert_enabled != 0u) {
@@ -727,18 +777,41 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
 
     IncStat(LocalStats().reinf_fast_calls);
 
+    uint8_t* const rdi = self + 0x10;
+    const int32_t req_cnt = *reinterpret_cast<const int32_t*>(self + 0x44);
+    const int32_t upg_cnt = *reinterpret_cast<const int32_t*>(self + 0xC4);
+
+    // Pure idle fast-exit: when no equipment requests, no upgrades, and zero manpower deficit,
+    // CanUpdate (0x00E68320) is pure read-only and UpdateManpower (0x015AD060) performs zero mutations.
+    if (req_cnt == 0 && upg_cnt == 0 && g_reinf_mp_skip_verified) {
+        const uint8_t* const mp_unit = *reinterpret_cast<const uint8_t* const*>(rdi + 0x20);
+        if (HasZeroManpowerDeficit(mp_unit)) {
+            return;
+        }
+    }
+
     if (g_fn_reinf_can_update(*reinterpret_cast<void**>(self + 8)) == 0u) {
         return;
     }
 
-    uint8_t* const rdi = self + 0x10;
     uint8_t delivered_any = 0u;
-    const int64_t max_dur = *g_reinf_max_dur_ptr;
-    const int64_t step = *g_reinf_step_ptr;
 
     // Block A: Equipment reinforcement requests (inlined CReinforcementHandler::UpdateEquipmentRequests)
-    int32_t req_cnt = *reinterpret_cast<int32_t*>(self + 0x44);
     if (req_cnt != 0) {
+        uint8_t* const arr_hdr = rdi + 0x28;
+        int32_t n = *reinterpret_cast<int32_t*>(arr_hdr + 0x0C);
+        if (n > 0) {
+            uint8_t** const init_data = *reinterpret_cast<uint8_t***>(arr_hdr);
+            if (init_data != nullptr && init_data[0] != nullptr) {
+                const uint8_t* const p0 = init_data[0];
+                _mm_prefetch(reinterpret_cast<const char*>(p0), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(p0 + 0x40), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(p0 + 0x80), _MM_HINT_T0);
+            }
+        }
+
+        const int64_t max_dur = *g_reinf_max_dur_ptr;
+        const int64_t step = *g_reinf_step_ptr;
         uint8_t* const unit = *reinterpret_cast<uint8_t**>(rdi + 0x20);
         int64_t dur = *reinterpret_cast<const int64_t*>(unit + 0x48);
         if (dur < 100000LL) {
@@ -751,14 +824,25 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
         const int32_t cur_tick = *reinterpret_cast<const int32_t*>(gs + 0x468);
         void* logistics = nullptr; // Lazy: only fetched on first state == 2 delivery
 
-        uint8_t* const arr_hdr = rdi + 0x28;
-        int32_t n = *reinterpret_cast<int32_t*>(arr_hdr + 0x0C);
         for (int32_t i = 0; i < n; ++i) {
             uint8_t** data = *reinterpret_cast<uint8_t***>(arr_hdr);
+            if (i + 1 < n) {
+                const uint8_t* const p1 = data[i + 1];
+                if (p1 != nullptr) {
+                    _mm_prefetch(reinterpret_cast<const char*>(p1 + 0x80), _MM_HINT_T0);
+                    const void* const p1_pool_data =
+                        *reinterpret_cast<const void* const*>(p1 + 0x80);
+                    if (p1_pool_data != nullptr) {
+                        _mm_prefetch(reinterpret_cast<const char*>(p1_pool_data), _MM_HINT_T0);
+                    }
+                }
+            }
             if (i + 2 < n) {
-                uint8_t* const p2 = data[i + 2];
+                const uint8_t* const p2 = data[i + 2];
                 if (p2 != nullptr) {
                     _mm_prefetch(reinterpret_cast<const char*>(p2), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(p2 + 0x40), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(p2 + 0x80), _MM_HINT_T0);
                 }
             }
             uint8_t* const req = data[i];
@@ -848,13 +932,18 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
         }
     }
 
-    // Block B: Mid update
-    g_fn_reinf_mid_update(rdi);
+    // Block B: Manpower reinforcement update (skip when verified zero deficit)
+    const uint8_t* const mp_unit = *reinterpret_cast<const uint8_t* const*>(rdi + 0x20);
+    if (!g_reinf_mp_skip_verified || !HasZeroManpowerDeficit(mp_unit)) {
+        g_fn_reinf_mid_update(rdi);
+    }
 
     // Block C: Upgrade / manpower reinforcement items
     uint8_t upg_delivered = 0u;
-    const int32_t upg_cnt = *reinterpret_cast<const int32_t*>(self + 0xC4);
-    if (upg_cnt != 0) {
+    const int32_t cur_upg_cnt = *reinterpret_cast<const int32_t*>(self + 0xC4);
+    if (cur_upg_cnt != 0) {
+        const int64_t max_dur = *g_reinf_max_dur_ptr;
+        const int64_t step = *g_reinf_step_ptr;
         const uint8_t* const upg_unit = *reinterpret_cast<const uint8_t* const*>(self + 0x90);
         int64_t upg_dur = *reinterpret_cast<const int64_t*>(upg_unit + 0x48);
         if (upg_dur < 100000LL) {
@@ -863,7 +952,7 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
             upg_dur = max_dur;
         }
 
-        for (intptr_t idx = static_cast<intptr_t>(upg_cnt - 1); idx >= 0; --idx) {
+        for (intptr_t idx = static_cast<intptr_t>(cur_upg_cnt - 1); idx >= 0; --idx) {
             uint8_t** const upg_data = *reinterpret_cast<uint8_t***>(self + 0xB8);
             if (idx >= 2) {
                 uint8_t* const p2 = upg_data[idx - 2];
@@ -901,6 +990,111 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
         void* const* vtbl = *reinterpret_cast<void* const* const*>(owner);
         reinterpret_cast<FnVoidVtblCall>(vtbl[0xB0 / 8])(owner);
     }
+}
+
+bool VerifyManpowerPoolLayout(uintptr_t base, uint32_t mid_upd_rva) noexcept {
+    if (!mid_upd_rva) return false;
+    uint8_t code[0x240]{};
+    if (!eng::patch::SafeReadBytes(base + mid_upd_rva, code, sizeof(code))) {
+        return false;
+    }
+
+    bool saw_unit20 = false;
+    bool saw_pool3d0 = false;
+    bool saw_max_cnt3c = false;
+    bool saw_max_arr30 = false;
+    bool prev_lea_pool = false;
+    uint32_t get_max_rva = 0u;
+    uint32_t get_cur_rva = 0u;
+
+    size_t off = 0u;
+    while (off < sizeof(code)) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + off, sizeof(code) - off);
+        if (ins.len == 0u || off + ins.len > sizeof(code)) break;
+        const uint8_t* p = code + off;
+
+        // mov rcx, qword ptr [rcx + 0x20] -> 48 8B 49 20
+        if (ins.len == 4u && p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x49u && p[3] == 0x20u) {
+            saw_unit20 = true;
+        }
+        // lea r13, [rcx + 0x3D0] -> 4C 8D A9 D0 03 00 00
+        if (ins.len == 7u && p[0] == 0x4Cu && p[1] == 0x8Du && p[2] == 0xA9u && ins.disp32 == 0x3D0) {
+            saw_pool3d0 = true;
+        }
+        // cmp dword ptr [r13 + 0x3C], r15d -> 45 39 7D 3C
+        if (ins.len == 4u && p[0] == 0x45u && p[1] == 0x39u && p[2] == 0x7Du && p[3] == 0x3Cu) {
+            saw_max_cnt3c = true;
+        }
+        // mov rcx, qword ptr [r13 + 0x30] -> 49 8B 4D 30
+        if (ins.len == 4u && p[0] == 0x49u && p[1] == 0x8Bu && p[2] == 0x4Du && p[3] == 0x30u) {
+            saw_max_arr30 = true;
+        }
+        // lea rcx, [rbx + 0x3D0] -> 48 8D 8B D0 03 00 00 followed by call get_max / call get_cur
+        if (ins.len == 7u && p[0] == 0x48u && p[1] == 0x8Du && p[2] == 0x8Bu && ins.disp32 == 0x3D0) {
+            prev_lea_pool = true;
+        } else if (prev_lea_pool && ins.is_direct_call_rel32) {
+            uint32_t tgt = 0u;
+            if (sig_x64::ExtractCallRel32Target(p, ins.len, mid_upd_rva + static_cast<uint32_t>(off), tgt)) {
+                if (!get_max_rva) {
+                    get_max_rva = tgt;
+                } else if (!get_cur_rva) {
+                    const size_t next_off = off + ins.len;
+                    // Confirm `sub edi, eax` (2B F8) immediately follows GetCurrentManpower
+                    if (next_off + 2u <= sizeof(code) &&
+                        code[next_off] == 0x2Bu && code[next_off + 1u] == 0xF8u) {
+                        get_cur_rva = tgt;
+                    }
+                }
+            }
+            prev_lea_pool = false;
+        } else {
+            prev_lea_pool = false;
+        }
+        off += ins.len;
+    }
+
+    if (!saw_unit20 || !saw_pool3d0 || !saw_max_cnt3c || !saw_max_arr30 ||
+        !get_max_rva || !get_cur_rva) {
+        return false;
+    }
+
+    auto verify_pool_getter = [&](uint32_t fn_rva, uint8_t off_arr, uint8_t off_cnt) noexcept -> bool {
+        uint8_t gc[0x90]{};
+        if (!eng::patch::SafeReadBytes(base + fn_rva, gc, sizeof(gc))) {
+            return false;
+        }
+        bool saw_arr = false;
+        bool saw_cnt = false;
+        bool saw_stride8 = false;
+        bool saw_val4 = false;
+        size_t goff = 0u;
+        while (goff < sizeof(gc)) {
+            const sig_x64::InsnInfo gins = sig_x64::DecodeInsn(gc + goff, sizeof(gc) - goff);
+            if (gins.len == 0u || goff + gins.len > sizeof(gc)) break;
+            const uint8_t* q = gc + goff;
+            // mov rdi, qword ptr [rsi + off_arr] -> 48 8B 7E <off_arr>
+            if (gins.len == 4u && q[0] == 0x48u && q[1] == 0x8Bu && q[2] == 0x7Eu && q[3] == off_arr) {
+                saw_arr = true;
+            }
+            // movsxd rcx, dword ptr [rsi + off_cnt] -> 48 63 4E <off_cnt>
+            if (gins.len == 4u && q[0] == 0x48u && q[1] == 0x63u && q[2] == 0x4Eu && q[3] == off_cnt) {
+                saw_cnt = true;
+            }
+            // lea rsi, [rdi + rcx*8] -> 48 8D 34 CF
+            if (gins.len == 4u && q[0] == 0x48u && q[1] == 0x8Du && q[2] == 0x34u && q[3] == 0xCFu) {
+                saw_stride8 = true;
+            }
+            // mov eax, dword ptr [rdi + 4] -> 8B 47 04
+            if (gins.len == 3u && q[0] == 0x8Bu && q[1] == 0x47u && q[2] == 0x04u) {
+                saw_val4 = true;
+            }
+            goff += gins.len;
+        }
+        return saw_arr && saw_cnt && saw_stride8 && saw_val4;
+    };
+
+    return verify_pool_getter(get_max_rva, 0x30u, 0x3Cu) &&
+           verify_pool_getter(get_cur_rva, 0x10u, 0x1Cu);
 }
 
 bool ExtractReinforceHelpers(uintptr_t base,
@@ -1043,6 +1237,7 @@ bool ExtractReinforceHelpers(uintptr_t base,
     g_reinf_step_ptr         = reinterpret_cast<const int64_t*>(base + step_rva);
     g_reinf_gamestate_slot   = reinterpret_cast<const uint8_t* const*>(base + gs_rva);
     g_reinf_assert_enabled   = reinterpret_cast<const uint8_t*>(base + assert_rva);
+    g_reinf_mp_skip_verified = VerifyManpowerPoolLayout(base, calls[6]);
     return true;
 }
 
@@ -1081,6 +1276,72 @@ const uint8_t*        g_attr_assert_enabled          = nullptr;
 uint32_t*             g_attr_rand_count_ptr          = nullptr;
 const uint32_t*       g_attr_rand_seed_ptr           = nullptr;
 
+// Dynamically verified offsets for inlined IsPlayerCountry (0x00D414C0) & TagGetIndex (0x00C0A4E0).
+bool                  g_attr_inline_tag_ok           = false;
+uint32_t              g_attr_off_tag_map             = 0x340u;
+uint32_t              g_attr_off_player_cnt          = 0x104u;
+uint32_t              g_attr_off_players_ptr         = 0xF8u;
+uint32_t              g_attr_off_player_tag          = 0x70u;
+uint32_t              g_attr_player_stride           = 0xA0u;
+
+__forceinline int32_t TagGetIndexInline(const uint8_t* gs, int32_t raw_tag) noexcept {
+    if (raw_tag == 0) {
+        return 0;
+    }
+    if (gs == nullptr) {
+        return raw_tag;
+    }
+    const int32_t* const tag_map =
+        *reinterpret_cast<const int32_t* const*>(gs + g_attr_off_tag_map);
+    if (tag_map == nullptr) {
+        return raw_tag;
+    }
+    return tag_map[static_cast<intptr_t>(raw_tag)];
+}
+
+__forceinline bool IsPlayerCountryInline(const uint8_t* gs,
+                                         int32_t query_tag,
+                                         int32_t& out_cidx,
+                                         bool& out_cidx_valid) noexcept {
+    out_cidx_valid = false;
+    const int32_t player_cnt = *reinterpret_cast<const int32_t*>(gs + g_attr_off_player_cnt);
+    if (player_cnt <= 0) {
+        return false;
+    }
+    const uint8_t* const players_base =
+        *reinterpret_cast<const uint8_t* const*>(gs + g_attr_off_players_ptr);
+    if (players_base == nullptr) {
+        return false;
+    }
+    const int32_t* tag_map = nullptr;
+    int32_t query_idx = 0;
+
+    for (int32_t i = 0; i < player_cnt; ++i) {
+        const uint8_t* const entry_tag_ptr =
+            players_base + static_cast<size_t>(g_attr_off_player_tag) +
+            static_cast<size_t>(i) * static_cast<size_t>(g_attr_player_stride);
+        const int32_t entry_tag = *reinterpret_cast<const int32_t*>(entry_tag_ptr);
+        if (entry_tag == query_tag) {
+            return true;
+        }
+        if (entry_tag != 0 && query_tag != 0) {
+            if (tag_map == nullptr) {
+                tag_map = *reinterpret_cast<const int32_t* const*>(gs + g_attr_off_tag_map);
+                if (tag_map == nullptr) {
+                    continue;
+                }
+                query_idx = tag_map[static_cast<intptr_t>(query_tag)];
+                out_cidx = query_idx;
+                out_cidx_valid = true;
+            }
+            if (tag_map[static_cast<intptr_t>(entry_tag)] == query_idx) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Exact HOI4 counter-based PRNG returning fixed-point value in [0, 99999] (matches 0x0229CA80).
 __forceinline int64_t EvalCounterPrng100000(uint32_t seed, uint32_t count) noexcept {
     uint32_t ecx = seed - (count * 0x4AD685B3u);
@@ -1102,11 +1363,33 @@ __forceinline int32_t ComputeExactAttritionLostCount(int64_t base,
                                                      uint32_t rand_seed,
                                                      uint32_t& rand_cnt,
                                                      bool& skipped_prng) noexcept {
-    const int64_t count_fp = static_cast<int64_t>(count) * 100000LL;
-    const int64_t clamped_rel = (rel < 100000LL) ? rel : 100000LL;
-    const int64_t unrel = 100000LL - clamped_rel;
+    if (base == 0LL || rel >= 100000LL) {
+        ++rand_cnt;
+        skipped_prng = true;
+        return 0;
+    }
+
+    const int64_t unrel = 100000LL - rel;
     const int64_t rate = MulDiv100000(unrel, base);
-    int64_t loss_fp = MulDiv100000(rate, count_fp);
+    int64_t loss_fp = (static_cast<uint64_t>(rate) <= 100000ULL &&
+                       static_cast<uint32_t>(count) <= 100000u)
+        ? (rate * static_cast<int64_t>(count))
+        : MulDiv100000(rate, static_cast<int64_t>(count) * 100000LL);
+
+    // Fast path for 0 <= loss_fp < 100000 (99%+ of active slots): whole == 0, frac == loss_fp.
+    if (static_cast<uint64_t>(loss_fp) < 100000ULL) {
+        const uint32_t cur_cnt = rand_cnt;
+        ++rand_cnt;
+        if (loss_fp == 0LL) {
+            skipped_prng = true;
+            return 0;
+        }
+        skipped_prng = false;
+        const int64_t rng_fp = EvalCounterPrng100000(rand_seed, cur_cnt);
+        return (loss_fp > rng_fp) ? 1 : 0;
+    }
+
+    const int64_t count_fp = static_cast<int64_t>(count) * 100000LL;
     const int64_t whole = static_cast<int64_t>(static_cast<int32_t>(loss_fp / 100000LL));
     const int64_t frac = loss_fp - whole * 100000LL;
 
@@ -1190,10 +1473,28 @@ __forceinline void* LookupTrackerFast(uint8_t* mgr, uint8_t* theatre) noexcept {
 }
 
 void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
+    if (army == nullptr) {
+        return;
+    }
+    // Cross-function prefetch: warm CReinforcementHandler cache lines before HourlyUpdate (0x015ACD90)
+    // is invoked later in the same army tick (0x00CE6D10).
+    const uint8_t* const rh = *reinterpret_cast<const uint8_t* const*>(army + 0x478);
+    if (rh != nullptr) {
+        _mm_prefetch(reinterpret_cast<const char*>(rh), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(rh + 0x40), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(rh + 0xC0), _MM_HINT_T0);
+    }
+
     const int64_t attr = *reinterpret_cast<const int64_t*>(army + 0x438);
     if (attr <= 0LL) {
         return;
     }
+
+    const uint8_t* const eq_vec_pf = *reinterpret_cast<const uint8_t* const*>(army + 0x368);
+    if (eq_vec_pf != nullptr) {
+        _mm_prefetch(reinterpret_cast<const char*>(eq_vec_pf), _MM_HINT_T0);
+    }
+
     const uint8_t* const combat_sub = *reinterpret_cast<const uint8_t* const*>(army + 0x3B8);
     if (combat_sub != nullptr && combat_sub[0x234] != 0u) {
         return;
@@ -1204,7 +1505,8 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
         return;
     }
 
-    IncStat(LocalStats().attrition_fast_calls);
+    MdStatShard& stats = LocalStats();
+    IncStat(stats.attrition_fast_calls);
 
     const int64_t attr_mult = (*reinterpret_cast<const int32_t*>(army + 0x20C) > 0)
         ? *g_attr_mult_global
@@ -1227,7 +1529,21 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
             ? (army + 0x1DC)
             : (army + 0x1D8);
         const uint8_t* const gs = *g_attr_gamestate_slot;
-        if (*reinterpret_cast<const int32_t*>(gs + 0x520) <= 0 || g_fn_attr_tag_check(tag_ptr) != 0u) {
+        const bool all_tracked = (*reinterpret_cast<const int32_t*>(gs + 0x520) <= 0);
+        if (g_attr_inline_tag_ok) {
+            const int32_t raw_tag = *reinterpret_cast<const int32_t*>(tag_ptr);
+            int32_t cidx = 0;
+            bool cidx_valid = false;
+            if (all_tracked || IsPlayerCountryInline(gs, raw_tag, cidx, cidx_valid)) {
+                if (!cidx_valid) {
+                    cidx = TagGetIndexInline(gs, raw_tag);
+                }
+                uint8_t* const mgr = (*reinterpret_cast<uint8_t* const* const*>(gs + 0x880))[cidx];
+                if (mgr != nullptr) {
+                    tracker = LookupTrackerFast(mgr, theatre);
+                }
+            }
+        } else if (all_tracked || g_fn_attr_tag_check(tag_ptr) != 0u) {
             const int32_t cidx = (*reinterpret_cast<const int32_t*>(tag_ptr) == 0)
                 ? 0
                 : g_fn_attr_tag_get_index(tag_ptr);
@@ -1238,33 +1554,58 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
         }
     }
 
-    int32_t loss_type = 1;
-    if (*reinterpret_cast<const int32_t*>(army + 0x1B4) > 0) {
-        loss_type = 2;
-    } else if (g_fn_attr_check_type(army) != 0u) {
-        loss_type = 3;
-    }
-
     const int32_t equip_cnt = *reinterpret_cast<const int32_t*>(army + 0x374);
     if (equip_cnt <= 0) {
         return;
     }
 
     const int64_t loss_coeff = *g_attr_loss_coeff_ptr;
-    const uint32_t rand_seed = *g_attr_rand_seed_ptr;
     uint32_t rand_cnt = *g_attr_rand_count_ptr;
-
     const int64_t base = MulDiv100000(MulDiv100000(attr, attr_mult), loss_coeff);
+
+    // Hoist eq_vec load out of the inner loop (reloaded only after rare g_fn_attr_remove_equip).
+    const uint8_t* eq_vec = *reinterpret_cast<const uint8_t* const*>(army + 0x368);
+
+    // Zero-base fast path: every active slot (amt_fp >= 100000) yields lost_count == 0
+    // and consumes exactly 1 PRNG step without dereferencing any equip_type.
+    if (base == 0LL) {
+        uint32_t active_slots = 0u;
+        for (int32_t i = 0; i < equip_cnt; ++i) {
+            const int64_t amt_fp = *reinterpret_cast<const int64_t*>(
+                eq_vec + static_cast<size_t>(i) * 16u + 8u);
+            if (amt_fp >= 100000LL) {
+                ++active_slots;
+            }
+        }
+        if (active_slots != 0u) {
+            *g_attr_rand_count_ptr = rand_cnt + active_slots;
+            auto& st = stats.attrition_prng_skips;
+            st.store(st.load(std::memory_order_relaxed) + active_slots, std::memory_order_relaxed);
+        }
+        return;
+    }
+
+    const uint32_t rand_seed = *g_attr_rand_seed_ptr;
     bool has_rel_bonus = false;
     int64_t rel_bonus = 100000LL;
-
+    int32_t loss_type = 1;
+    bool loss_type_computed = false;
     uint64_t local_prng_skips = 0u;
 
     for (int32_t i = 0; i < equip_cnt; ++i) {
-        const uint8_t* const eq_vec = *reinterpret_cast<const uint8_t* const*>(army + 0x368);
+        if (i + 2 < equip_cnt) {
+            const uint8_t* const pf_slot = eq_vec + static_cast<size_t>(i + 2) * 16u;
+            if (*reinterpret_cast<const int64_t*>(pf_slot + 8) >= 100000LL) {
+                const uint8_t* const pf_et = *reinterpret_cast<const uint8_t* const*>(pf_slot);
+                if (pf_et != nullptr) {
+                    _mm_prefetch(reinterpret_cast<const char*>(pf_et + 0x308), _MM_HINT_T0);
+                }
+            }
+        }
+
         const uint8_t* const slot_ptr = eq_vec + static_cast<size_t>(i) * 16u;
         const int64_t amt_fp = *reinterpret_cast<const int64_t*>(slot_ptr + 8);
-        if (amt_fp == 0LL) {
+        if (amt_fp < 100000LL) {
             continue;
         }
         const int32_t count = static_cast<int32_t>(amt_fp / 100000LL);
@@ -1297,11 +1638,24 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
             continue;
         }
 
+        // Compute loss_type lazily on first actual loss, BEFORE g_fn_attr_remove_equip mutates army.
+        if (!loss_type_computed) {
+            if (*reinterpret_cast<const int32_t*>(army + 0x1B4) > 0) {
+                loss_type = 2;
+            } else if (tracker != nullptr && g_fn_attr_check_type(army) != 0u) {
+                loss_type = 3;
+            } else {
+                loss_type = 1;
+            }
+            loss_type_computed = true;
+        }
+
         // Flush PRNG counter BEFORE calling any rare loss helper.
         *g_attr_rand_count_ptr = rand_cnt;
 
         const int64_t lost_fp = static_cast<int64_t>(lost_count) * 100000LL;
         g_fn_attr_remove_equip(army + 0x348, equip_type, lost_fp);
+        eq_vec = *reinterpret_cast<const uint8_t* const*>(army + 0x368);
         if (tracker != nullptr) {
             g_fn_attr_record_loss(tracker, loss_type, equip_type, lost_count);
         }
@@ -1343,9 +1697,164 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
 
     *g_attr_rand_count_ptr = rand_cnt;
     if (local_prng_skips != 0u) {
-        auto& st = LocalStats().attrition_prng_skips;
+        auto& st = stats.attrition_prng_skips;
         st.store(st.load(std::memory_order_relaxed) + local_prng_skips, std::memory_order_relaxed);
     }
+}
+
+bool VerifyInlineTagHelpers(uintptr_t base,
+                            uint32_t gs_rva,
+                            uint32_t tag_check_rva,
+                            uint32_t tag_idx_rva) noexcept {
+    if (!gs_rva || !tag_check_rva || !tag_idx_rva) return false;
+
+    // 1. Verify TagGetIndex (0x00C0A4E0): gs -> [gs + off_tag_map][raw_tag]
+    uint8_t idx_code[0xE0]{};
+    if (!eng::patch::SafeReadBytes(base + tag_idx_rva, idx_code, sizeof(idx_code))) {
+        return false;
+    }
+    bool saw_idx_gs = false;
+    uint32_t off_tag_map = 0u;
+    bool saw_idx_load = false;
+    size_t ioff = 0u;
+    while (ioff < sizeof(idx_code)) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(idx_code + ioff, sizeof(idx_code) - ioff);
+        if (ins.len == 0u || ioff + ins.len > sizeof(idx_code)) break;
+        const uint8_t* p = idx_code + ioff;
+        // mov rcx, qword ptr [rip+disp] -> 48 8B 0D
+        if (ins.len == 7u && ins.has_rip_rel && p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x0Du) {
+            uint32_t tgt = 0u;
+            if (sig_x64::ExtractRipRelTarget(p, ins.len, tag_idx_rva + static_cast<uint32_t>(ioff), tgt) &&
+                tgt == gs_rva) {
+                saw_idx_gs = true;
+            }
+        }
+        // mov rax, qword ptr [rcx + disp32] -> 48 8B 81 <disp32>
+        if (saw_idx_gs && !off_tag_map && ins.len == 7u &&
+            p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x81u && ins.disp32 > 0) {
+            off_tag_map = static_cast<uint32_t>(ins.disp32);
+        }
+        // mov eax, dword ptr [rax + rdx*4] -> 8B 04 90
+        if (off_tag_map && ins.len == 3u && p[0] == 0x8Bu && p[1] == 0x04u && p[2] == 0x90u) {
+            saw_idx_load = true;
+        }
+        ioff += ins.len;
+    }
+    if (!saw_idx_gs || !off_tag_map || !saw_idx_load) {
+        return false;
+    }
+
+    // 2. Verify IsPlayerCountry (0x00D414C0): gs -> player_cnt, players_ptr, +off_tag, stride, TagEquals
+    uint8_t chk_code[0x180]{};
+    if (!eng::patch::SafeReadBytes(base + tag_check_rva, chk_code, sizeof(chk_code))) {
+        return false;
+    }
+    bool saw_chk_gs = false;
+    uint32_t off_player_cnt = 0u;
+    uint32_t off_players_ptr = 0u;
+    uint32_t off_player_tag = 0u;
+    uint32_t player_stride = 0u;
+    uint32_t tag_eq_rva = 0u;
+
+    size_t coff = 0u;
+    while (coff < sizeof(chk_code)) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(chk_code + coff, sizeof(chk_code) - coff);
+        if (ins.len == 0u || coff + ins.len > sizeof(chk_code)) break;
+        const uint8_t* p = chk_code + coff;
+        // mov rbp, qword ptr [rip+disp] -> 48 8B 2D
+        if (ins.len == 7u && ins.has_rip_rel && p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x2Du) {
+            uint32_t tgt = 0u;
+            if (sig_x64::ExtractRipRelTarget(p, ins.len, tag_check_rva + static_cast<uint32_t>(coff), tgt) &&
+                tgt == gs_rva) {
+                saw_chk_gs = true;
+            }
+        } else if (saw_chk_gs) {
+            // movsxd rsi, dword ptr [rbp + disp32] -> 48 63 B5 <disp32>
+            if (!off_player_cnt && ins.len == 7u &&
+                p[0] == 0x48u && p[1] == 0x63u && p[2] == 0xB5u && ins.disp32 > 0) {
+                off_player_cnt = static_cast<uint32_t>(ins.disp32);
+            }
+            // mov rcx, qword ptr [rbp + disp32] -> 48 8B 8D <disp32>
+            if (!off_players_ptr && ins.len == 7u &&
+                p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x8Du && ins.disp32 > 0) {
+                off_players_ptr = static_cast<uint32_t>(ins.disp32);
+            }
+            // add rcx, imm8 -> 48 83 C1 <imm8>
+            if (off_players_ptr && !off_player_tag && ins.len == 4u &&
+                p[0] == 0x48u && p[1] == 0x83u && p[2] == 0xC1u && p[3] > 0u) {
+                off_player_tag = static_cast<uint32_t>(p[3]);
+            }
+            // call TagEquals
+            if (off_player_tag && !tag_eq_rva && ins.is_direct_call_rel32) {
+                sig_x64::ExtractCallRel32Target(p, ins.len, tag_check_rva + static_cast<uint32_t>(coff), tag_eq_rva);
+            }
+            // add rdi, imm32 -> 48 81 C7 <imm32>
+            if (tag_eq_rva && !player_stride && ins.len == 7u &&
+                p[0] == 0x48u && p[1] == 0x81u && p[2] == 0xC7u) {
+                int32_t stride_s = 0;
+                std::memcpy(&stride_s, p + 3, 4u);
+                if (stride_s > 0) {
+                    player_stride = static_cast<uint32_t>(stride_s);
+                }
+            }
+        }
+        coff += ins.len;
+    }
+    if (!saw_chk_gs || !off_player_cnt || !off_players_ptr || !off_player_tag ||
+        !tag_eq_rva || !player_stride) {
+        return false;
+    }
+
+    // 3. Verify TagEquals (0x00C0A340) uses the exact same gs and off_tag_map
+    uint8_t eq_code[0x150]{};
+    if (!eng::patch::SafeReadBytes(base + tag_eq_rva, eq_code, sizeof(eq_code))) {
+        return false;
+    }
+    bool saw_eq_gs = false;
+    bool saw_eq_map = false;
+    bool saw_eq_cmp1 = false;
+    bool saw_eq_cmp2 = false;
+    size_t eoff = 0u;
+    while (eoff < sizeof(eq_code)) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(eq_code + eoff, sizeof(eq_code) - eoff);
+        if (ins.len == 0u || eoff + ins.len > sizeof(eq_code)) break;
+        const uint8_t* p = eq_code + eoff;
+        // mov r8, qword ptr [rip+disp] -> 4C 8B 05
+        if (ins.len == 7u && ins.has_rip_rel && p[0] == 0x4Cu && p[1] == 0x8Bu && p[2] == 0x05u) {
+            uint32_t tgt = 0u;
+            if (sig_x64::ExtractRipRelTarget(p, ins.len, tag_eq_rva + static_cast<uint32_t>(eoff), tgt) &&
+                tgt == gs_rva) {
+                saw_eq_gs = true;
+            }
+        }
+        // mov r8, qword ptr [r8 + disp32] -> 4D 8B 80 <disp32>
+        if (saw_eq_gs && ins.len == 7u && p[0] == 0x4Du && p[1] == 0x8Bu && p[2] == 0x80u &&
+            static_cast<uint32_t>(ins.disp32) == off_tag_map) {
+            saw_eq_map = true;
+        }
+        // mov ecx, dword ptr [r8 + rdi*4] -> 41 8B 0C B8
+        if (saw_eq_map && ins.len == 4u &&
+            p[0] == 0x41u && p[1] == 0x8Bu && p[2] == 0x0Cu && p[3] == 0xB8u) {
+            saw_eq_cmp1 = true;
+        }
+        // cmp dword ptr [r8 + rdx*4], ecx -> 41 39 0C 90
+        if (saw_eq_cmp1 && ins.len == 4u &&
+            p[0] == 0x41u && p[1] == 0x39u && p[2] == 0x0Cu && p[3] == 0x90u) {
+            saw_eq_cmp2 = true;
+        }
+        eoff += ins.len;
+    }
+    if (!saw_eq_gs || !saw_eq_map || !saw_eq_cmp1 || !saw_eq_cmp2) {
+        return false;
+    }
+
+    g_attr_off_tag_map     = off_tag_map;
+    g_attr_off_player_cnt  = off_player_cnt;
+    g_attr_off_players_ptr = off_players_ptr;
+    g_attr_off_player_tag  = off_player_tag;
+    g_attr_player_stride   = player_stride;
+    g_attr_inline_tag_ok   = true;
+    return true;
 }
 
 bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
@@ -1556,6 +2065,10 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     g_fn_attr_get_combat_side    = reinterpret_cast<FnAttrGetCombatSide>(base + lam_calls[4]);
     g_fn_attr_get_combat_log     = reinterpret_cast<FnAttrGetCombatLog>(base + lam_calls[5]);
     g_fn_attr_record_combat_loss = reinterpret_cast<FnAttrRecordCombatLoss>(base + lam_calls[6]);
+
+    // Optional inline tag helpers: if layout differs on a future patch, transparently falls back to calls.
+    g_attr_inline_tag_ok = false;
+    VerifyInlineTagHelpers(base, gs_rva, tag_check_rva, tag_idx_rva);
     return true;
 }
 
@@ -2697,15 +3210,19 @@ bool TestCounterPrngAndAttrition() noexcept {
         int32_t count;
     };
     static constexpr AttrCase kCases[] = {
-        {0LL,       100000LL, 10000LL, 80000LL, 10},    // base == 0
-        {50000LL,   100000LL, 10000LL, 100000LL, 10},   // rel == 100000 (unrel == 0)
-        {50000LL,   100000LL, 10000LL, 125000LL, 10},   // rel > 100000 (clamped)
-        {100000LL,  100000LL, 100000LL, 0LL, 5},        // frac == 0 (whole loss)
-        {1000000LL, 500000LL, 200000LL, 0LL, 3},        // loss_fp > count * 100000 clamp
-        {12345LL,   100000LL, 10000LL, 75000LL, 1},     // tiny fractional loss
-        {33333LL,   120000LL, 15000LL, 81234LL, 42},    // general fractional loss
-        {99999LL,   100000LL, 10000LL, -20000LL, 7},    // negative reliability
-        {100000LL,  100000LL, 10000LL, 50000LL, 1000},  // large count
+        {0LL,       100000LL, 10000LL, 80000LL, 10},       // base == 0
+        {50000LL,   100000LL, 10000LL, 100000LL, 10},      // rel == 100000 (unrel == 0)
+        {50000LL,   100000LL, 10000LL, 125000LL, 10},      // rel > 100000 (clamped)
+        {100000LL,  100000LL, 100000LL, 0LL, 5},           // frac == 0 (whole loss >= 100000)
+        {1000000LL, 500000LL, 200000LL, 0LL, 3},           // loss_fp > count * 100000 clamp (rate > 100000)
+        {12345LL,   100000LL, 10000LL, 75000LL, 1},        // tiny fractional loss (< 100000)
+        {33333LL,   120000LL, 15000LL, 81234LL, 42},       // general fractional loss (< 100000)
+        {99999LL,   100000LL, 10000LL, -20000LL, 7},       // negative reliability (unrel > 100000)
+        {100000LL,  100000LL, 10000LL, 50000LL, 1000},     // large count (loss_fp >= 100000)
+        {10000LL,   100000LL, 10000LL, 90000LL, 150000},   // count > 100000 fallback
+        {100000LL,  100000LL, 10000LL, 0LL, 100000},       // exact boundary count == 100000
+        {100000LL,  100000LL, 100000LL, 0LL, 100000},      // exact boundary rate == 100000 && count == 100000
+        {-50000LL,  100000LL, 100000LL, 0LL, 5},           // negative base -> negative loss_fp
     };
 
     for (const AttrCase& tc : kCases) {
@@ -2726,10 +3243,123 @@ bool TestCounterPrngAndAttrition() noexcept {
         }
     }
 
-    // 3. Verify amount_fp < 100000 produces count < 1 (no PRNG step)
-    if (static_cast<int32_t>(99999LL / 100000LL) >= 1) {
+    // 3. Randomized 1,024-case parity sweep across base == 0, loss_fp < 100000, loss_fp >= 100000,
+    //    rate * count fast-path and fallback boundaries
+    uint32_t rng = 0xA5A5F00Du;
+    auto next_u32 = [&]() noexcept -> uint32_t {
+        rng = rng * 1664525u + 1013904223u;
+        return rng;
+    };
+    for (int i = 0; i < 1024; ++i) {
+        const uint32_t mode = next_u32() & 7u;
+        int64_t attr = static_cast<int64_t>(next_u32() % 200000u);
+        int64_t mult = 100000LL + static_cast<int64_t>(next_u32() % 100000u);
+        int64_t coeff = 10000LL + static_cast<int64_t>(next_u32() % 90000u);
+        int64_t rel = static_cast<int64_t>(next_u32() % 120000u) - 10000LL;
+        int32_t count = static_cast<int32_t>((next_u32() % 500u) + 1u);
+        if (mode == 0u) {
+            attr = 0LL; // base == 0
+        } else if (mode == 1u) {
+            attr = static_cast<int64_t>((next_u32() % 5000u) + 1u);
+            count = static_cast<int32_t>((next_u32() % 10u) + 1u); // loss_fp < 100000
+        } else if (mode == 2u) {
+            attr = 500000LL + static_cast<int64_t>(next_u32() % 500000u);
+            coeff = 100000LL;
+            count = static_cast<int32_t>((next_u32() % 200u) + 5u); // loss_fp >= 100000
+        } else if (mode == 3u) {
+            count = 100001 + static_cast<int32_t>(next_u32() % 50000u); // count > 100000 fallback
+        } else if (mode == 4u) {
+            attr = -static_cast<int64_t>((next_u32() % 100000u) + 1u); // negative base
+        }
+
+        const uint32_t seed = next_u32();
+        const uint32_t init_cnt = next_u32() & 0xFFFFu;
+        uint32_t cnt_fast = init_cnt;
+        uint32_t cnt_ref  = init_cnt;
+        const int64_t base = MulDiv100000(MulDiv100000(attr, mult), coeff);
+        bool skipped = false;
+        const int32_t got = ComputeExactAttritionLostCount(base, rel, count, seed, cnt_fast, skipped);
+        const int32_t ref = RefAttritionLostCount(attr, mult, coeff, rel, count, seed, cnt_ref);
+        if (got != ref || cnt_fast != cnt_ref) {
+            return false;
+        }
+    }
+
+    // 4. Verify amt_fp < 100000 (0, positive fractional, negative) always yields count < 1 (no PRNG step)
+    static constexpr int64_t kSubOneAmts[] = {-1000000LL, -100000LL, -1LL, 0LL, 1LL, 50000LL, 99999LL};
+    for (int64_t amt_fp : kSubOneAmts) {
+        if (!(amt_fp < 100000LL)) return false;
+        if (static_cast<int32_t>(amt_fp / 100000LL) >= 1) return false;
+    }
+    if (static_cast<int32_t>(100000LL / 100000LL) != 1) {
         return false;
     }
+    return true;
+}
+
+bool TestHasZeroManpowerDeficit() noexcept {
+    alignas(16) uint8_t unit_buf[0x440]{};
+    uint8_t* const mp_pool = unit_buf + 0x3D0;
+
+    auto set_pool = [&](const ManpowerEntry* cur_arr, int32_t cur_cnt,
+                        const ManpowerEntry* max_arr, int32_t max_cnt) noexcept {
+        *reinterpret_cast<const ManpowerEntry**>(mp_pool + 0x10) = cur_arr;
+        *reinterpret_cast<int32_t*>(mp_pool + 0x1C) = cur_cnt;
+        *reinterpret_cast<const ManpowerEntry**>(mp_pool + 0x30) = max_arr;
+        *reinterpret_cast<int32_t*>(mp_pool + 0x3C) = max_cnt;
+    };
+
+    // Null unit -> conservative false
+    if (HasZeroManpowerDeficit(nullptr)) return false;
+
+    // Empty max_arr -> always zero deficit (true)
+    set_pool(nullptr, 0, nullptr, 0);
+    if (!HasZeroManpowerDeficit(unit_buf)) return false;
+
+    // 1-tag full (cur == max) -> true
+    const ManpowerEntry max_10k[1] = {{7, 10000}};
+    const ManpowerEntry cur_10k[1] = {{7, 10000}};
+    set_pool(cur_10k, 1, max_10k, 1);
+    if (!HasZeroManpowerDeficit(unit_buf)) return false;
+
+    // 1-tag overfull (cur > max) -> true
+    const ManpowerEntry cur_12k[1] = {{7, 12000}};
+    set_pool(cur_12k, 1, max_10k, 1);
+    if (!HasZeroManpowerDeficit(unit_buf)) return false;
+
+    // 1-tag overfull with cur_cnt == 2 where entry 0 matches tag -> true (0x00CC7C40 returns on index 0)
+    const ManpowerEntry cur_two[2] = {{7, 10000}, {9, 500}};
+    set_pool(cur_two, 2, max_10k, 1);
+    if (!HasZeroManpowerDeficit(unit_buf)) return false;
+
+    // 1-tag deficit (cur < max) -> false
+    const ManpowerEntry cur_9999[1] = {{7, 9999}};
+    set_pool(cur_9999, 1, max_10k, 1);
+    if (HasZeroManpowerDeficit(unit_buf)) return false;
+
+    // 1-tag deficit with empty cur_arr and max > 0 -> false
+    set_pool(nullptr, 0, max_10k, 1);
+    if (HasZeroManpowerDeficit(unit_buf)) return false;
+
+    // 1-tag zero max with empty cur_arr -> true
+    const ManpowerEntry max_zero[1] = {{7, 0}};
+    set_pool(nullptr, 0, max_zero, 1);
+    if (!HasZeroManpowerDeficit(unit_buf)) return false;
+
+    // 1-tag tag mismatch at index 0 -> conservative false (handles dynamic tag aliasing via 0x015AD060)
+    const ManpowerEntry cur_other[1] = {{9, 10000}};
+    set_pool(cur_other, 1, max_10k, 1);
+    if (HasZeroManpowerDeficit(unit_buf)) return false;
+
+    // 2-tag cases (full and deficit) -> conservative false (delegates to 0x015AD060)
+    const ManpowerEntry max_two[2] = {{7, 6000}, {9, 4000}};
+    const ManpowerEntry cur_two_full[2] = {{7, 6000}, {9, 4000}};
+    const ManpowerEntry cur_two_def[2]  = {{7, 6000}, {9, 3500}};
+    set_pool(cur_two_full, 2, max_two, 2);
+    if (HasZeroManpowerDeficit(unit_buf)) return false;
+    set_pool(cur_two_def, 2, max_two, 2);
+    if (HasZeroManpowerDeficit(unit_buf)) return false;
+
     return true;
 }
 
@@ -2982,7 +3612,7 @@ bool TestEquipPoolIsAllZeroSse2() noexcept {
 // =============================================================================
 // Public API
 // =============================================================================
-void InstallMdSimAccelHooks(uintptr_t base,
+void InstallUnitAiAccelHooks(uintptr_t base,
                             const hoi4_sigs::ResolvedSigs& sigs,
                             uint32_t& hooks_installed,
                             uint32_t& hooks_failed) noexcept {
@@ -3093,12 +3723,12 @@ void InstallMdSimAccelHooks(uintptr_t base,
     InstallTfModWeatherSkipStub(base, sigs, hooks_installed, hooks_failed);
 }
 
-void OnMdSimSessionReset() noexcept {
+void OnUnitAiSessionReset() noexcept {
     g_md_session_epoch.fetch_add(1u, std::memory_order_release);
 }
 
-void GetMdSimAccelStats(MdSimAccelStats& out) noexcept {
-    out = MdSimAccelStats{};
+void GetUnitAiAccelStats(UnitAiAccelStats& out) noexcept {
+    out = UnitAiAccelStats{};
     out.hooks_installed = g_md_hooks_installed.load(std::memory_order_relaxed);
     out.hooks_failed    = g_md_hooks_failed.load(std::memory_order_relaxed);
     for (uint32_t i = 0u; i < kMdStatShards; ++i) {
@@ -3114,8 +3744,9 @@ void GetMdSimAccelStats(MdSimAccelStats& out) noexcept {
     out.tf_mod_weather_skips = 0u;
 }
 
-bool RunMdSimAccelUnitTests() noexcept {
+bool RunUnitAiAccelUnitTests() noexcept {
     if (!TestCounterPrngAndAttrition()) return false;
+    if (!TestHasZeroManpowerDeficit())  return false;
     if (!TestCompSubtractAndOverlap())  return false;
     if (!TestRoleEntryCacheLazyHoist()) return false;
     if (!TestEquipPoolIsAllZeroSse2())  return false;

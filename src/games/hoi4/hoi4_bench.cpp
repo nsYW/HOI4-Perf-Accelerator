@@ -12,7 +12,7 @@
 #include "hoi4_supply_pwch.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_jzmc_accel.h"
-#include "hoi4_md_sim_accel.h"
+#include "hoi4_unit_ai_accel.h"
 #include "hoi4_render_accel.h"
 #include "hoi4_version.h"
 #include "hook_util.h"
@@ -329,12 +329,12 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
     hoi4_accel::SupplyPwchStats spw{};
     hoi4_accel::KswiJitStats ksw{};
     hoi4_accel::JzmcAccelStats jzm{};
-    hoi4_accel::MdSimAccelStats mds{};
+    hoi4_accel::UnitAiAccelStats uai{};
     hoi4_accel::RenderAccelStats rnd{};
     hoi4_accel::GetSupplyPwchStats(spw);
     hoi4_accel::GetKswiJitStats(ksw);
     hoi4_accel::GetJzmcAccelStats(jzm);
-    hoi4_accel::GetMdSimAccelStats(mds);
+    hoi4_accel::GetUnitAiAccelStats(uai);
     hoi4_accel::GetRenderAccelStats(rnd);
     fprintf(fp, "SupplyPWCH: hooks=%u | dijk(hit=%llu miss=%llu) rail_skip=%llu nav_skip=%llu tls_memo=%llu hub_hoist=%llu sparse_ret=%llu/%llu\n",
             sim.supply_pwch_hooked,
@@ -368,23 +368,22 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(jzm.sv_eval_ext_hits),
             static_cast<unsigned long long>(jzm.strhash_cache_hits),
             static_cast<unsigned long long>(jzm.trade_scan_fast_hits));
-    fprintf(fp, "SimFast2  : hooks=%u | ai_role=%llu diplo_skip=%llu reinf=%llu attr=%llu(prng_skip=%llu) nav_spot=%llu comp0=%llu tf_wx=%llu\n",
-            sim.md_sim_accel_hooked,
-            static_cast<unsigned long long>(mds.ai_role_cache_hits),
-            static_cast<unsigned long long>(mds.diplo_empty_skips),
-            static_cast<unsigned long long>(mds.reinf_fast_calls),
-            static_cast<unsigned long long>(mds.attrition_fast_calls),
-            static_cast<unsigned long long>(mds.attrition_prng_skips),
-            static_cast<unsigned long long>(mds.naval_spot_skips),
-            static_cast<unsigned long long>(mds.comp_zero_alloc_hits),
-            static_cast<unsigned long long>(mds.tf_mod_weather_skips));
-    fprintf(fp, "RenderFast: hooks=%u | r2d=%llu(leaf_skip=%llu) qt=%llu(empty=%llu) dec_bkt=%llu ovl=%llu\n",
+    fprintf(fp, "UnitAiFast: hooks=%u | ai_role=%llu diplo_skip=%llu reinf=%llu attr=%llu(prng_skip=%llu) nav_spot=%llu comp0=%llu tf_wx=%llu\n",
+            sim.unit_ai_accel_hooked,
+            static_cast<unsigned long long>(uai.ai_role_cache_hits),
+            static_cast<unsigned long long>(uai.diplo_empty_skips),
+            static_cast<unsigned long long>(uai.reinf_fast_calls),
+            static_cast<unsigned long long>(uai.attrition_fast_calls),
+            static_cast<unsigned long long>(uai.attrition_prng_skips),
+            static_cast<unsigned long long>(uai.naval_spot_skips),
+            static_cast<unsigned long long>(uai.comp_zero_alloc_hits),
+            static_cast<unsigned long long>(uai.tf_mod_weather_skips));
+    fprintf(fp, "RenderFast: hooks=%u | r2d=%llu(leaf_skip=%llu) dec_bkt=%llu loc_h=%llu ovl=%llu\n",
             sim.render_accel_hooked,
             static_cast<unsigned long long>(rnd.render2d_calls),
             static_cast<unsigned long long>(rnd.render2d_leaf_skips),
-            static_cast<unsigned long long>(rnd.quadtree_calls),
-            static_cast<unsigned long long>(rnd.quadtree_empty_skip),
             static_cast<unsigned long long>(rnd.dec_cat_bucket_hits),
+            static_cast<unsigned long long>(rnd.loc_hash_hits),
             static_cast<unsigned long long>(rnd.overlay_gather_hits));
     fprintf(fp, "zlib-ng   : hooks=%u (def=%d inf=%d crc32=%d adler32=%d) | def_inits=%llu inf_inits=%llu\n",
             zng.hooks_installed,

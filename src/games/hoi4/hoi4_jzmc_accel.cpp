@@ -9,7 +9,6 @@
 #include "hoi4_late_accel.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
-#include "bit_matrix.h"
 #include "exact_fixed_math.h"
 #include "robin_hood_flat.h"
 #include "script_var_fast.h"
@@ -43,26 +42,57 @@ struct alignas(64) JzmcStatShard {
 
 alignas(64) JzmcStatShard g_stat_shards[kStatShards]{};
 std::atomic<uint32_t>     g_next_stat_shard{0u};
-thread_local uint32_t     t_stat_shard_id = 0xFFFFFFFFu;
+thread_local JzmcStatShard* t_stat_shard_ptr = nullptr;
+thread_local uint32_t       t_shadow_hit_batch  = 0u;
+thread_local uint32_t       t_zero_reject_batch = 0u;
 
 __forceinline JzmcStatShard& LocalStats() noexcept {
-    uint32_t id = t_stat_shard_id;
-    if (id == 0xFFFFFFFFu) {
-        id = g_next_stat_shard.fetch_add(1u, std::memory_order_relaxed) & (kStatShards - 1u);
-        t_stat_shard_id = id;
+    JzmcStatShard* p = t_stat_shard_ptr;
+    if (!p) {
+        const uint32_t id = g_next_stat_shard.fetch_add(1u, std::memory_order_relaxed) & (kStatShards - 1u);
+        p = &g_stat_shards[id];
+        t_stat_shard_ptr = p;
     }
-    return g_stat_shards[id];
+    return *p;
 }
 
 __forceinline void IncStat(std::atomic<uint64_t>& counter) noexcept {
     counter.store(counter.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
 }
 
+__forceinline void IncShadowHitBatched() noexcept {
+    if (++t_shadow_hit_batch >= 64u) {
+        auto& c = LocalStats().jzmc_shadow_hits;
+        c.store(c.load(std::memory_order_relaxed) + 64u, std::memory_order_relaxed);
+        t_shadow_hit_batch = 0u;
+    }
+}
+
+__forceinline void IncZeroRejectBatched() noexcept {
+    if (++t_zero_reject_batch >= 64u) {
+        auto& c = LocalStats().jzmc_zero_rejects;
+        c.store(c.load(std::memory_order_relaxed) + 64u, std::memory_order_relaxed);
+        t_zero_reject_batch = 0u;
+    }
+}
+
+__forceinline void FlushLocalShadowBatches() noexcept {
+    if (t_shadow_hit_batch != 0u) {
+        auto& c = LocalStats().jzmc_shadow_hits;
+        c.store(c.load(std::memory_order_relaxed) + t_shadow_hit_batch, std::memory_order_relaxed);
+        t_shadow_hit_batch = 0u;
+    }
+    if (t_zero_reject_batch != 0u) {
+        auto& c = LocalStats().jzmc_zero_rejects;
+        c.store(c.load(std::memory_order_relaxed) + t_zero_reject_batch, std::memory_order_relaxed);
+        t_zero_reject_batch = 0u;
+    }
+}
+
 // =============================================================================
 // Global Epochs & Shared Binary Types
 // =============================================================================
 alignas(64) std::atomic<uint32_t> g_session_epoch{1u};
-alignas(64) std::atomic<uint64_t> g_varmap_epoch{1u};
 
 struct ModEntry {
     uint32_t id;
@@ -151,7 +181,8 @@ using FnScopeSetI32      = void(__fastcall*)(void* scope, int32_t val, uint8_t f
 using FnScopeSetU64      = void(__fastcall*)(void* scope, uint64_t val, uint8_t flag);
 using FnScriptValEval    = int64_t*(__fastcall*)(const uint8_t* sv, int64_t* out, void* a3, void* a4, uint8_t a5);
 
-constexpr uint32_t kMaxCachedModIds   = 4096u;
+constexpr uint32_t kMaxCachedModIds   = 8192u;
+constexpr uint32_t kPresenceWords     = kMaxCachedModIds / 64u;
 constexpr uint32_t kShadowSlots       = 1024u;
 constexpr uint32_t kShadowMask        = kShadowSlots - 1u;
 constexpr uint32_t kShadowProbe       = 4u;
@@ -201,8 +232,8 @@ struct alignas(64) JzmcShadowSlot {
     uint8_t                has_high_id   = 0u;
     uint8_t                unique_sorted = 0u;
     uint16_t               pad_hdr       = 0u;
-    alignas(64) uint64_t   presence[64]{};    // 512 bytes: bitmask for mod_id in [0, 4096)
-    alignas(64) uint16_t   word_prefix[64]{}; // 128 bytes: cumulative popcount before presence[w]
+    alignas(64) uint64_t   presence[kPresenceWords]{};    // 1024 bytes: bitmask for mod_id in [0, 8192)
+    alignas(64) uint16_t   word_prefix[kPresenceWords]{}; // 256 bytes: cumulative popcount before presence[w]
 };
 
 alignas(64) JzmcShadowSlot g_shadow_slots[kShadowSlots]{};
@@ -301,8 +332,8 @@ void PublishShadowInternal(const CModifierView* mod) noexcept {
         return;
     }
 
-    uint64_t bits[64]{};
-    uint16_t prefix[64]{};
+    uint64_t bits[kPresenceWords]{};
+    uint16_t prefix[kPresenceWords]{};
     uint32_t min_id = 0xFFFFFFFFu;
     uint32_t max_id = 0u;
     uint8_t  has_high = 0u;
@@ -311,6 +342,7 @@ void PublishShadowInternal(const CModifierView* mod) noexcept {
     if (sz > 0) {
         min_id = data[0].id;
         max_id = data[sz - 1].id;
+        int32_t low_count = 0;
         uint32_t prev_id = 0u;
         for (int32_t i = 0; i < sz; ++i) {
             const uint32_t id = data[i].id;
@@ -320,18 +352,18 @@ void PublishShadowInternal(const CModifierView* mod) noexcept {
             prev_id = id;
             if (id < kMaxCachedModIds) {
                 bits[id >> 6u] |= (1ULL << (id & 63u));
+                ++low_count;
             } else {
                 has_high = 1u;
-                uniq_sorted = 0u;
             }
         }
         if (uniq_sorted != 0u) {
             uint16_t acc = 0u;
-            for (uint32_t w = 0u; w < 64u; ++w) {
+            for (uint32_t w = 0u; w < kPresenceWords; ++w) {
                 prefix[w] = acc;
                 acc = static_cast<uint16_t>(acc + Popcnt64Swar(bits[w]));
             }
-            if (static_cast<int32_t>(acc) != sz) {
+            if (static_cast<int32_t>(acc) != low_count) {
                 uniq_sorted = 0u;
             }
         }
@@ -372,7 +404,7 @@ void PublishShadowInternal(const CModifierView* mod) noexcept {
     std::atomic_ref<uint32_t>(slot.max_id).store(max_id, std::memory_order_relaxed);
     std::atomic_ref<uint8_t>(slot.has_high_id).store(has_high, std::memory_order_relaxed);
     std::atomic_ref<uint8_t>(slot.unique_sorted).store(uniq_sorted, std::memory_order_relaxed);
-    for (uint32_t w = 0u; w < 64u; ++w) {
+    for (uint32_t w = 0u; w < kPresenceWords; ++w) {
         std::atomic_ref<uint64_t>(slot.presence[w]).store(bits[w], std::memory_order_relaxed);
         std::atomic_ref<uint16_t>(slot.word_prefix[w]).store(prefix[w], std::memory_order_relaxed);
     }
@@ -1044,7 +1076,7 @@ __forceinline uint32_t Hash61Exact(const char* s) noexcept {
 }
 
 // =============================================================================
-// D4: TradeEligibleScan Per-Country BitMatrix512 Row + 3-Stage MLP Prefetch
+// D4: TradeEligibleScan Canonical Per-Country Cache + L1D-First Partner Filter
 // =============================================================================
 using FnArr24Resize = void(__fastcall*)(uint8_t* arr, int32_t new_size);
 
@@ -1053,15 +1085,24 @@ uint32_t              g_off_gs_tag_to_idx = 0u;
 uint32_t              g_off_gs_countries  = 0u;
 FnArr24Resize         g_fn_arr24_resize   = nullptr;
 
+constexpr uint32_t kTradeCanonSlots = 512u;
+
+struct alignas(64) TradeCanonSlot {
+    std::atomic<uint64_t>    epoch_and_cnt{0ULL}; // (uint64_t(session_epoch) << 32) | uint32_t(rel_cnt)
+    std::atomic<const void*> rels_ptr{nullptr};
+    std::atomic<const void*> dip_ptr{nullptr};
+    std::atomic<uint32_t>    c_raw{0u};
+};
+
+alignas(64) TradeCanonSlot g_trade_canon[kTradeCanonSlots]{};
+
 struct TradeScanTlsState {
     std::vector<TradePairItem24> local_items;
-    eng::algo::BitMatrix         row_bits; // 2 rows x 512 cols (row 0 = seen, row 1 = can_trade)
     bool                         initialized = false;
 
     void Prepare() {
         if (!initialized) {
             local_items.reserve(256u);
-            row_bits.Resize(2u, 512u);
             initialized = true;
         }
         local_items.clear();
@@ -1070,10 +1111,56 @@ struct TradeScanTlsState {
 
 thread_local TradeScanTlsState t_trade_tls{};
 
+__forceinline bool IsTradeCountryCanonical(int32_t c_idx,
+                                           uint32_t c_raw,
+                                           const uint8_t* dip,
+                                           const uint8_t* const* rels,
+                                           int32_t rel_cnt,
+                                           const uint32_t* tag_to_idx,
+                                           uint32_t cur_epoch) noexcept {
+    if (static_cast<uint32_t>(c_idx) >= kTradeCanonSlots || !dip || !rels || rel_cnt <= 0) {
+        return false;
+    }
+    const uint64_t want_ec =
+        (static_cast<uint64_t>(cur_epoch) << 32u) | static_cast<uint32_t>(rel_cnt);
+    TradeCanonSlot& slot = g_trade_canon[static_cast<uint32_t>(c_idx)];
+    if (slot.epoch_and_cnt.load(std::memory_order_acquire) == want_ec &&
+        slot.rels_ptr.load(std::memory_order_relaxed) == rels &&
+        slot.dip_ptr.load(std::memory_order_relaxed) == dip &&
+        slot.c_raw.load(std::memory_order_relaxed) == c_raw) {
+        return true;
+    }
+
+    // One-time per-(country, rels_ptr, rel_cnt, session_epoch) canonical structural verification:
+    // 1) dip+0x2D0->+8 maps to c_idx.
+    const uint8_t* const dip_ctry = *reinterpret_cast<const uint8_t* const*>(dip + 0x2D0);
+    if (!dip_ctry) return false;
+    const uint32_t dip_raw = *reinterpret_cast<const uint32_t*>(dip_ctry + 8);
+    const int32_t  dip_idx = (dip_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[dip_raw]);
+    if (dip_idx != c_idx) return false;
+
+    // 2) Every rels[k] is non-null, its partner tag (rel+0x50) maps to index k,
+    //    and its owning diplomacy manager (rel+0x1F0) is dip.
+    for (int32_t k = 0; k < rel_cnt; ++k) {
+        const uint8_t* const rel = rels[k];
+        if (!rel) return false;
+        const uint32_t r_raw = *reinterpret_cast<const uint32_t*>(rel + 0x50);
+        const int32_t  r_idx = (r_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[r_raw]);
+        if (r_idx != k) return false;
+        if (*reinterpret_cast<const uint8_t* const*>(rel + 0x1F0) != dip) return false;
+    }
+
+    slot.epoch_and_cnt.store(0ULL, std::memory_order_relaxed);
+    slot.rels_ptr.store(rels, std::memory_order_relaxed);
+    slot.dip_ptr.store(dip, std::memory_order_relaxed);
+    slot.c_raw.store(c_raw, std::memory_order_relaxed);
+    slot.epoch_and_cnt.store(want_ec, std::memory_order_release);
+    return true;
+}
+
 __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
                                            uint32_t c_raw,
-                                           int32_t c_ti_cnt,
-                                           const int64_t* c_ti_arr,
+                                           int32_t c_idx,
                                            uint32_t o_raw,
                                            int32_t o_idx,
                                            const uint32_t* tag_to_idx,
@@ -1091,23 +1178,36 @@ __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
         return 0u;
     }
     const uint32_t owner_raw = *reinterpret_cast<const uint32_t*>(rel + 0x50);
-    int32_t ti_cnt = c_ti_cnt;
-    const int64_t* ti_arr = c_ti_arr;
-    if (owner_raw != c_raw) {
-        const int32_t owner_idx = (owner_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[owner_raw]);
-        const uint8_t* const owner_ctry = all_countries[owner_idx];
-        ti_cnt = *reinterpret_cast<const int32_t*>(owner_ctry + 0xFC);
-        ti_arr = *reinterpret_cast<const int64_t* const*>(owner_ctry + 0xF0);
+    const int32_t  owner_idx = (owner_raw == o_raw)
+        ? o_idx
+        : ((owner_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[owner_raw]));
+    const uint8_t* const owner_ctry = all_countries[owner_idx];
+    if (!owner_ctry) {
+        return 0u;
     }
-    if (ti_cnt == 0) {
+    const int32_t ti_cnt = *reinterpret_cast<const int32_t*>(owner_ctry + 0xFC);
+    if (ti_cnt <= 0) {
+        return 0u;
+    }
+    const int64_t* const ti_arr = *reinterpret_cast<const int64_t* const*>(owner_ctry + 0xF0);
+    if (!ti_arr) {
         return 0u;
     }
     const uint8_t* const tgt_obj = *reinterpret_cast<const uint8_t* const*>(rel + 0x1F0);
+    if (!tgt_obj) {
+        return 0u;
+    }
     const uint8_t* const tgt_tag = *reinterpret_cast<const uint8_t* const*>(tgt_obj + 0x2D0);
+    if (!tgt_tag) {
+        return 0u;
+    }
     const uint32_t tgt_raw = *reinterpret_cast<const uint32_t*>(tgt_tag + 8);
-    const int32_t tgt_idx = (tgt_raw == o_raw)
-        ? o_idx
+    const int32_t  tgt_idx = (tgt_raw == c_raw)
+        ? c_idx
         : ((tgt_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[tgt_raw]));
+    if (static_cast<uint32_t>(tgt_idx) >= static_cast<uint32_t>(ti_cnt)) {
+        return 0u;
+    }
     return (ti_arr[tgt_idx] > 0LL) ? 1u : 0u;
 }
 
@@ -1123,6 +1223,61 @@ void PublishJzmcModifierShadow(const void* mod) noexcept {
 
 void InvalidateJzmcModifierShadow(const void* mod) noexcept {
     InvalidateShadowInternal(mod);
+}
+
+bool TryJzmcShadowOnly(const void* mod_raw, uint32_t mod_id, int64_t* out_val) noexcept {
+    if (mod_id >= kMaxCachedModIds || g_shadow_active_hint.load(std::memory_order_relaxed) == 0u) {
+        return false;
+    }
+    const auto* const mod = reinterpret_cast<const CModifierView*>(mod_raw);
+    const uintptr_t key = reinterpret_cast<uintptr_t>(mod);
+    const uint32_t s0 = HashPtrU32(key, kShadowMask);
+    for (uint32_t p = 0u; p < kShadowProbe; ++p) {
+        const uint32_t idx = (s0 + p) & kShadowMask;
+        if (g_shadow_keys[idx].load(std::memory_order_acquire) != key) {
+            continue;
+        }
+        const JzmcShadowSlot& slot = g_shadow_slots[idx];
+        const uint32_t sq1 = slot.seq.load(std::memory_order_acquire);
+        if ((sq1 & 1u) != 0u) return false;
+
+        const uintptr_t c_key  = slot.slot_key.load(std::memory_order_relaxed);
+        const uint32_t  c_val  = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(slot.valid)).load(std::memory_order_relaxed);
+        const int32_t   c_sz   = std::atomic_ref<int32_t>(const_cast<int32_t&>(slot.snap_size)).load(std::memory_order_relaxed);
+        const ModEntry* c_data = std::atomic_ref<const ModEntry*>(const_cast<const ModEntry*&>(slot.snap_data)).load(std::memory_order_relaxed);
+
+        const int32_t sz = mod->size;
+        const ModEntry* const data = mod->data;
+        if (c_key == key && c_val != 0u && c_data == data && c_sz == sz) {
+            const uint32_t w = mod_id >> 6u;
+            const uint64_t bit_mask = 1ULL << (mod_id & 63u);
+            const uint64_t word = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(slot.presence[w])).load(std::memory_order_relaxed);
+            if ((word & bit_mask) == 0ULL) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (slot.seq.load(std::memory_order_relaxed) == sq1) {
+                    *out_val = 0LL;
+                    IncZeroRejectBatched();
+                    return true;
+                }
+                return false;
+            }
+            const uint8_t  uniq = std::atomic_ref<uint8_t>(const_cast<uint8_t&>(slot.unique_sorted)).load(std::memory_order_relaxed);
+            const uint16_t wp   = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(slot.word_prefix[w])).load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.seq.load(std::memory_order_relaxed) == sq1 && uniq != 0u) {
+                const uint32_t rank = static_cast<uint32_t>(wp) + Popcnt64Swar(word & (bit_mask - 1ULL));
+                if (rank < static_cast<uint32_t>(sz) && data[rank].id == mod_id) {
+                    if (ApplyModFlagsExact(mod_id, data[rank].val, out_val)) {
+                        IncShadowHitBatched();
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
 }
 
 bool TryJzmcModifierGetValue(const void* mod_raw, uint32_t mod_id, int64_t* out_val) noexcept {
@@ -1543,6 +1698,7 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
 
     const uint32_t* const tag_to_idx = *reinterpret_cast<const uint32_t* const*>(gs + g_off_gs_tag_to_idx);
     const uint8_t* const* const all_countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_off_gs_countries);
+    const uint32_t cur_epoch = g_session_epoch.load(std::memory_order_acquire);
 
     TradeScanTlsState& tls = t_trade_tls;
     int32_t total_matched = 0;
@@ -1564,137 +1720,117 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
             uint8_t* const* const routes = *reinterpret_cast<uint8_t* const* const*>(sub + 0x788);
             const uint8_t* const dip     = *reinterpret_cast<const uint8_t* const*>(ctry + 0xF88);
             const uint8_t* const* const rels = *reinterpret_cast<const uint8_t* const* const*>(dip + 8);
+            const int32_t rel_cnt        = *reinterpret_cast<const int32_t*>(dip + 0x14);
 
-            const int32_t        c_ti_cnt = *reinterpret_cast<const int32_t*>(ctry + 0xFC);
-            const int64_t* const c_ti_arr = *reinterpret_cast<const int64_t* const*>(ctry + 0xF0);
+            const bool canonical = IsTradeCountryCanonical(
+                c_idx, c_raw, dip, rels, rel_cnt, tag_to_idx, cur_epoch);
 
-            // Clear per-country 512-bit seen & can_trade BitMatrix rows (128 bytes in L1D)
-            tls.row_bits.ClearAll();
-
-            // Prime 3-stage deep MLP prefetch pipeline
-            const int32_t p8_lim = (rcnt < 8) ? rcnt : 8;
-            for (int32_t p = 0; p < p8_lim; ++p) {
+            // Prime 1-stage route prefetch
+            const int32_t p4_lim = (rcnt < 4) ? rcnt : 4;
+            for (int32_t p = 0; p < p4_lim; ++p) {
                 if (uint8_t* const rp = routes[p]) {
                     _mm_prefetch(reinterpret_cast<const char*>(rp), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(rp + 0x40), _MM_HINT_T0);
                 }
             }
-            uint64_t prime_seen[8]{};
-            const int32_t p5_lim = (rcnt < 5) ? rcnt : 5;
-            for (int32_t p = 0; p < p5_lim; ++p) {
-                if (uint8_t* const rp = routes[p]) {
-                    const uint32_t oraw = *reinterpret_cast<const uint32_t*>(rp + 0x34);
-                    const int32_t  oidx = (oraw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[oraw]);
-                    if (static_cast<uint32_t>(oidx) < 512u) {
-                        const uint32_t w = static_cast<uint32_t>(oidx) >> 6u;
-                        const uint64_t bit = 1ULL << (static_cast<uint32_t>(oidx) & 63u);
-                        if ((prime_seen[w] & bit) != 0ULL) continue;
-                        prime_seen[w] |= bit;
-                    }
-                    if (oidx >= 0) {
-                        if (const uint8_t* const relp = rels[oidx]) {
-                            _mm_prefetch(reinterpret_cast<const char*>(relp + 0x2E8), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(relp + 0x260), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(relp + 0x50),  _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(relp + 0x1F0), _MM_HINT_T0);
+
+            if (canonical) {
+                for (int32_t k = 0; k < rcnt; ++k) {
+                    if (k + 4 < rcnt) {
+                        if (uint8_t* const r4 = routes[k + 4]) {
+                            _mm_prefetch(reinterpret_cast<const char*>(r4), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(r4 + 0x40), _MM_HINT_T0);
                         }
                     }
-                }
-            }
-
-            int32_t last_o_idx = -1;
-            uint8_t last_can   = 0u;
-
-            for (int32_t k = 0; k < rcnt; ++k) {
-                // Stage 0 (k+8): prefetch future CTradeRoute
-                if (k + 8 < rcnt) {
-                    if (uint8_t* const r8 = routes[k + 8]) {
-                        _mm_prefetch(reinterpret_cast<const char*>(r8), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(r8 + 0x40), _MM_HINT_T0);
-                    }
-                }
-                // Stage 1 (k+5): prefetch CDiplomaticRelation lines only for uncached partners
-                if (k + 5 < rcnt) {
-                    if (uint8_t* const r5 = routes[k + 5]) {
-                        const uint32_t o5_raw = *reinterpret_cast<const uint32_t*>(r5 + 0x34);
-                        const int32_t  o5_idx = (o5_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o5_raw]);
-                        if (o5_idx >= 0 &&
-                            (static_cast<uint32_t>(o5_idx) >= 512u ||
-                             !tls.row_bits.TestUnchecked(0u, static_cast<size_t>(o5_idx)))) {
-                            if (const uint8_t* const rel5 = rels[o5_idx]) {
-                                _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x2E8), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x260), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x50),  _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x1F0), _MM_HINT_T0);
-                            }
-                        }
-                    }
-                }
-                // Stage 2 (k+2): prefetch war[0x49] & tgt_obj[0x2D0] only for uncached non-blocked relations
-                if (k + 2 < rcnt && c_ti_cnt != 0) {
-                    if (uint8_t* const r2 = routes[k + 2]) {
-                        const uint32_t o2_raw = *reinterpret_cast<const uint32_t*>(r2 + 0x34);
-                        const int32_t  o2_idx = (o2_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o2_raw]);
-                        if (o2_idx >= 0 &&
-                            (static_cast<uint32_t>(o2_idx) >= 512u ||
-                             !tls.row_bits.TestUnchecked(0u, static_cast<size_t>(o2_idx)))) {
-                            if (const uint8_t* const rel2 = rels[o2_idx]) {
-                                const uint64_t bf2 =
-                                    *reinterpret_cast<const uint64_t*>(rel2 + 0x2F8) |
-                                    *reinterpret_cast<const uint64_t*>(rel2 + 0x260) |
-                                    *reinterpret_cast<const uint64_t*>(rel2 + 0x268);
-                                if (bf2 == 0ULL) {
-                                    if (const uint8_t* const w2 = *reinterpret_cast<const uint8_t* const*>(rel2 + 0x2E8)) {
-                                        _mm_prefetch(reinterpret_cast<const char*>(w2 + 0x40), _MM_HINT_T0);
-                                    }
-                                    if (const uint8_t* const t2 = *reinterpret_cast<const uint8_t* const*>(rel2 + 0x1F0)) {
-                                        _mm_prefetch(reinterpret_cast<const char*>(t2 + 0x2D0), _MM_HINT_T0);
+                    if (k + 2 < rcnt) {
+                        if (uint8_t* const r2 = routes[k + 2]) {
+                            const uint32_t o2_raw = *reinterpret_cast<const uint32_t*>(r2 + 0x34);
+                            const int32_t  o2_idx = (o2_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o2_raw]);
+                            if (static_cast<uint32_t>(o2_idx) < static_cast<uint32_t>(rel_cnt)) {
+                                const uint8_t* const other2 = all_countries[o2_idx];
+                                if (other2) {
+                                    const int32_t ti2_cnt = *reinterpret_cast<const int32_t*>(other2 + 0xFC);
+                                    if (static_cast<uint32_t>(c_idx) < static_cast<uint32_t>(ti2_cnt)) {
+                                        const int64_t* const ti2 = *reinterpret_cast<const int64_t* const*>(other2 + 0xF0);
+                                        if (ti2 && ti2[c_idx] > 0LL) {
+                                            if (const uint8_t* const rel2 = rels[o2_idx]) {
+                                                _mm_prefetch(reinterpret_cast<const char*>(rel2 + 0x260), _MM_HINT_T0);
+                                                _mm_prefetch(reinterpret_cast<const char*>(rel2 + 0x2E8), _MM_HINT_T0);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+
+                    uint8_t* const route = routes[k];
+                    if (!route) continue;
+                    const uint32_t o_raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
+                    const int32_t  o_idx = (o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o_raw]);
+
+                    if (static_cast<uint32_t>(o_idx) >= static_cast<uint32_t>(rel_cnt)) {
+                        continue;
+                    }
+                    // L1D-first trade-influence partner filter BEFORE touching ANY cache line of rels[o_idx]
+                    const uint8_t* const other_ctry = all_countries[o_idx];
+                    if (!other_ctry) continue;
+                    const int32_t o_ti_cnt = *reinterpret_cast<const int32_t*>(other_ctry + 0xFC);
+                    if (static_cast<uint32_t>(c_idx) >= static_cast<uint32_t>(o_ti_cnt)) continue;
+                    const int64_t* const o_ti_arr = *reinterpret_cast<const int64_t* const*>(other_ctry + 0xF0);
+                    if (!o_ti_arr || o_ti_arr[c_idx] <= 0LL) continue;
+
+                    // 2-CL relation check ONLY (never touches rel+0x50, rel+0x1F0, tgt_obj+0x2D0, tgt_tag+0x08)
+                    const uint8_t* const rel = rels[o_idx];
+                    if (!rel) continue;
+                    const uint64_t block_flags =
+                        *reinterpret_cast<const uint64_t*>(rel + 0x2F8) |
+                        *reinterpret_cast<const uint64_t*>(rel + 0x260) |
+                        *reinterpret_cast<const uint64_t*>(rel + 0x268);
+                    if (block_flags != 0ULL) continue;
+                    const uint8_t* const war = *reinterpret_cast<const uint8_t* const*>(rel + 0x2E8);
+                    if (war && war[0x49] == 0u) continue;
+
+                    ++total_matched;
+                    if (route[0x78] == 0u) continue;
+
+                    void* const other_ptr = ptr_tbl[o_idx];
+                    if (!other_ptr) {
+                        route[0x78] = 0u;
+                        continue;
+                    }
+                    tls.local_items.push_back(TradePairItem24{ other_ptr, self_ptr, route });
                 }
-
-                // Stage 3 (k): evaluate with BitMatrix512 row memoization
-                uint8_t* const route = routes[k];
-                if (!route) continue;
-                const uint32_t o_raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
-                const int32_t  o_idx = (o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o_raw]);
-
-                uint8_t can_trade = 0u;
-                if (static_cast<uint32_t>(o_idx) < 512u) {
-                    const size_t col = static_cast<size_t>(o_idx);
-                    if (tls.row_bits.TestUnchecked(0u, col)) {
-                        can_trade = tls.row_bits.TestUnchecked(1u, col) ? 1u : 0u;
-                    } else {
-                        can_trade = EvalCanTradeRelation(
-                            rels[o_idx], c_raw, c_ti_cnt, c_ti_arr, o_raw, o_idx, tag_to_idx, all_countries);
-                        tls.row_bits.Set(0u, col);
-                        if (can_trade != 0u) {
-                            tls.row_bits.Set(1u, col);
+            } else {
+                for (int32_t k = 0; k < rcnt; ++k) {
+                    if (k + 4 < rcnt) {
+                        if (uint8_t* const r4 = routes[k + 4]) {
+                            _mm_prefetch(reinterpret_cast<const char*>(r4), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(r4 + 0x40), _MM_HINT_T0);
                         }
                     }
-                } else if (o_idx == last_o_idx) {
-                    can_trade = last_can;
-                } else {
-                    can_trade = EvalCanTradeRelation(
-                        rels[o_idx], c_raw, c_ti_cnt, c_ti_arr, o_raw, o_idx, tag_to_idx, all_countries);
-                    last_o_idx = o_idx;
-                    last_can   = can_trade;
+
+                    uint8_t* const route = routes[k];
+                    if (!route) continue;
+                    const uint32_t o_raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
+                    const int32_t  o_idx = (o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o_raw]);
+
+                    if (!rels || static_cast<uint32_t>(o_idx) >= static_cast<uint32_t>(rel_cnt) ||
+                        !EvalCanTradeRelation(
+                            rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, all_countries)) {
+                        continue;
+                    }
+
+                    ++total_matched;
+                    if (route[0x78] == 0u) continue;
+
+                    void* const other_ptr = ptr_tbl[o_idx];
+                    if (!other_ptr) {
+                        route[0x78] = 0u;
+                        continue;
+                    }
+                    tls.local_items.push_back(TradePairItem24{ other_ptr, self_ptr, route });
                 }
-
-                if (can_trade == 0u) continue;
-
-                ++total_matched;
-                if (route[0x78] == 0u) continue;
-
-                void* const other_ptr = ptr_tbl[o_idx];
-                if (!other_ptr) {
-                    route[0x78] = 0u;
-                    continue;
-                }
-                tls.local_items.push_back(TradePairItem24{ other_ptr, self_ptr, route });
             }
         }
     } catch (...) {
@@ -1851,16 +1987,15 @@ void OnJzmcSessionReset() noexcept {
     }
     g_dyn_map_lock.clear(std::memory_order_release);
 
-    // 4. O(1) invalidate 16K SvPrehash table and bump telemetry epoch
+    // 4. Clear per-country canonical trade cache & O(1) invalidate 16K SvPrehash table
+    for (uint32_t i = 0u; i < kTradeCanonSlots; ++i) {
+        g_trade_canon[i].epoch_and_cnt.store(0ULL, std::memory_order_relaxed);
+    }
     g_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
-    g_varmap_epoch.fetch_add(1u, std::memory_order_acq_rel);
-}
-
-void BumpVarMapEpoch() noexcept {
-    g_varmap_epoch.fetch_add(1u, std::memory_order_release);
 }
 
 void GetJzmcAccelStats(JzmcAccelStats& out) noexcept {
+    FlushLocalShadowBatches();
     out = JzmcAccelStats{};
     for (uint32_t i = 0u; i < kStatShards; ++i) {
         const JzmcStatShard& s = g_stat_shards[i];
@@ -1953,6 +2088,51 @@ bool RunJzmcAccelUnitTests() noexcept {
             int64_t miss_v = -1LL;
             if (!TryJzmcModifierGetValue(&mv_small, 15u, &miss_v) || miss_v != 0LL) return false;
         }
+
+        // 1c. Mixed modifier with BOTH id < 8192 and id >= 8192:
+        //     id < 8192 MUST hit jzmc_shadow_hits (uniq_sorted preserved!),
+        //     absent id < 8192 MUST hit jzmc_zero_rejects, and id >= 8192 MUST fall back cleanly!
+        std::vector<uint8_t> big_db(10000u * 0x78u, 0u);
+        *reinterpret_cast<uint32_t*>(big_db.data() + 5000u * 0x78u + 0x60u) = (1u << 4u); // clamped [0, 100000]
+        const uint8_t* big_db_ptr = big_db.data();
+        g_mod_def_db_slot = &big_db_ptr;
+        OnJzmcSessionReset();
+
+        ModEntry mixed_entries[12]{
+            { 10u,   0u, 111LL },
+            { 64u,   0u, 222LL },
+            { 1000u, 0u, 333LL },
+            { 4095u, 0u, 444LL },
+            { 4096u, 0u, 555LL },
+            { 5000u, 0u, 150000LL }, // clamps to 100000
+            { 7000u, 0u, 777LL },
+            { 8191u, 0u, 888LL },
+            { 8192u, 0u, 999LL },
+            { 9000u, 0u, 1010LL },
+            { 9500u, 0u, 1111LL },
+            { 9900u, 0u, 1212LL }
+        };
+        CModifierView mv_mixed{ mixed_entries, 16, 12 };
+        PublishJzmcModifierShadow(&mv_mixed);
+
+        JzmcAccelStats st_before{};
+        GetJzmcAccelStats(st_before);
+
+        int64_t mv_out = -1LL;
+        if (!TryJzmcShadowOnly(&mv_mixed, 5000u, &mv_out) || mv_out != 100000LL) return false;
+        if (!TryJzmcShadowOnly(&mv_mixed, 8191u, &mv_out) || mv_out != 888LL) return false;
+        if (!TryJzmcShadowOnly(&mv_mixed, 4096u, &mv_out) || mv_out != 555LL) return false;
+        if (!TryJzmcShadowOnly(&mv_mixed, 4999u, &mv_out) || mv_out != 0LL) return false;
+        if (TryJzmcShadowOnly(&mv_mixed, 8192u, &mv_out)) return false;
+        if (TryJzmcShadowOnly(&mv_mixed, 9500u, &mv_out)) return false;
+        if (TryJzmcModifierGetValue(&mv_mixed, 9500u, &mv_out)) return false;
+
+        JzmcAccelStats st_after{};
+        GetJzmcAccelStats(st_after);
+        if (st_after.jzmc_shadow_hits < st_before.jzmc_shadow_hits + 3u) return false;
+        if (st_after.jzmc_zero_rejects < st_before.jzmc_zero_rejects + 1u) return false;
+
+        g_mod_def_db_slot = &db_ptr;
     }
 
     // --- Test 2: D3 CPdxStringHashMap::Find 64-entry TLS Hash61 cache + live bucket mutation safety ---
@@ -2059,21 +2239,134 @@ bool RunJzmcAccelUnitTests() noexcept {
         dyn_def_sv[9] = 0u; // non-constant / RNG expression
         int64_t eval_out = 0LL;
         if (TryFastScriptValEvalExt(eval_sv, &eval_out, nullptr, nullptr, 0u)) return false;
-
-        const uint64_t vep1 = g_varmap_epoch.load(std::memory_order_acquire);
-        BumpVarMapEpoch();
-        if (g_varmap_epoch.load(std::memory_order_acquire) != vep1 + 1u) return false;
     }
 
-    // --- Test 4: D4 BitMatrix512 row deduplication sanity ---
+    // --- Test 4: D4 Canonical L1D-first TradeEligibleScan (asymmetric trade influence + non-canonical fallback) ---
     {
-        eng::algo::BitMatrix bm(2u, 512u);
-        bm.Set(0u, 17u);
-        bm.Set(1u, 17u);
-        bm.Set(0u, 300u);
-        if (!bm.TestUnchecked(0u, 17u) || !bm.TestUnchecked(1u, 17u)) return false;
-        if (!bm.TestUnchecked(0u, 300u) || bm.TestUnchecked(1u, 300u)) return false;
-        if (bm.TestUnchecked(0u, 18u)) return false;
+        const auto saved_gs_slot    = g_gamestate_slot;
+        const auto saved_off_tag    = g_off_gs_tag_to_idx;
+        const auto saved_off_ctry   = g_off_gs_countries;
+        const auto saved_arr24_rsz  = g_fn_arr24_resize;
+
+        static std::vector<TradePairItem24> s_out_vec;
+        s_out_vec.clear();
+        struct FakeArr24 {
+            TradePairItem24* data;
+            int32_t          cap;
+            int32_t          size;
+        };
+        static FnArr24Resize s_fake_rsz = +[](uint8_t* arr_raw, int32_t new_sz) noexcept {
+            auto* a = reinterpret_cast<FakeArr24*>(arr_raw);
+            s_out_vec.resize(static_cast<size_t>(new_sz));
+            a->data = s_out_vec.data();
+            a->cap  = new_sz;
+            a->size = new_sz;
+        };
+
+        // 3 countries: idx 0 (dummy), idx 1 (self, raw=1), idx 2 (partner A, raw=2), idx 3 (partner B, raw=3)
+        uint32_t tag_to_idx[8]{ 0u, 1u, 2u, 3u, 0u, 0u, 0u, 0u };
+        alignas(16) uint8_t ctry0[0x1210]{};
+        alignas(16) uint8_t ctry1[0x1210]{};
+        alignas(16) uint8_t ctry2[0x1210]{};
+        alignas(16) uint8_t ctry3[0x1210]{};
+        *reinterpret_cast<uint32_t*>(ctry1 + 8) = 1u;
+        *reinterpret_cast<uint32_t*>(ctry2 + 8) = 2u;
+        *reinterpret_cast<uint32_t*>(ctry3 + 8) = 3u;
+
+        // Deliberately asymmetric trade influence:
+        // ctry1 has c_ti_cnt == 0 (proving we must check partner's ti_arr[c_idx], NOT self's!)
+        // ctry2 has ti_arr[1] = 500 > 0 (eligible!)
+        // ctry3 has ti_arr[1] = 0 (filtered out in L1D without touching rel3!)
+        int64_t ti2[4]{ 0LL, 500LL, 0LL, 0LL };
+        int64_t ti3[4]{ 0LL, 0LL,   0LL, 0LL };
+        *reinterpret_cast<int32_t*>(ctry1 + 0xFC) = 0;
+        *reinterpret_cast<int64_t**>(ctry1 + 0xF0) = nullptr;
+        *reinterpret_cast<int32_t*>(ctry2 + 0xFC) = 4;
+        *reinterpret_cast<int64_t**>(ctry2 + 0xF0) = ti2;
+        *reinterpret_cast<int32_t*>(ctry3 + 0xFC) = 4;
+        *reinterpret_cast<int64_t**>(ctry3 + 0xF0) = ti3;
+
+        alignas(16) uint8_t dip1[0x2E0]{};
+        *reinterpret_cast<uint8_t**>(dip1 + 0x2D0) = ctry1;
+        alignas(16) uint8_t rel0[0x310]{}, rel1[0x310]{}, rel2[0x310]{}, rel3[0x310]{};
+        auto init_rel = [&](uint8_t* r, uint32_t partner_raw) {
+            *reinterpret_cast<uint32_t*>(r + 0x50) = partner_raw;
+            *reinterpret_cast<uint8_t**>(r + 0x1F0) = dip1;
+        };
+        init_rel(rel0, 0u);
+        init_rel(rel1, 1u);
+        init_rel(rel2, 2u);
+        init_rel(rel3, 3u);
+        const uint8_t* rels1[4]{ rel0, rel1, rel2, rel3 };
+        *reinterpret_cast<const uint8_t* const**>(dip1 + 8) = rels1;
+        *reinterpret_cast<int32_t*>(dip1 + 0x14) = 4;
+        *reinterpret_cast<uint8_t**>(ctry1 + 0xF88) = dip1;
+
+        alignas(16) uint8_t route_to_2[0x80]{};
+        alignas(16) uint8_t route_to_3[0x80]{};
+        *reinterpret_cast<uint32_t*>(route_to_2 + 0x34) = 2u;
+        route_to_2[0x78] = 1u;
+        *reinterpret_cast<uint32_t*>(route_to_3 + 0x34) = 3u;
+        route_to_3[0x78] = 1u;
+        uint8_t* routes1[2]{ route_to_2, route_to_3 };
+        alignas(16) uint8_t sub1[0x7A0]{};
+        *reinterpret_cast<uint8_t***>(sub1 + 0x788) = routes1;
+        *reinterpret_cast<int32_t*>(sub1 + 0x794) = 2;
+        *reinterpret_cast<uint8_t**>(ctry1 + 0x11F8) = sub1;
+
+        const uint8_t* all_ctrys[4]{ ctry0, ctry1, ctry2, ctry3 };
+        alignas(16) uint8_t fake_gs[0x400]{};
+        *reinterpret_cast<const uint32_t**>(fake_gs + 0x340) = tag_to_idx;
+        *reinterpret_cast<const uint8_t* const**>(fake_gs + 0x310) = all_ctrys;
+        const uint8_t* gs_ptr = fake_gs;
+
+        g_gamestate_slot    = &gs_ptr;
+        g_off_gs_tag_to_idx = 0x340u;
+        g_off_gs_countries  = 0x310u;
+        g_fn_arr24_resize   = s_fake_rsz;
+        OnJzmcSessionReset();
+
+        const uint8_t* src_ctrys[1]{ ctry1 };
+        const uint8_t* const* src_hdr = src_ctrys;
+        FakeArr24 out_arr{};
+        void* ptr_tbl[4]{ nullptr, reinterpret_cast<void*>(0x1111u), reinterpret_cast<void*>(0x2222u), reinterpret_cast<void*>(0x3333u) };
+        void* const* ptr_tbl_hdr = ptr_tbl;
+        std::atomic<int32_t> total_atom{0};
+        struct FakeR13 {
+            void* const* const* ptr_tbl_ptr;
+            std::atomic<int32_t>* total_ptr;
+        } r13_obj{ &ptr_tbl_hdr, &total_atom };
+        std::atomic<int32_t> spin{0};
+        struct FakeCtx {
+            const uint8_t* const* const* src_ptr;
+            FakeArr24* out_ptr;
+            FakeR13* r13_ptr;
+            std::atomic<int32_t>* lock_ptr;
+        } ctx{ &src_hdr, &out_arr, &r13_obj, &spin };
+        const int32_t rng[2]{ 0, 1 };
+
+        // Pass 1 (verifies & caches canonical) + Pass 2 (hits TradeCanonSlot cache)
+        if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
+        if (total_atom.load() != 1 || out_arr.size != 1 || s_out_vec[0].route != route_to_2) return false;
+        if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
+        if (total_atom.load() != 2 || out_arr.size != 2 || s_out_vec[1].route != route_to_2) return false;
+
+        // Block rel2 via +0x260 -> must reject cleanly
+        *reinterpret_cast<uint64_t*>(rel2 + 0x260) = 1ULL;
+        if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
+        if (total_atom.load() != 2 || out_arr.size != 2) return false;
+
+        // Non-canonical fallback (null slot in rels1[3] + session reset) -> exact parity
+        *reinterpret_cast<uint64_t*>(rel2 + 0x260) = 0ULL;
+        rels1[3] = nullptr;
+        OnJzmcSessionReset();
+        if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
+        if (total_atom.load() != 3 || out_arr.size != 3 || s_out_vec[2].route != route_to_2) return false;
+
+        g_gamestate_slot    = saved_gs_slot;
+        g_off_gs_tag_to_idx = saved_off_tag;
+        g_off_gs_countries  = saved_off_ctry;
+        g_fn_arr24_resize   = saved_arr24_rsz;
     }
 
     OnJzmcSessionReset();

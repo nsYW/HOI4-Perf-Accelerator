@@ -14,7 +14,7 @@ struct ResolvedSigs;
 
 namespace hoi4_accel {
 
-struct MdSimAccelStats {
+struct UnitAiAccelStats {
     uint32_t hooks_installed = 0;
     uint32_t hooks_failed    = 0;
     uint64_t ai_role_cache_hits   = 0;
@@ -27,10 +27,10 @@ struct MdSimAccelStats {
     uint64_t tf_mod_weather_skips = 0;
 };
 
-void InstallMdSimAccelHooks(uintptr_t base, const hoi4_sigs::ResolvedSigs& sigs,
-                            uint32_t& hooks_installed, uint32_t& hooks_failed) noexcept;
-void OnMdSimSessionReset() noexcept;
-void GetMdSimAccelStats(MdSimAccelStats& out) noexcept;
-bool RunMdSimAccelUnitTests() noexcept;
+void InstallUnitAiAccelHooks(uintptr_t base, const hoi4_sigs::ResolvedSigs& sigs,
+                             uint32_t& hooks_installed, uint32_t& hooks_failed) noexcept;
+void OnUnitAiSessionReset() noexcept;
+void GetUnitAiAccelStats(UnitAiAccelStats& out) noexcept;
+bool RunUnitAiAccelUnitTests() noexcept;
 
 } // namespace hoi4_accel

@@ -481,6 +481,13 @@ struct ResolvedSigs {
     uint32_t rva_decision_cat_list_upd   = 0; // Decision category list update
     uint32_t rva_decision_cat_alert_upd  = 0; // Decision category alert update
     uint32_t rva_gather_overlay_gui      = 0; // CGraphics gather overlay GUI objects
+    uint32_t rva_dec_mgr_rebuild         = 0; // CDecisionManager::RebuildAvailableDecisions
+    uint32_t rva_dec_mgr_clear           = 0; // CDecisionManager::Clear
+    uint32_t rva_dec_mgr_dtor            = 0; // CDecisionManager::~CDecisionManager
+    uint32_t rva_loc_find_by_hash        = 0; // CLocalisation::FindByHash
+    uint32_t rva_loc_mutator1            = 0; // CLocalisation table mutator 1
+    uint32_t rva_loc_mutator2            = 0; // CLocalisation table mutator 2
+    uint32_t rva_loc_mutator3            = 0; // CLocalisation table mutator 3
 
     // Dynamically extracted struct offsets (0 = unresolved -> hook disabled safely)
     uint32_t off_task_impl              = 0; // CTask -> task_impl* (0x18)
@@ -738,6 +745,13 @@ struct ResolvedSigs {
     uint8_t  near_decision_cat_list_upd  = 0;
     uint8_t  near_decision_cat_alert_upd = 0;
     uint8_t  near_gather_overlay_gui     = 0;
+    uint8_t  near_dec_mgr_rebuild        = 0;
+    uint8_t  near_dec_mgr_clear          = 0;
+    uint8_t  near_dec_mgr_dtor           = 0;
+    uint8_t  near_loc_find_by_hash       = 0;
+    uint8_t  near_loc_mutator1           = 0;
+    uint8_t  near_loc_mutator2           = 0;
+    uint8_t  near_loc_mutator3           = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;

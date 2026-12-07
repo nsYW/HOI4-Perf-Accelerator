@@ -2,7 +2,7 @@
 // -----------------------------------------------------------------------------
 // HOI4-Perf-Accelerator: Module D — J-ZMC Modifier Shadow, Non-Tooltip
 // Dynamic Modifier AddToModifier, Zero-Alloc ScriptVar & Extended ScriptValEval,
-// CPdxStringHashMap TLS Cache, and TradeEligibleScan BitMatrix512 Fast-Path.
+// CPdxStringHashMap TLS Cache, and Canonical L1D-First TradeEligibleScan Fast-Path.
 //
 // Baseline x86-64 (SSE2-only), thread-safe, 100% bit-exact, zero heap leaks.
 // -----------------------------------------------------------------------------
@@ -40,20 +40,22 @@ void InstallJzmcAccelHooks(uintptr_t base,
 // Clears all session-scoped shadows/caches on campaign load / world reset.
 void OnJzmcSessionReset() noexcept;
 
-// Invalidates negative variable-lookup side-tables when any CVariableMap mutates.
-void BumpVarMapEpoch() noexcept;
-
 // Aggregates lock-free per-thread telemetry counters into `out`.
 void GetJzmcAccelStats(JzmcAccelStats& out) noexcept;
 
 // -----------------------------------------------------------------------------
-// D1: J-ZMC 512B Modifier Shadow + Range-Reject & Baseline SSE2 Small-Mod Scan
+// D1: J-ZMC 1 KB Modifier Shadow + Range-Reject & Baseline SSE2 Small-Mod Scan
 // -----------------------------------------------------------------------------
 // Evaluates CModifier::GetValue(mod, mod_id) -> 64-bit fixed-point value.
 // Returns true and writes exact result to `*out_val` when resolved by J-ZMC
 // shadow, range-reject, or SSE2 small-array scan (size <= 8); returns false to
 // fall back to the caller's branchless binary search / slow DLC path.
 bool TryJzmcModifierGetValue(const void* mod, uint32_t mod_id, int64_t* out_val) noexcept;
+
+// Fast Tier-1 J-ZMC shadow-only lookup for DetourModifierGetValue's outlined
+// `sz > 8` slow path (caller already verified `sz > 8`, `data != nullptr`, and
+// `data[0].id <= mod_id <= data[sz - 1].id`). Zero redundant Tier 2/3 checks.
+bool TryJzmcShadowOnly(const void* mod_raw, uint32_t mod_id, int64_t* out_val) noexcept;
 
 // Manual shadow publish / invalidate hooks (also invoked automatically by
 // CCountry::CalcModifier, CModifier::AddSingle, CModifier::Clear, ~CModifier).
@@ -83,7 +85,7 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
 bool TryFastStrHashMapFind(const void* map, const void* key_str, void** out_result) noexcept;
 
 // -----------------------------------------------------------------------------
-// D4: TradeEligibleScan Per-Country BitMatrix512 Row + 3-Stage MLP Prefetch
+// D4: TradeEligibleScan Canonical Per-Country Cache + L1D-First Partner Filter
 // -----------------------------------------------------------------------------
 // Exact drop-in fast-path matching DetourTradeEligibleScan(ctx_raw, range).
 // Returns true if executed completely, false if required runtime globals are unbound.
