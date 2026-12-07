@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 使用文档与已知兼容说明 / Documentation & Compatibility Notes
+    url: https://github.com/nsYW/HOI4-Perf-Accelerator#readme
+    about: 提交前请先查看 README / README_CN 中的安装方法、配置项与已知兼容说明。Please check README / README_CN for installation, configuration, and known compatibility notes before opening an issue.

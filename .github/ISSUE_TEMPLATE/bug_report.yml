@@ -1,0 +1,150 @@
+name: "🐛 Bug 反馈 / Bug Report"
+description: "反馈崩溃、存读档/联机异常、数值/UI 异常或与其他 DLL 插件冲突 / Report crashes, save/load or MP issues, gameplay/UI anomalies, or DLL conflicts"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！为便于我们快速定位问题（区分插件本身、原版引擎还是其他二进制插件冲突），请尽量完整填写以下信息，并附上 **日志、崩溃转储与复现存档**。
+        Thank you for reporting! To help us pinpoint the exact root cause (our plugin vs. vanilla HOI4 vs. another binary plugin), please fill out the fields below and attach your **logs, crash dump, and reproduction save**.
+
+        > **📎 上传提示 / Upload Tip**：GitHub 评论区支持直接拖拽上传图片、`.log`、`.txt` 和 `.zip` 文件。`.hoi4` 存档与 `minidump.dmp` 请先压缩成 `.zip` 再拖入，若文件过大可附上 Google Drive / 百度网盘 / 蓝奏云等链接。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: "问题类型 / Issue Category"
+      description: "选择最符合当前问题的分类 / Select the category that best matches your issue"
+      options:
+        - "游戏崩溃 / 闪退 (Crash / CTD)"
+        - "存读档或联机传输异常 (Save / Load / MP Transfer Issue)"
+        - "画面、帧率或着色器异常 (Rendering / FPS / Shader Issue)"
+        - "数值、逻辑、AI 或 UI 异常 (Gameplay / Numerical / AI / UI Anomaly)"
+        - "与其他 DLL / 二进制补丁冲突 (Conflict with Another DLL / Binary Patch)"
+        - "插件未生效 / 性能退化 (Not Activating / Performance Regression)"
+        - "其他 (Other)"
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: "插件版本 / Plugin Version"
+      description: "例如 v1.0.0 或自行编译的 commit hash / e.g., v1.0.0 or self-built commit hash"
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: hoi4_platform
+    attributes:
+      label: "HOI4 版本与运行平台 / HOI4 Version & Platform"
+      description: "当前官方支持 Steam 1.20.1+ x64 (Windows) / Steam 1.20.1+ x64 (Windows) is officially supported"
+      options:
+        - "Steam 1.20.1+ x64 (Windows)"
+        - "Epic / Microsoft Store / 其他正版 1.20.1+ (Windows)"
+        - "Linux / Steam Deck (Proton / Wine) 1.20.1+"
+        - "其他 HOI4 版本（请在下方注明） / Other HOI4 version (specify below)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: active_mods
+    attributes:
+      label: "启用的 Mod 与存档类型 / Active Mods & Save Type"
+      description: "列出当前启用的主要 Mod 及版本（如原版 / TNO / Millennium Dawn / KR / KX / OWB / EaW / 汉化 Mod 等），并注明是单人普通、铁人还是多人联机存档 / List active mods & versions, and note whether it is Normal, Ironman, or Multiplayer"
+      placeholder: |
+        - Mod 列表 / Mods: Vanilla / TNO / Millennium Dawn / Kaiserreich / 52汉化 ...
+        - 模式与存档类型 / Mode & Save Type: 单人普通 / 铁人 / 多人联机 (Normal / Ironman / Multiplayer)
+    validations:
+      required: true
+
+  - type: textarea
+    id: binary_plugins
+    attributes:
+      label: "其他二进制 / 内存修改插件（必答）/ Other Binary / Memory-Modifying Plugins (Required)"
+      description: |
+        是否同时安装了任何 DLL 代理、内存补丁、汉化 DLL、修改器或画质注入工具？
+        如有，请务必列出名称、版本并**附上 GitHub / 下载地址**（如无请填“无 / None”）。
+        Are you using any other DLL proxies, memory patches, localization DLLs, trainers, or overlays?
+        If yes, list each name/version AND **include its GitHub or download URL** (write "None" if not).
+      placeholder: |
+        示例 / Example:
+        - 第三方汉化 DLL / 补丁 (版本 / version + 链接 / URL)
+        - ReShade / Cheat Engine / WeMod / 其他 version.dll, d3d11.dll, dxgi.dll, dinput8.dll 链式加载器...
+        - 若无请写：无 / None
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "问题描述与复现步骤 / Problem Description & Steps to Reproduce"
+      description: "请详细描述具体现象、触发时机（启动加载 / 过小时 / 过日 / 过月 / 存档 / 读档 / 和会 / 联机）以及稳定复现步骤 / Describe what happened, when it happens, and step-by-step instructions to reproduce"
+      placeholder: |
+        1. 现象 / What happened: ...
+        2. 预期行为 / Expected behavior: ...
+        3. 复现步骤 / Steps to reproduce:
+           1) ...
+           2) ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: ini_config
+    attributes:
+      label: "插件配置 (`plugins/hoi4_perf_accel.ini`) / Plugin Configuration"
+      description: "是否修改过 `plugins/hoi4_perf_accel.ini`？如为默认配置可写“默认 / Default”；如改动过请直接贴出改动项或文件内容 / Paste your modified `hoi4_perf_accel.ini` settings, or write 'Default'"
+      placeholder: "默认 / Default"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: ab_checks
+    attributes:
+      label: "最小 A/B 排查（强烈建议）/ Minimal A/B Verification (Strongly Recommended)"
+      description: "以下快速对比可帮助 1 分钟内定位是否由特定模块引起 / These quick checks help isolate the exact module within 1 minute"
+      options:
+        - label: "已测 `enabled = 0`（或移走 `plugins/hoi4_perf_accel.dll`）用同一存档/步骤测试，确认**仅在开启插件时**复现 / Tested with `enabled = 0` (or DLL removed) on the same save/steps and confirmed it ONLY happens with the plugin enabled"
+        - label: "（闪退 / Mod 兼容性问题）已测关闭 `mimalloc_slab = 0` / (Crash / mod compatibility) Tested with `mimalloc_slab = 0`"
+        - label: "（画面 / 卡顿 / 着色器问题）已测关闭 `shader_disk_cache = 0` 或 `fg_speed5_decouple = 0` / (Rendering / stutter / shader) Tested with `shader_disk_cache = 0` or `fg_speed5_decouple = 0`"
+        - label: "（存读档 / 联机问题）已测关闭 `async_save_spool = 0` / `zlib_ng_bridge = 0` / `mp_transfer_accel = 0` / (Save-load / MP) Tested with `async_save_spool = 0` / `zlib_ng_bridge = 0` / `mp_transfer_accel = 0`"
+        - label: "已尝试暂时移除其他第三方二进制 / DLL 插件单独测试 / Tested with other third-party binary/DLL plugins temporarily removed"
+
+  - type: textarea
+    id: ab_results
+    attributes:
+      label: "A/B 排查结果说明 / A/B Test Results"
+      description: "简述上述对比测试的结果（例如：`enabled = 0` 正常、`mimalloc_slab = 0` 后消失等） / Briefly describe the outcomes of the checks above"
+      placeholder: |
+        - enabled = 0: 正常 / 依然复现 (Works / Still reproduces)
+        - 其他关闭项 / Other toggles tested: ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: attachments
+    attributes:
+      label: "日志、崩溃转储与复现存档（请上传）/ Logs, Crash Dump & Save File"
+      description: |
+        请直接拖拽上传或附下载链接（`.hoi4` 存档和 `minidump.dmp` 请打包为 `.zip`）：
+        1. **`plugins/hoi4_perf_accel.log`**（必传：位于 `Hearts of Iron IV\plugins\hoi4_perf_accel.log`）
+        2. **崩溃转储 `minidump.dmp` 与 `exceptions.txt`**（闪退必传：位于 `Documents\Paradox Interactive\Hearts of Iron IV\crashes\hoi4_xxx\`）
+        3. **`logs/error.log`**（位于 `Documents\Paradox Interactive\Hearts of Iron IV\logs\error.log`，如有）
+        4. **可复现的 `.hoi4` 存档（`.zip`）** & **问题截图**
+        5. `plugins/hoi4_perf_accel_summary.txt`（如有）
+
+        Drag & drop files below or paste download links (zip `.hoi4` saves and `minidump.dmp` first):
+        1. **`plugins/hoi4_perf_accel.log`** (Required: in `Hearts of Iron IV\plugins\`)
+        2. **Crash dump `minidump.dmp` & `exceptions.txt`** (Required for crashes: in `Documents\Paradox Interactive\Hearts of Iron IV\crashes\hoi4_xxx\`)
+        3. **`logs/error.log`** (if available)
+        4. **Reproducible `.hoi4` save (`.zip`)** & **screenshots**
+        5. `plugins/hoi4_perf_accel_summary.txt` (if available)
+      placeholder: |
+        - hoi4_perf_accel.log: (拖入文件或粘贴内容 / drag & drop or paste)
+        - 崩溃包 / Crash dump (.zip): (拖入文件或附链接 / drag & drop or link)
+        - 复现存档 / Save file (.zip): (拖入文件或附链接 / drag & drop or link)
+        - 截图 / Screenshots: (直接粘贴 / paste directly)
+    validations:
+      required: true

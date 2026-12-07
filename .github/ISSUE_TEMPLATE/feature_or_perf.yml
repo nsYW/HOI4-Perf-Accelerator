@@ -1,0 +1,59 @@
+name: "🚀 性能优化建议 / 兼容适配请求 / Performance & Compatibility Request"
+description: "提交某 Mod 的卡顿瓶颈、新优化建议或第三方插件兼容需求 / Request profiling/optimization for a mod, a new feature, or third-party plugin compatibility"
+title: "[Request] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提交新优化点、重型 Mod 性能剖析样本或第三方二进制插件兼容需求！
+        Feature ideas, heavy-mod bottleneck profiles, and third-party binary plugin compatibility requests are welcome!
+
+  - type: dropdown
+    id: req_type
+    attributes:
+      label: "需求类型 / Request Type"
+      options:
+        - "某 Mod 性能瓶颈优化 / Mod Performance Optimization"
+        - "第三方二进制 / 汉化 DLL 兼容适配 / Third-Party DLL Compatibility"
+        - "新功能或配置项建议 / New Feature or Config Option"
+        - "其他 / Other"
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: "当前插件版本 / Plugin Version"
+      placeholder: "v1.0.0"
+    validations:
+      required: false
+
+  - type: textarea
+    id: target_env
+    attributes:
+      label: "目标 Mod / 第三方插件与链接 / Target Mod or Third-Party Plugin & URL"
+      description: "请写明目标 Mod 或二进制插件的名称、版本及 Steam Workshop / GitHub 地址 / Specify the mod or binary plugin name, version, and Steam Workshop / GitHub URL"
+      placeholder: |
+        - 名称与版本 / Name & Version: ...
+        - 链接 / URL: https://...
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: "详细说明 / Details"
+      description: "描述具体卡顿场景（例如：哪一年、过日/过周/过月/世界大战爆发/和会/启动加载卡顿）或希望支持的兼容/功能细节 / Describe the bottleneck scenario (year, daily/weekly/monthly spike, late-game war, peace conference, startup, save/load) or desired behavior"
+    validations:
+      required: true
+
+  - type: textarea
+    id: data_upload
+    attributes:
+      label: "存档或性能汇总日志（可选）/ Save File or Performance Logs (Optional)"
+      description: |
+        如为性能剖析请求，欢迎将 `plugins/hoi4_perf_accel.ini` 中 `log_bench = 1` 跑一段时间后生成的 `plugins/hoi4_perf_accel_summary.txt`、`hoi4_perf_accel_days.csv` 及 `.hoi4` 存档（`.zip`）上传。
+        For performance requests, attaching `hoi4_perf_accel_summary.txt`, `hoi4_perf_accel_days.csv` (generated with `log_bench = 1`), and a `.zip` `.hoi4` save file helps us benchmark directly.
+    validations:
+      required: false
