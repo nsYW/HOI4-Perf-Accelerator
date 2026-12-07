@@ -443,6 +443,45 @@ struct ResolvedSigs {
     uint32_t rva_mod_clear               = 0; // CModifier::Clear
     uint32_t rva_mod_dtor                = 0; // CModifier::~CModifier
 
+    // Additional skewed ParallelFor LPT sites (AI v[3] + 4 Supply barriers)
+    uint32_t rva_parfor_ai_update_v3     = 0; // CCountryAI::v[3] ParallelFor
+    uint32_t rva_lambda_ai_update_v3     = 0;
+    uint32_t rva_parfor_sup_consumer     = 0; // Supply consumer demand ParallelFor
+    uint32_t rva_lambda_sup_consumer     = 0;
+    uint32_t rva_parfor_sup_prov         = 0; // Supply province pass ParallelFor
+    uint32_t rva_lambda_sup_prov         = 0;
+    uint32_t rva_parfor_sup_hub          = 0; // Supply hub pass ParallelFor
+    uint32_t rva_lambda_sup_hub          = 0;
+    uint32_t rva_parfor_sup_ctry2        = 0; // Supply country pass 2 ParallelFor
+    uint32_t rva_lambda_sup_ctry2        = 0;
+
+    // AI straggler, serial Army/Navy & composition hooks
+    uint32_t rva_ai_role_template_score  = 0; // CAIMilitary/Role template scorer
+    uint32_t rva_scripted_diplo_v34      = 0; // CScriptedDiplomaticAction::v[34] IsVisible
+    uint32_t rva_scripted_diplo_v39      = 0; // CScriptedDiplomaticAction::v[39] IsSelectable
+    uint32_t rva_scripted_diplo_v60      = 0; // CScriptedDiplomaticAction::v[60] IsAllowed
+    uint32_t rva_reinforce_hourly_upd    = 0; // CReinforcementHandler::HourlyUpdate
+    uint32_t rva_reinforce_upd_equip     = 0; // CReinforcementHandler::UpdateEquipmentRequests
+    uint32_t rva_army_apply_attrition    = 0; // CArmy::ApplyAttrition
+    uint32_t rva_naval_mission_hourly    = 0; // CNavalMission::HourlyUpdate
+    uint32_t rva_naval_spot_start        = 0; // Mid-function spotting block start
+    uint32_t rva_naval_spot_mid          = 0; // Mid-function sub-spotting block start
+    uint32_t rva_naval_spot_end          = 0; // Mid-function spotting block end
+    uint32_t rva_is_oos_log_enabled      = 0; // Helper: IsOosLogEnabled
+    uint32_t rva_tf_comp_subtract        = 0; // CTaskForceComposition::Subtract
+    uint32_t rva_find_reinf_tf           = 0; // FindReinforceableTaskForces
+    uint32_t rva_tf_check_comp           = 0; // CNavalMission task-force comp check
+    uint32_t rva_tf_get_mod_value        = 0; // CTaskForce::GetModifierValue
+
+    // 60 FPS Render2dTree, EntityQuadTree & Decision UI hooks
+    uint32_t rva_render_2d_tree          = 0; // CGraphics::Render2dTree
+    uint32_t rva_gui_global_ptr          = 0; // Global CGui* slot
+    uint32_t rva_ptr_arr_push_back       = 0; // CPdxArray<void*>::PushBack
+    uint32_t rva_entity_quadtree_upd     = 0; // CEntityQuadTree::Update
+    uint32_t rva_decision_cat_list_upd   = 0; // Decision category list update
+    uint32_t rva_decision_cat_alert_upd  = 0; // Decision category alert update
+    uint32_t rva_gather_overlay_gui      = 0; // CGraphics gather overlay GUI objects
+
     // Dynamically extracted struct offsets (0 = unresolved -> hook disabled safely)
     uint32_t off_task_impl              = 0; // CTask -> task_impl* (0x18)
     uint32_t off_task_state             = 0; // task_impl -> state byte (0x60)
@@ -674,6 +713,31 @@ struct ResolvedSigs {
     uint8_t  near_mod_add_single         = 0;
     uint8_t  near_mod_clear              = 0;
     uint8_t  near_mod_dtor               = 0;
+    uint8_t  near_parfor_ai_update_v3    = 0;
+    uint8_t  near_lambda_ai_update_v3    = 0;
+    uint8_t  near_parfor_sup_consumer    = 0;
+    uint8_t  near_lambda_sup_consumer    = 0;
+    uint8_t  near_parfor_sup_prov        = 0;
+    uint8_t  near_lambda_sup_prov        = 0;
+    uint8_t  near_parfor_sup_hub         = 0;
+    uint8_t  near_lambda_sup_hub         = 0;
+    uint8_t  near_parfor_sup_ctry2       = 0;
+    uint8_t  near_lambda_sup_ctry2       = 0;
+    uint8_t  near_ai_role_template_score = 0;
+    uint8_t  near_scripted_diplo_v34     = 0;
+    uint8_t  near_scripted_diplo_v39     = 0;
+    uint8_t  near_scripted_diplo_v60     = 0;
+    uint8_t  near_reinforce_hourly_upd   = 0;
+    uint8_t  near_army_apply_attrition   = 0;
+    uint8_t  near_tf_comp_subtract       = 0;
+    uint8_t  near_find_reinf_tf          = 0;
+    uint8_t  near_tf_check_comp          = 0;
+    uint8_t  near_tf_get_mod_value       = 0;
+    uint8_t  near_render_2d_tree         = 0;
+    uint8_t  near_entity_quadtree_upd    = 0;
+    uint8_t  near_decision_cat_list_upd  = 0;
+    uint8_t  near_decision_cat_alert_upd = 0;
+    uint8_t  near_gather_overlay_gui     = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;

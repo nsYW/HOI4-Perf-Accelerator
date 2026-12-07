@@ -54,6 +54,8 @@ add_library(hoi4_perf_accel SHARED
     src/games/hoi4/hoi4_supply_pwch.cpp
     src/games/hoi4/hoi4_kswi_jit.cpp
     src/games/hoi4/hoi4_jzmc_accel.cpp
+    src/games/hoi4/hoi4_md_sim_accel.cpp
+    src/games/hoi4/hoi4_render_accel.cpp
     src/games/hoi4/hoi4_late_accel.cpp
     src/games/hoi4/hoi4_lpt_sched.cpp
     src/games/hoi4/hoi4_collapse_accel.cpp
@@ -86,6 +88,8 @@ add_executable(test_hoi4_offline
     src/games/hoi4/hoi4_supply_pwch.cpp
     src/games/hoi4/hoi4_kswi_jit.cpp
     src/games/hoi4/hoi4_jzmc_accel.cpp
+    src/games/hoi4/hoi4_md_sim_accel.cpp
+    src/games/hoi4/hoi4_render_accel.cpp
     src/games/hoi4/hoi4_late_accel.cpp
     src/games/hoi4/hoi4_lpt_sched.cpp
     src/games/hoi4/hoi4_collapse_accel.cpp

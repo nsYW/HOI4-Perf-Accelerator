@@ -479,8 +479,8 @@ __forceinline void BindContainerScopeTarget(void* scope, const uint8_t* containe
 }
 
 void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapper) noexcept {
-    if (!container || !dst_wrapper || !g_dyn_mod_fast_ready ||
-        *reinterpret_cast<const int32_t*>(dst_wrapper + 0xBC) > 0) {
+    const uint8_t* const db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
+    if (!container || !dst_wrapper || !g_dyn_mod_fast_ready || !db) {
         g_orig_dyn_mod_add_to(container, dst_wrapper);
         return;
     }
@@ -490,6 +490,8 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
     if (count <= 0) {
         return;
     }
+
+    const bool need_breakdown = (*reinterpret_cast<const int32_t*>(dst_wrapper + 0xBC) > 0);
 
     alignas(16) uint8_t scope_root[0xC0]{};
     alignas(16) uint8_t scope_cur[0xC0]{};
@@ -506,6 +508,22 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
     using FnTrigEvalV3 = uint8_t(__fastcall*)(const uint8_t* trig, void* scope);
 
     for (; entry != end; entry += 0x40) {
+        const uint8_t* const def = *reinterpret_cast<const uint8_t* const*>(entry + 0x18);
+        const int32_t n_vals = *reinterpret_cast<const int32_t*>(def + 0x1C4);
+        if (need_breakdown && n_vals > 0) {
+            // Breakdown mode (dst_wrapper+0xBC > 0) with dynamic scripted values:
+            // delegate only this single entry to vanilla before evaluating trig->v[3]
+            // or g_fn_eval_sv to avoid double evaluation while preserving tooltips.
+            alignas(16) uint8_t single_c[0x48]{};
+            std::memcpy(single_c, container, 0x28u);
+            *reinterpret_cast<uint8_t**>(single_c + 0x28) = entry;
+            *reinterpret_cast<int32_t*>(single_c + 0x30)  = 1;
+            *reinterpret_cast<int32_t*>(single_c + 0x34)  = 1;
+            single_c[0x40] = 0u;
+            g_orig_dyn_mod_add_to(single_c, dst_wrapper);
+            continue;
+        }
+
         const int32_t e08 = *reinterpret_cast<const int32_t*>(entry + 0x08);
         if (e08 > 0) {
             g_fn_scope_set_ctry(scope_cur, entry + 0x08, 1u);
@@ -518,18 +536,17 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
             }
         }
 
-        const uint8_t* const def = *reinterpret_cast<const uint8_t* const*>(entry + 0x18);
         const uint8_t* const trig = def + 0xA0;
         if (*reinterpret_cast<const int32_t*>(trig + 0x14) != 0) {
             const void* const* const vt = *reinterpret_cast<const void* const* const*>(trig);
             const uint8_t ok = reinterpret_cast<FnTrigEvalV3>(vt[3])(trig, scope_cur);
             if (ok == 0u) {
                 entry[0x20] = 0u;
-                const int32_t n_vals = *reinterpret_cast<const int32_t*>(def + 0x1C4);
                 if (n_vals > 0) {
                     int64_t* const cache = *reinterpret_cast<int64_t* const*>(entry + 0x28);
                     std::memset(cache, 0, static_cast<size_t>(n_vals) * sizeof(int64_t));
                 }
+                IncStat(LocalStats().dyn_mod_notooltip_skips);
                 continue;
             }
         }
@@ -538,9 +555,7 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
         if (g_fn_mod_is_empty(def + 0x108) == 0u) {
             g_fn_mod_add_mod(dst_mod, def + 0xF8, 100000LL, -1, nullptr);
         }
-
-        const int32_t n_vals = *reinterpret_cast<const int32_t*>(def + 0x1C4);
-        if (n_vals > 0) {
+        if (!need_breakdown && n_vals > 0) {
             const uint8_t* const arr = *reinterpret_cast<const uint8_t* const*>(def + 0x1B8);
             int64_t* const cache = *reinterpret_cast<int64_t* const*>(entry + 0x28);
             for (int32_t j = 0; j < n_vals; ++j) {
@@ -549,11 +564,15 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
                 g_fn_eval_sv(item + 8, &val, scope_cur, nullptr, 0u);
                 cache[j] = val;
                 if (val != 0LL) {
-                    ModEntry pair{};
-                    pair.id  = *reinterpret_cast<const uint32_t*>(item);
-                    pair.pad = 0u;
-                    pair.val = val;
-                    g_fn_mod_add_single(dst_mod, &pair, 100000LL);
+                    const uint32_t id = *reinterpret_cast<const uint32_t*>(item);
+                    if (*reinterpret_cast<const int32_t*>(
+                            db + static_cast<int64_t>(id) * 0x78LL + 0x64) != 0) {
+                        ModEntry pair{};
+                        pair.id  = id;
+                        pair.pad = 0u;
+                        pair.val = val;
+                        g_fn_mod_add_single(dst_mod, &pair, 100000LL);
+                    }
                 }
             }
         }
@@ -902,9 +921,7 @@ int64_t* __fastcall DetourSvGetOrCreateVar(
     if (!sv || !pVars || !g_fn_varmap_get_or_ins ||
         sv[9] != 0u || sv[0x0A] != 0u || sv[0x0B] != 0u ||
         (g_trig_log_flag_slot && *g_trig_log_flag_slot != 0u)) {
-        int64_t* const r = g_orig_sv_get_or_create(sv, pVars, scope, idx_sv);
-        BumpVarMapEpoch();
-        return r;
+        return g_orig_sv_get_or_create(sv, pVars, scope, idx_sv);
     }
 
     char name_buf[256];
@@ -912,9 +929,7 @@ int64_t* __fastcall DetourSvGetOrCreateVar(
     uint64_t    nlen = 0ULL;
     bool        is_static = false;
     if (!BuildVarNameOnStack(sv, scope, idx_sv, name_buf, nptr, nlen, is_static)) {
-        int64_t* const r = g_orig_sv_get_or_create(sv, pVars, scope, idx_sv);
-        BumpVarMapEpoch();
-        return r;
+        return g_orig_sv_get_or_create(sv, pVars, scope, idx_sv);
     }
 
     int64_t def_val = 0LL;
@@ -925,15 +940,12 @@ int64_t* __fastcall DetourSvGetOrCreateVar(
         } else if (g_fn_eval_sv != nullptr) {
             g_fn_eval_sv(def_sv, &def_val, scope, nullptr, 0u);
         } else {
-            int64_t* const r = g_orig_sv_get_or_create(sv, pVars, scope, idx_sv);
-            BumpVarMapEpoch();
-            return r;
+            return g_orig_sv_get_or_create(sv, pVars, scope, idx_sv);
         }
     }
 
     const StringViewArg key{ nptr, nlen };
     int64_t* const res = g_fn_varmap_get_or_ins(pVars, &key, def_val);
-    BumpVarMapEpoch();
     IncStat(LocalStats().sv_get_create_stack_hits);
     return res;
 }
@@ -942,7 +954,6 @@ void __fastcall DetourSvClearVar(const uint8_t* sv, void* scope, const uint8_t* 
     if (!sv || !g_fn_resolve_varmap || !g_fn_varmap_clear_arr ||
         (g_trig_log_flag_slot && *g_trig_log_flag_slot != 0u)) {
         g_orig_sv_clear_var(sv, scope, idx_sv);
-        BumpVarMapEpoch();
         return;
     }
 
@@ -961,13 +972,11 @@ void __fastcall DetourSvClearVar(const uint8_t* sv, void* scope, const uint8_t* 
     bool        is_static = false;
     if (!BuildVarNameOnStack(sv, scope, idx_sv, name_buf, nptr, nlen, is_static)) {
         g_orig_sv_clear_var(sv, scope, idx_sv);
-        BumpVarMapEpoch();
         return;
     }
 
     const StringViewArg key{ nptr, nlen };
     g_fn_varmap_clear_arr(vm, &key);
-    BumpVarMapEpoch();
     IncStat(LocalStats().sv_clear_stack_hits);
 }
 
@@ -1570,16 +1579,25 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     _mm_prefetch(reinterpret_cast<const char*>(rp + 0x40), _MM_HINT_T0);
                 }
             }
+            uint64_t prime_seen[8]{};
             const int32_t p5_lim = (rcnt < 5) ? rcnt : 5;
             for (int32_t p = 0; p < p5_lim; ++p) {
                 if (uint8_t* const rp = routes[p]) {
                     const uint32_t oraw = *reinterpret_cast<const uint32_t*>(rp + 0x34);
                     const int32_t  oidx = (oraw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[oraw]);
-                    if (const uint8_t* const relp = rels[oidx]) {
-                        _mm_prefetch(reinterpret_cast<const char*>(relp + 0x2E8), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(relp + 0x260), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(relp + 0x50),  _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(relp + 0x1F0), _MM_HINT_T0);
+                    if (static_cast<uint32_t>(oidx) < 512u) {
+                        const uint32_t w = static_cast<uint32_t>(oidx) >> 6u;
+                        const uint64_t bit = 1ULL << (static_cast<uint32_t>(oidx) & 63u);
+                        if ((prime_seen[w] & bit) != 0ULL) continue;
+                        prime_seen[w] |= bit;
+                    }
+                    if (oidx >= 0) {
+                        if (const uint8_t* const relp = rels[oidx]) {
+                            _mm_prefetch(reinterpret_cast<const char*>(relp + 0x2E8), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(relp + 0x260), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(relp + 0x50),  _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(relp + 0x1F0), _MM_HINT_T0);
+                        }
                     }
                 }
             }
@@ -1595,35 +1613,43 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                         _mm_prefetch(reinterpret_cast<const char*>(r8 + 0x40), _MM_HINT_T0);
                     }
                 }
-                // Stage 1 (k+5): prefetch all 4 CDiplomaticRelation cache lines
+                // Stage 1 (k+5): prefetch CDiplomaticRelation lines only for uncached partners
                 if (k + 5 < rcnt) {
                     if (uint8_t* const r5 = routes[k + 5]) {
                         const uint32_t o5_raw = *reinterpret_cast<const uint32_t*>(r5 + 0x34);
                         const int32_t  o5_idx = (o5_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o5_raw]);
-                        if (const uint8_t* const rel5 = rels[o5_idx]) {
-                            _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x2E8), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x260), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x50),  _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x1F0), _MM_HINT_T0);
+                        if (o5_idx >= 0 &&
+                            (static_cast<uint32_t>(o5_idx) >= 512u ||
+                             !tls.row_bits.TestUnchecked(0u, static_cast<size_t>(o5_idx)))) {
+                            if (const uint8_t* const rel5 = rels[o5_idx]) {
+                                _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x2E8), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x260), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x50),  _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(rel5 + 0x1F0), _MM_HINT_T0);
+                            }
                         }
                     }
                 }
-                // Stage 2 (k+2): prefetch war[0x49] & tgt_obj[0x2D0] for non-blocked relations
-                if (k + 2 < rcnt) {
+                // Stage 2 (k+2): prefetch war[0x49] & tgt_obj[0x2D0] only for uncached non-blocked relations
+                if (k + 2 < rcnt && c_ti_cnt != 0) {
                     if (uint8_t* const r2 = routes[k + 2]) {
                         const uint32_t o2_raw = *reinterpret_cast<const uint32_t*>(r2 + 0x34);
                         const int32_t  o2_idx = (o2_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o2_raw]);
-                        if (const uint8_t* const rel2 = rels[o2_idx]) {
-                            const uint64_t bf2 =
-                                *reinterpret_cast<const uint64_t*>(rel2 + 0x2F8) |
-                                *reinterpret_cast<const uint64_t*>(rel2 + 0x260) |
-                                *reinterpret_cast<const uint64_t*>(rel2 + 0x268);
-                            if (bf2 == 0ULL) {
-                                if (const uint8_t* const w2 = *reinterpret_cast<const uint8_t* const*>(rel2 + 0x2E8)) {
-                                    _mm_prefetch(reinterpret_cast<const char*>(w2 + 0x40), _MM_HINT_T0);
-                                }
-                                if (const uint8_t* const t2 = *reinterpret_cast<const uint8_t* const*>(rel2 + 0x1F0)) {
-                                    _mm_prefetch(reinterpret_cast<const char*>(t2 + 0x2D0), _MM_HINT_T0);
+                        if (o2_idx >= 0 &&
+                            (static_cast<uint32_t>(o2_idx) >= 512u ||
+                             !tls.row_bits.TestUnchecked(0u, static_cast<size_t>(o2_idx)))) {
+                            if (const uint8_t* const rel2 = rels[o2_idx]) {
+                                const uint64_t bf2 =
+                                    *reinterpret_cast<const uint64_t*>(rel2 + 0x2F8) |
+                                    *reinterpret_cast<const uint64_t*>(rel2 + 0x260) |
+                                    *reinterpret_cast<const uint64_t*>(rel2 + 0x268);
+                                if (bf2 == 0ULL) {
+                                    if (const uint8_t* const w2 = *reinterpret_cast<const uint8_t* const*>(rel2 + 0x2E8)) {
+                                        _mm_prefetch(reinterpret_cast<const char*>(w2 + 0x40), _MM_HINT_T0);
+                                    }
+                                    if (const uint8_t* const t2 = *reinterpret_cast<const uint8_t* const*>(rel2 + 0x1F0)) {
+                                        _mm_prefetch(reinterpret_cast<const char*>(t2 + 0x2D0), _MM_HINT_T0);
+                                    }
                                 }
                             }
                         }

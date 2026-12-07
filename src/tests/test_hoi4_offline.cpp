@@ -9,6 +9,8 @@
 #include "hoi4_supply_pwch.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_jzmc_accel.h"
+#include "hoi4_md_sim_accel.h"
+#include "hoi4_render_accel.h"
 #include "hoi4_version.h"
 #include "slab_alloc.h"
 #include "os_tune.h"
@@ -163,6 +165,16 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Module D J-ZMC / Zero-Alloc ScriptVar / StrHash / Trade BitMatrix unit tests\n");
+    if (!hoi4_accel::RunMdSimAccelUnitTests()) {
+        printf("[FAIL] Module E AI Role / Diplo / Reinforcement / Attrition / Naval Comp unit tests failed!\n");
+        return 1;
+    }
+    printf("[PASS] Module E AI Role / Diplo / Reinforcement / Attrition / Naval Comp unit tests\n");
+    if (!hoi4_accel::RunRenderAccelUnitTests()) {
+        printf("[FAIL] Module F Render2dTree / EntityQuadTree / Decision Bucket / Overlay unit tests failed!\n");
+        return 1;
+    }
+    printf("[PASS] Module F Render2dTree / EntityQuadTree / Decision Bucket / Overlay unit tests\n");
 
     if (argc < 2) {
         printf("[INFO] No hoi4.exe path passed; skipping live PE 0-RVA verification.\n");
@@ -1100,6 +1112,70 @@ int main(int argc, char** argv) {
     check_near("mod_clear", cold.near_mod_clear);
     check_near("mod_dtor", cold.near_mod_dtor);
 
+    // Additional skewed ParallelFor LPT sites (Sites 11..15)
+    check_nz("rva_parfor_ai_update_v3", cold.rva_parfor_ai_update_v3);
+    check_nz("rva_lambda_ai_update_v3", cold.rva_lambda_ai_update_v3);
+    check_nz("rva_parfor_sup_consumer", cold.rva_parfor_sup_consumer);
+    check_nz("rva_lambda_sup_consumer", cold.rva_lambda_sup_consumer);
+    check_nz("rva_parfor_sup_prov", cold.rva_parfor_sup_prov);
+    check_nz("rva_lambda_sup_prov", cold.rva_lambda_sup_prov);
+    check_nz("rva_parfor_sup_hub", cold.rva_parfor_sup_hub);
+    check_nz("rva_lambda_sup_hub", cold.rva_lambda_sup_hub);
+    check_nz("rva_parfor_sup_ctry2", cold.rva_parfor_sup_ctry2);
+    check_nz("rva_lambda_sup_ctry2", cold.rva_lambda_sup_ctry2);
+    check_near("parfor_ai_update_v3", cold.near_parfor_ai_update_v3);
+    check_near("lambda_ai_update_v3", cold.near_lambda_ai_update_v3);
+    check_near("parfor_sup_consumer", cold.near_parfor_sup_consumer);
+    check_near("lambda_sup_consumer", cold.near_lambda_sup_consumer);
+    check_near("parfor_sup_prov", cold.near_parfor_sup_prov);
+    check_near("lambda_sup_prov", cold.near_lambda_sup_prov);
+    check_near("parfor_sup_hub", cold.near_parfor_sup_hub);
+    check_near("lambda_sup_hub", cold.near_lambda_sup_hub);
+    check_near("parfor_sup_ctry2", cold.near_parfor_sup_ctry2);
+    check_near("lambda_sup_ctry2", cold.near_lambda_sup_ctry2);
+
+    // Module E: AI straggler, serial Army/Navy & composition hooks
+    check_nz("rva_ai_role_template_score", cold.rva_ai_role_template_score);
+    check_nz("rva_scripted_diplo_v34", cold.rva_scripted_diplo_v34);
+    check_nz("rva_scripted_diplo_v39", cold.rva_scripted_diplo_v39);
+    check_nz("rva_scripted_diplo_v60", cold.rva_scripted_diplo_v60);
+    check_nz("rva_reinforce_hourly_upd", cold.rva_reinforce_hourly_upd);
+    check_nz("rva_reinforce_upd_equip", cold.rva_reinforce_upd_equip);
+    check_nz("rva_army_apply_attrition", cold.rva_army_apply_attrition);
+    check_nz("rva_naval_mission_hourly", cold.rva_naval_mission_hourly);
+    check_nz("rva_naval_spot_start", cold.rva_naval_spot_start);
+    check_nz("rva_naval_spot_mid", cold.rva_naval_spot_mid);
+    check_nz("rva_naval_spot_end", cold.rva_naval_spot_end);
+    check_nz("rva_is_oos_log_enabled", cold.rva_is_oos_log_enabled);
+    check_nz("rva_tf_comp_subtract", cold.rva_tf_comp_subtract);
+    check_nz("rva_find_reinf_tf", cold.rva_find_reinf_tf);
+    check_nz("rva_tf_check_comp", cold.rva_tf_check_comp);
+    check_nz("rva_tf_get_mod_value", cold.rva_tf_get_mod_value);
+    check_near("ai_role_template_score", cold.near_ai_role_template_score);
+    check_near("scripted_diplo_v34", cold.near_scripted_diplo_v34);
+    check_near("scripted_diplo_v39", cold.near_scripted_diplo_v39);
+    check_near("scripted_diplo_v60", cold.near_scripted_diplo_v60);
+    check_near("reinforce_hourly_upd", cold.near_reinforce_hourly_upd);
+    check_near("army_apply_attrition", cold.near_army_apply_attrition);
+    check_near("tf_comp_subtract", cold.near_tf_comp_subtract);
+    check_near("find_reinf_tf", cold.near_find_reinf_tf);
+    check_near("tf_check_comp", cold.near_tf_check_comp);
+    check_near("tf_get_mod_value", cold.near_tf_get_mod_value);
+
+    // Module F: Render2dTree, EntityQuadTree, Decision UI & Overlay Gather hooks
+    check_nz("rva_render_2d_tree", cold.rva_render_2d_tree);
+    check_nz("rva_gui_global_ptr", cold.rva_gui_global_ptr);
+    check_nz("rva_ptr_arr_push_back", cold.rva_ptr_arr_push_back);
+    check_nz("rva_entity_quadtree_upd", cold.rva_entity_quadtree_upd);
+    check_nz("rva_decision_cat_list_upd", cold.rva_decision_cat_list_upd);
+    check_nz("rva_decision_cat_alert_upd", cold.rva_decision_cat_alert_upd);
+    check_nz("rva_gather_overlay_gui", cold.rva_gather_overlay_gui);
+    check_near("render_2d_tree", cold.near_render_2d_tree);
+    check_near("entity_quadtree_upd", cold.near_entity_quadtree_upd);
+    check_near("decision_cat_list_upd", cold.near_decision_cat_list_upd);
+    check_near("decision_cat_alert_upd", cold.near_decision_cat_alert_upd);
+    check_near("gather_overlay_gui", cold.near_gather_overlay_gui);
+
     if (failures > 0) {
         printf("[FAIL] %d Wave 0-7 semantic checks failed!\n", failures);
         return 4;
@@ -1509,6 +1585,64 @@ int main(int argc, char** argv) {
         warm.rva_mod_dtor != cold.rva_mod_dtor ||
         warm.near_scripted_win_mgr_upd != cold.near_scripted_win_mgr_upd ||
         warm.near_mod_dtor != cold.near_mod_dtor ||
+        warm.rva_parfor_ai_update_v3 != cold.rva_parfor_ai_update_v3 ||
+        warm.rva_lambda_ai_update_v3 != cold.rva_lambda_ai_update_v3 ||
+        warm.rva_parfor_sup_consumer != cold.rva_parfor_sup_consumer ||
+        warm.rva_lambda_sup_consumer != cold.rva_lambda_sup_consumer ||
+        warm.rva_parfor_sup_prov != cold.rva_parfor_sup_prov ||
+        warm.rva_lambda_sup_prov != cold.rva_lambda_sup_prov ||
+        warm.rva_parfor_sup_hub != cold.rva_parfor_sup_hub ||
+        warm.rva_lambda_sup_hub != cold.rva_lambda_sup_hub ||
+        warm.rva_parfor_sup_ctry2 != cold.rva_parfor_sup_ctry2 ||
+        warm.rva_lambda_sup_ctry2 != cold.rva_lambda_sup_ctry2 ||
+        warm.near_parfor_ai_update_v3 != cold.near_parfor_ai_update_v3 ||
+        warm.near_lambda_ai_update_v3 != cold.near_lambda_ai_update_v3 ||
+        warm.near_parfor_sup_consumer != cold.near_parfor_sup_consumer ||
+        warm.near_lambda_sup_consumer != cold.near_lambda_sup_consumer ||
+        warm.near_parfor_sup_prov != cold.near_parfor_sup_prov ||
+        warm.near_lambda_sup_prov != cold.near_lambda_sup_prov ||
+        warm.near_parfor_sup_hub != cold.near_parfor_sup_hub ||
+        warm.near_lambda_sup_hub != cold.near_lambda_sup_hub ||
+        warm.near_parfor_sup_ctry2 != cold.near_parfor_sup_ctry2 ||
+        warm.near_lambda_sup_ctry2 != cold.near_lambda_sup_ctry2 ||
+        warm.rva_ai_role_template_score != cold.rva_ai_role_template_score ||
+        warm.rva_scripted_diplo_v34 != cold.rva_scripted_diplo_v34 ||
+        warm.rva_scripted_diplo_v39 != cold.rva_scripted_diplo_v39 ||
+        warm.rva_scripted_diplo_v60 != cold.rva_scripted_diplo_v60 ||
+        warm.rva_reinforce_hourly_upd != cold.rva_reinforce_hourly_upd ||
+        warm.rva_reinforce_upd_equip != cold.rva_reinforce_upd_equip ||
+        warm.rva_army_apply_attrition != cold.rva_army_apply_attrition ||
+        warm.rva_naval_mission_hourly != cold.rva_naval_mission_hourly ||
+        warm.rva_naval_spot_start != cold.rva_naval_spot_start ||
+        warm.rva_naval_spot_mid != cold.rva_naval_spot_mid ||
+        warm.rva_naval_spot_end != cold.rva_naval_spot_end ||
+        warm.rva_is_oos_log_enabled != cold.rva_is_oos_log_enabled ||
+        warm.rva_tf_comp_subtract != cold.rva_tf_comp_subtract ||
+        warm.rva_find_reinf_tf != cold.rva_find_reinf_tf ||
+        warm.rva_tf_check_comp != cold.rva_tf_check_comp ||
+        warm.rva_tf_get_mod_value != cold.rva_tf_get_mod_value ||
+        warm.near_ai_role_template_score != cold.near_ai_role_template_score ||
+        warm.near_scripted_diplo_v34 != cold.near_scripted_diplo_v34 ||
+        warm.near_scripted_diplo_v39 != cold.near_scripted_diplo_v39 ||
+        warm.near_scripted_diplo_v60 != cold.near_scripted_diplo_v60 ||
+        warm.near_reinforce_hourly_upd != cold.near_reinforce_hourly_upd ||
+        warm.near_army_apply_attrition != cold.near_army_apply_attrition ||
+        warm.near_tf_comp_subtract != cold.near_tf_comp_subtract ||
+        warm.near_find_reinf_tf != cold.near_find_reinf_tf ||
+        warm.near_tf_check_comp != cold.near_tf_check_comp ||
+        warm.near_tf_get_mod_value != cold.near_tf_get_mod_value ||
+        warm.rva_render_2d_tree != cold.rva_render_2d_tree ||
+        warm.rva_gui_global_ptr != cold.rva_gui_global_ptr ||
+        warm.rva_ptr_arr_push_back != cold.rva_ptr_arr_push_back ||
+        warm.rva_entity_quadtree_upd != cold.rva_entity_quadtree_upd ||
+        warm.rva_decision_cat_list_upd != cold.rva_decision_cat_list_upd ||
+        warm.rva_decision_cat_alert_upd != cold.rva_decision_cat_alert_upd ||
+        warm.rva_gather_overlay_gui != cold.rva_gather_overlay_gui ||
+        warm.near_render_2d_tree != cold.near_render_2d_tree ||
+        warm.near_entity_quadtree_upd != cold.near_entity_quadtree_upd ||
+        warm.near_decision_cat_list_upd != cold.near_decision_cat_list_upd ||
+        warm.near_decision_cat_alert_upd != cold.near_decision_cat_alert_upd ||
+        warm.near_gather_overlay_gui != cold.near_gather_overlay_gui ||
         !warm.struct_layout_ok ||
         warm.rva_gauss_a_ptr != cold.rva_gauss_a_ptr ||
         warm.rva_score_day_ptr != cold.rva_score_day_ptr ||

@@ -96,6 +96,8 @@ struct SimAccelStats {
     uint32_t supply_pwch_hooked  = 0;
     uint32_t kswi_jit_hooked     = 0;
     uint32_t jzmc_accel_hooked   = 0;
+    uint32_t md_sim_accel_hooked = 0;
+    uint32_t render_accel_hooked = 0;
     uint64_t cgui_null_rescued   = 0;
     uint64_t lifecycle_world_resets = 0;
 };

@@ -16,13 +16,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 37u;
-constexpr uint32_t kRvaSlotCount = 422u;
+constexpr uint32_t kCacheVersion = 38u;
+constexpr uint32_t kRvaSlotCount = 455u;
 constexpr uint32_t kOffSlotCount = 24u;
-constexpr uint32_t kExtraBytes   = 256u;
+constexpr uint32_t kExtraBytes   = 320u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v37_20261207";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v38_20261207";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -342,7 +342,7 @@ uint32_t ResolveModifierGetValue(const sig_engine::PeView& pe,
 }
 
 // .2: Resolve CVariableMap::Find (0x00C1C060) via 2-hop CG from " was not found in country scope "
-// Exact same 0-RVA semantic anchor as sig_forge/games/hoi4.yaml (`scope_resolve` -> `tno_var_hash_bridge` -> `tno_var_hash`).
+// 2-hop call-graph chain: scope_resolve -> var_hash_bridge -> var_hash (CVariableMap::Find).
 uint32_t ResolveVarMapFind(const sig_engine::PeView& pe) {
     const uint32_t scope_fn = ResolveUniqueStringFn(pe, " was not found in country scope ", 33, false);
     if (!scope_fn) return 0;
@@ -4657,6 +4657,39 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_mod_add_single);
     rvas.push_back(s.rva_mod_clear);
     rvas.push_back(s.rva_mod_dtor);
+    rvas.push_back(s.rva_parfor_ai_update_v3);
+    rvas.push_back(s.rva_lambda_ai_update_v3);
+    rvas.push_back(s.rva_parfor_sup_consumer);
+    rvas.push_back(s.rva_lambda_sup_consumer);
+    rvas.push_back(s.rva_parfor_sup_prov);
+    rvas.push_back(s.rva_lambda_sup_prov);
+    rvas.push_back(s.rva_parfor_sup_hub);
+    rvas.push_back(s.rva_lambda_sup_hub);
+    rvas.push_back(s.rva_parfor_sup_ctry2);
+    rvas.push_back(s.rva_lambda_sup_ctry2);
+    rvas.push_back(s.rva_ai_role_template_score);
+    rvas.push_back(s.rva_scripted_diplo_v34);
+    rvas.push_back(s.rva_scripted_diplo_v39);
+    rvas.push_back(s.rva_scripted_diplo_v60);
+    rvas.push_back(s.rva_reinforce_hourly_upd);
+    rvas.push_back(s.rva_reinforce_upd_equip);
+    rvas.push_back(s.rva_army_apply_attrition);
+    rvas.push_back(s.rva_naval_mission_hourly);
+    rvas.push_back(s.rva_naval_spot_start);
+    rvas.push_back(s.rva_naval_spot_mid);
+    rvas.push_back(s.rva_naval_spot_end);
+    rvas.push_back(s.rva_is_oos_log_enabled);
+    rvas.push_back(s.rva_tf_comp_subtract);
+    rvas.push_back(s.rva_find_reinf_tf);
+    rvas.push_back(s.rva_tf_check_comp);
+    rvas.push_back(s.rva_tf_get_mod_value);
+    rvas.push_back(s.rva_render_2d_tree);
+    rvas.push_back(s.rva_gui_global_ptr);
+    rvas.push_back(s.rva_ptr_arr_push_back);
+    rvas.push_back(s.rva_entity_quadtree_upd);
+    rvas.push_back(s.rva_decision_cat_list_upd);
+    rvas.push_back(s.rva_decision_cat_alert_upd);
+    rvas.push_back(s.rva_gather_overlay_gui);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4900,6 +4933,31 @@ void PackToVectors(const ResolvedSigs& s,
     extra[236] = s.near_mod_add_single;
     extra[237] = s.near_mod_clear;
     extra[238] = s.near_mod_dtor;
+    extra[239] = s.near_parfor_ai_update_v3;
+    extra[240] = s.near_lambda_ai_update_v3;
+    extra[241] = s.near_parfor_sup_consumer;
+    extra[242] = s.near_lambda_sup_consumer;
+    extra[243] = s.near_parfor_sup_prov;
+    extra[244] = s.near_lambda_sup_prov;
+    extra[245] = s.near_parfor_sup_hub;
+    extra[246] = s.near_lambda_sup_hub;
+    extra[247] = s.near_parfor_sup_ctry2;
+    extra[248] = s.near_lambda_sup_ctry2;
+    extra[249] = s.near_ai_role_template_score;
+    extra[250] = s.near_scripted_diplo_v34;
+    extra[251] = s.near_scripted_diplo_v39;
+    extra[252] = s.near_scripted_diplo_v60;
+    extra[253] = s.near_reinforce_hourly_upd;
+    extra[254] = s.near_army_apply_attrition;
+    extra[255] = s.near_tf_comp_subtract;
+    extra[256] = s.near_find_reinf_tf;
+    extra[257] = s.near_tf_check_comp;
+    extra[258] = s.near_tf_get_mod_value;
+    extra[259] = s.near_render_2d_tree;
+    extra[260] = s.near_entity_quadtree_upd;
+    extra[261] = s.near_decision_cat_list_upd;
+    extra[262] = s.near_decision_cat_alert_upd;
+    extra[263] = s.near_gather_overlay_gui;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5306,6 +5364,39 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_mod_add_single          = rvas[419];
     s.rva_mod_clear               = rvas[420];
     s.rva_mod_dtor                = rvas[421];
+    s.rva_parfor_ai_update_v3     = rvas[422];
+    s.rva_lambda_ai_update_v3     = rvas[423];
+    s.rva_parfor_sup_consumer     = rvas[424];
+    s.rva_lambda_sup_consumer     = rvas[425];
+    s.rva_parfor_sup_prov         = rvas[426];
+    s.rva_lambda_sup_prov         = rvas[427];
+    s.rva_parfor_sup_hub          = rvas[428];
+    s.rva_lambda_sup_hub          = rvas[429];
+    s.rva_parfor_sup_ctry2        = rvas[430];
+    s.rva_lambda_sup_ctry2        = rvas[431];
+    s.rva_ai_role_template_score  = rvas[432];
+    s.rva_scripted_diplo_v34      = rvas[433];
+    s.rva_scripted_diplo_v39      = rvas[434];
+    s.rva_scripted_diplo_v60      = rvas[435];
+    s.rva_reinforce_hourly_upd    = rvas[436];
+    s.rva_reinforce_upd_equip     = rvas[437];
+    s.rva_army_apply_attrition    = rvas[438];
+    s.rva_naval_mission_hourly    = rvas[439];
+    s.rva_naval_spot_start        = rvas[440];
+    s.rva_naval_spot_mid          = rvas[441];
+    s.rva_naval_spot_end          = rvas[442];
+    s.rva_is_oos_log_enabled      = rvas[443];
+    s.rva_tf_comp_subtract        = rvas[444];
+    s.rva_find_reinf_tf           = rvas[445];
+    s.rva_tf_check_comp           = rvas[446];
+    s.rva_tf_get_mod_value        = rvas[447];
+    s.rva_render_2d_tree          = rvas[448];
+    s.rva_gui_global_ptr          = rvas[449];
+    s.rva_ptr_arr_push_back       = rvas[450];
+    s.rva_entity_quadtree_upd     = rvas[451];
+    s.rva_decision_cat_list_upd   = rvas[452];
+    s.rva_decision_cat_alert_upd  = rvas[453];
+    s.rva_gather_overlay_gui      = rvas[454];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5548,6 +5639,31 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_mod_add_single         = extra[236];
     s.near_mod_clear              = extra[237];
     s.near_mod_dtor               = extra[238];
+    s.near_parfor_ai_update_v3    = extra[239];
+    s.near_lambda_ai_update_v3    = extra[240];
+    s.near_parfor_sup_consumer    = extra[241];
+    s.near_lambda_sup_consumer    = extra[242];
+    s.near_parfor_sup_prov        = extra[243];
+    s.near_lambda_sup_prov        = extra[244];
+    s.near_parfor_sup_hub         = extra[245];
+    s.near_lambda_sup_hub         = extra[246];
+    s.near_parfor_sup_ctry2       = extra[247];
+    s.near_lambda_sup_ctry2       = extra[248];
+    s.near_ai_role_template_score = extra[249];
+    s.near_scripted_diplo_v34     = extra[250];
+    s.near_scripted_diplo_v39     = extra[251];
+    s.near_scripted_diplo_v60     = extra[252];
+    s.near_reinforce_hourly_upd   = extra[253];
+    s.near_army_apply_attrition   = extra[254];
+    s.near_tf_comp_subtract       = extra[255];
+    s.near_find_reinf_tf          = extra[256];
+    s.near_tf_check_comp          = extra[257];
+    s.near_tf_get_mod_value       = extra[258];
+    s.near_render_2d_tree         = extra[259];
+    s.near_entity_quadtree_upd    = extra[260];
+    s.near_decision_cat_list_upd  = extra[261];
+    s.near_decision_cat_alert_upd = extra[262];
+    s.near_gather_overlay_gui     = extra[263];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -7602,6 +7718,337 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             }
         }
     }
+
+    // 17. Additional LPT ParallelFor sites, AI/Army/Navy Simulation & 60 FPS Render/UI targets
+    {
+        // 17a. 5 new skewed LPT ParallelFor sites (AI v[3] + 4 Supply barriers)
+        if (out.rva_parfor_ai_update) {
+            const uint32_t ai_drv = find_unique_call_caller(out.rva_parfor_ai_update);
+            if (ai_drv) {
+                const uint32_t dsz = fn_size_of(ai_drv, 0x200u);
+                const uint8_t* dp = pe.RvaToPtr(ai_drv, dsz);
+                if (dp) {
+                    bool seen_v2 = false;
+                    static constexpr uint8_t kCallV3[] = { 0xFF, 0x50, 0x18 };
+                    for (uint32_t k = 0u; k + 5u <= dsz; ++k) {
+                        if (dp[k] != 0xE8u) continue;
+                        int32_t rel = 0; std::memcpy(&rel, dp + k + 1u, 4u);
+                        const uint32_t dst = resolve_rip(ai_drv + k + 5u, rel);
+                        if (dst == out.rva_parfor_ai_update) {
+                            seen_v2 = true;
+                            continue;
+                        }
+                        if (!seen_v2 || !dst || !pe.IsTextRva(dst, 0x90u)) continue;
+                        const uint8_t* pfp = pe.RvaToPtr(dst, 0x90u);
+                        if (pfp && find_seq_in(pfp + 0x50u, 0x40u, kCallV3, sizeof(kCallV3)) >= 0) {
+                            const uint32_t lam = extract_lambda_from_parfor(dst);
+                            if (lam) {
+                                out.rva_parfor_ai_update_v3 = dst;
+                                out.rva_lambda_ai_update_v3 = lam;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (out.rva_supply_update_main) {
+            const uint32_t usz = fn_size_of(out.rva_supply_update_main, 0x2C00u);
+            const uint8_t* up = pe.RvaToPtr(out.rva_supply_update_main, usz);
+            if (up) {
+                struct SupPfSite { uint32_t pf; uint32_t fb; };
+                std::vector<SupPfSite> sup_pfs;
+                for (uint32_t k = 0u; k + 5u <= usz; ++k) {
+                    if (up[k] != 0xE8u) continue;
+                    int32_t rel = 0; std::memcpy(&rel, up + k + 1u, 4u);
+                    const uint32_t cand = resolve_rip(out.rva_supply_update_main + k + 5u, rel);
+                    const uint32_t fb = extract_fallback_from_parfor(cand);
+                    if (cand && fb) {
+                        sup_pfs.push_back({ cand, fb });
+                    }
+                }
+                static constexpr uint8_t kCap32Copy[] = { 0x0F, 0x11, 0x8D, 0xD8, 0x01, 0x00, 0x00 };
+                static constexpr uint8_t kImul320[]   = { 0x48, 0x69, 0xC8, 0x20, 0x03, 0x00, 0x00 };
+                for (size_t idx = 0; idx < sup_pfs.size(); ++idx) {
+                    const uint32_t pf = sup_pfs[idx].pf;
+                    // Supply province pass (32-byte capture copy into [rbp+0x1D8])
+                    if (!out.rva_parfor_sup_prov && pe.IsTextRva(pf, 0xD0u)) {
+                        const uint8_t* pp = pe.RvaToPtr(pf, 0xD0u);
+                        if (pp && find_seq_in(pp + 0x80u, 0x50u, kCap32Copy, sizeof(kCap32Copy)) >= 0) {
+                            const uint32_t lam = extract_lambda_from_parfor(pf);
+                            if (lam) {
+                                out.rva_parfor_sup_prov = pf;
+                                out.rva_lambda_sup_prov = lam;
+                            }
+                            // Immediately following ParFor in UpdateSupply: supply consumer demand
+                            if (idx + 1u < sup_pfs.size()) {
+                                const uint32_t cpf = sup_pfs[idx + 1u].pf;
+                                const uint32_t cfb = sup_pfs[idx + 1u].fb;
+                                const uint8_t* fbp = pe.IsTextRva(cfb, 0x65u) ? pe.RvaToPtr(cfb, 0x65u) : nullptr;
+                                if (fbp && find_seq_in(fbp, 0x65u, kImul320, sizeof(kImul320)) >= 0) {
+                                    const uint32_t clam = extract_lambda_from_parfor(cpf);
+                                    if (clam) {
+                                        out.rva_parfor_sup_consumer = cpf;
+                                        out.rva_lambda_sup_consumer = clam;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Supply country pass 2: immediately precedes out.rva_parfor_sup_ctry
+                    if (!out.rva_parfor_sup_ctry2 && out.rva_parfor_sup_ctry &&
+                        pf == out.rva_parfor_sup_ctry && idx > 0u) {
+                        const uint32_t pf2 = sup_pfs[idx - 1u].pf;
+                        const uint32_t lam2 = extract_lambda_from_parfor(pf2);
+                        if (lam2) {
+                            out.rva_parfor_sup_ctry2 = pf2;
+                            out.rva_lambda_sup_ctry2 = lam2;
+                        }
+                    }
+                    // Supply hub pass: immediately follows out.rva_parfor_sup_score
+                    if (!out.rva_parfor_sup_hub && out.rva_parfor_sup_score &&
+                        pf == out.rva_parfor_sup_score && idx + 1u < sup_pfs.size()) {
+                        const uint32_t hpf = sup_pfs[idx + 1u].pf;
+                        const uint32_t hlam = extract_lambda_from_parfor(hpf);
+                        if (hlam) {
+                            out.rva_parfor_sup_hub = hpf;
+                            out.rva_lambda_sup_hub = hlam;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 17b. AI role template scorer & CScriptedDiplomaticAction v[34]/v[39]/v[60]
+        {
+            static constexpr uint8_t kPatAiRoleScore[] = {
+                0x41, 0x8B, 0x02, 0x45, 0x33, 0xC0, 0x33, 0xD2, 0x45, 0x85, 0xDB, 0x7E, 0x1F,
+                0x48, 0x8B, 0x4E, 0x30, 0x39, 0x01, 0x74, 0x11, 0x41, 0xFF, 0xC0, 0x48, 0xFF,
+                0xC2, 0x48, 0x83, 0xC1, 0x04, 0x49, 0x3B, 0xD3, 0x7C, 0xED, 0xEB, 0x06, 0x41,
+                0x83, 0xF8, 0xFF, 0x75, 0x0E
+            };
+            out.rva_ai_role_template_score = find_unique_pat_fn(kPatAiRoleScore, sizeof(kPatAiRoleScore));
+            out.rva_scripted_diplo_v34     = rtti_vslot(".?AVCScriptedDiplomaticAction@@", 34u);
+            out.rva_scripted_diplo_v39     = rtti_vslot(".?AVCScriptedDiplomaticAction@@", 39u);
+            out.rva_scripted_diplo_v60     = rtti_vslot(".?AVCScriptedDiplomaticAction@@", 60u);
+        }
+
+        // 17c. Reinforcement handler & CArmy::ApplyAttrition
+        {
+            static constexpr uint8_t kPatReinfHourly[] = {
+                0x83, 0x7E, 0x44, 0x00, 0x48, 0x89, 0xBC, 0x24, 0x98, 0x00, 0x00, 0x00,
+                0x48, 0x8D, 0x7E, 0x10, 0x4C, 0x89, 0x74, 0x24, 0x68, 0x4C, 0x89, 0x7C,
+                0x24, 0x60, 0x41, 0xBF, 0xA0, 0x86, 0x01, 0x00
+            };
+            const uint32_t rh_fn = find_unique_pat_fn(kPatReinfHourly, sizeof(kPatReinfHourly));
+            if (rh_fn) {
+                out.rva_reinforce_hourly_upd = rh_fn;
+                if (pe.IsTextRva(rh_fn, 0x100u)) {
+                    const uint8_t* rp = pe.RvaToPtr(rh_fn, 0x100u);
+                    static constexpr uint8_t kCallUpdEquip[] = { 0x0F, 0x29, 0x44, 0x24, 0x40, 0xE8 };
+                    const int pos = rp ? find_seq_in(rp, 0x100u, kCallUpdEquip, sizeof(kCallUpdEquip)) : -1;
+                    if (pos >= 0 && static_cast<uint32_t>(pos) + 10u <= 0x100u) {
+                        int32_t rel = 0; std::memcpy(&rel, rp + pos + 6u, 4u);
+                        const uint32_t eq_fn = resolve_rip(rh_fn + static_cast<uint32_t>(pos) + 10u, rel);
+                        if (eq_fn && pe.IsTextRva(eq_fn, 16u)) {
+                            out.rva_reinforce_upd_equip = eq_fn;
+                        }
+                    }
+                }
+            }
+
+            static constexpr uint8_t kPatArmyAttr[] = {
+                0x48, 0x8B, 0x87, 0xB8, 0x03, 0x00, 0x00, 0x48, 0x85, 0xC0,
+                0x74, 0x0D, 0x80, 0xB8, 0x34, 0x02, 0x00, 0x00, 0x00
+            };
+            out.rva_army_apply_attrition = find_unique_pat_fn(kPatArmyAttr, sizeof(kPatArmyAttr));
+        }
+
+        // 17d. CNavalMission::HourlyUpdate, spotting block, IsOosLogEnabled & CTaskForce helpers
+        {
+            const uint32_t nm_fn = ResolveUniqueStringFn(
+                pe, "_pNavy->GetLocation()->GetStrategicRegion() == _pNavalInvasionBombardmentRegion", 79u, false);
+            if (nm_fn) {
+                out.rva_naval_mission_hourly = nm_fn;
+                const uint32_t nsz = fn_size_of(nm_fn, 0xA80u);
+                const uint8_t* np = pe.RvaToPtr(nm_fn, nsz);
+                if (np) {
+                    static constexpr uint8_t kPatSpotStart[] = {
+                        0x48, 0x8B, 0x5E, 0x08, 0x45, 0x33, 0xC0,
+                        0x48, 0x8D, 0x55, 0x87, 0x48, 0x8B, 0xCE, 0xE8
+                    };
+                    const int p_start = find_seq_in(np, nsz, kPatSpotStart, sizeof(kPatSpotStart));
+                    if (p_start >= 0) {
+                        out.rva_naval_spot_start = nm_fn + static_cast<uint32_t>(p_start);
+                        static constexpr uint8_t kPatTfMod[] = {
+                            0x41, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD3,
+                            0x48, 0x8D, 0x4D, 0x67, 0xE8
+                        };
+                        const int p_mod = find_seq_in(np + p_start, nsz - static_cast<uint32_t>(p_start),
+                                                      kPatTfMod, sizeof(kPatTfMod));
+                        if (p_mod >= 0 && static_cast<uint32_t>(p_start + p_mod) + 18u <= nsz) {
+                            int32_t rel = 0; std::memcpy(&rel, np + p_start + p_mod + 14u, 4u);
+                            const uint32_t tfm = resolve_rip(nm_fn + static_cast<uint32_t>(p_start + p_mod) + 18u, rel);
+                            if (tfm && pe.IsTextRva(tfm, 16u)) {
+                                out.rva_tf_get_mod_value = tfm;
+                            }
+                        }
+
+                        static constexpr uint8_t kPatSpot500[] = {
+                            0x41, 0xB8, 0x00, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15
+                        };
+                        const int p_500 = find_seq_in(np + p_start, nsz - static_cast<uint32_t>(p_start),
+                                                      kPatSpot500, sizeof(kPatSpot500));
+                        if (p_500 >= 0 && static_cast<uint32_t>(p_start + p_500) + 21u <= nsz) {
+                            const uint32_t base_off = static_cast<uint32_t>(p_start + p_500);
+                            if (np[base_off + 13u] == 0x48u && np[base_off + 14u] == 0x8Bu &&
+                                np[base_off + 15u] == 0xCFu && np[base_off + 16u] == 0xE8u) {
+                                out.rva_naval_spot_mid = nm_fn + base_off + 21u;
+                                int32_t rel = 0; std::memcpy(&rel, np + base_off + 17u, 4u);
+                                const uint32_t oos_wrap = resolve_rip(out.rva_naval_spot_mid, rel);
+                                if (oos_wrap && pe.IsTextRva(oos_wrap, 0x40u)) {
+                                    const uint8_t* wp = pe.RvaToPtr(oos_wrap, 0x40u);
+                                    static constexpr uint8_t kMovzx20[] = { 0x0F, 0xB6, 0x40, 0x20 };
+                                    for (uint32_t k = 0x10u; wp && k + 5u <= 0x38u; ++k) {
+                                        if (wp[k] != 0xE8u) continue;
+                                        int32_t r2 = 0; std::memcpy(&r2, wp + k + 1u, 4u);
+                                        const uint32_t cand = resolve_rip(oos_wrap + k + 5u, r2);
+                                        if (!cand || !pe.IsTextRva(cand, 0x19u)) continue;
+                                        const uint8_t* cp = pe.RvaToPtr(cand, 0x19u);
+                                        if (cp && find_seq_in(cp, 0x19u, kMovzx20, sizeof(kMovzx20)) >= 0) {
+                                            out.rva_is_oos_log_enabled = cand;
+                                            break;
+                                        }
+                                    }
+                                }
+                                static constexpr uint8_t kPatSpotEnd[] = { 0x0F, 0xB6, 0x5E, 0x30, 0x84, 0xDB };
+                                const uint32_t mid_off = out.rva_naval_spot_mid - nm_fn;
+                                const int p_end = find_seq_in(np + mid_off, nsz - mid_off,
+                                                              kPatSpotEnd, sizeof(kPatSpotEnd));
+                                if (p_end >= 0) {
+                                    out.rva_naval_spot_end = nm_fn + mid_off + static_cast<uint32_t>(p_end);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            out.rva_find_reinf_tf = ResolveUniqueStringFn(
+                pe, "!\"The reinforcement task force is not in a reserve fleet!\"", 58u, false);
+
+            if (const uint32_t tc_str = pe.FindUniqueStringRdata(
+                    "!\"Failed to find ship matching specified composition: _Fulfilled might be out of sync!\"", 86u)) {
+                std::vector<std::vector<sig_engine::RipXrefHit>> xhits;
+                sig_engine::BatchFindRipXrefs(pe, &tc_str, 1u, xhits);
+                static constexpr uint8_t kPatTfSub[] = {
+                    0x48, 0x8D, 0x48, 0x70, 0x4C, 0x8D, 0x40, 0x08,
+                    0x48, 0x8D, 0x54, 0x24, 0x50, 0xE8
+                };
+                if (!xhits.empty()) {
+                    for (const auto& h : xhits[0]) {
+                        const uint32_t fn = ResolveRootFunctionRva(pe, h.insn_rva);
+                        if (!fn || !pe.IsTextRva(fn, 0x80u)) continue;
+                        const uint8_t* fp = pe.RvaToPtr(fn, 0x80u);
+                        const int pos = fp ? find_seq_in(fp, 0x80u, kPatTfSub, sizeof(kPatTfSub)) : -1;
+                        if (pos >= 0 && static_cast<uint32_t>(pos) + 18u <= 0x80u) {
+                            int32_t rel = 0; std::memcpy(&rel, fp + pos + 14u, 4u);
+                            const uint32_t sub_fn = resolve_rip(fn + static_cast<uint32_t>(pos) + 18u, rel);
+                            if (sub_fn && pe.IsTextRva(sub_fn, 16u)) {
+                                out.rva_tf_check_comp    = fn;
+                                out.rva_tf_comp_subtract = sub_fn;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 17e. 60 FPS Render2dTree, EntityQuadTree & Decision UI targets
+        {
+            static constexpr uint8_t kPatRender2d[] = {
+                0x48, 0x8D, 0x6C, 0x24, 0xF9, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00,
+                0x48, 0x8B, 0x81, 0x78, 0x01, 0x00, 0x00, 0x49, 0x8B, 0xF1, 0xF2, 0x0F,
+                0x10, 0x81, 0xD8, 0x01, 0x00, 0x00, 0x4D, 0x8B, 0xF0, 0x48, 0x89, 0x45,
+                0x57, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0x41
+            };
+            const uint32_t r2d_fn = find_unique_pat_fn(kPatRender2d, sizeof(kPatRender2d));
+            if (r2d_fn) {
+                out.rva_render_2d_tree = r2d_fn;
+                if (pe.IsTextRva(r2d_fn, 0x90u)) {
+                    const uint8_t* rp = pe.RvaToPtr(r2d_fn, 0x90u);
+                    for (uint32_t k = 0x30u; rp && k + 7u <= 0x80u; ++k) {
+                        if (rp[k] == 0x48u && rp[k + 1u] == 0x8Bu && rp[k + 2u] == 0x05u) {
+                            int32_t disp = 0; std::memcpy(&disp, rp + k + 3u, 4u);
+                            const int64_t tgt = static_cast<int64_t>(r2d_fn + k + 7u) + disp;
+                            if (IsDataVirtualRva(pe, tgt, 8u)) {
+                                out.rva_gui_global_ptr = static_cast<uint32_t>(tgt);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            out.rva_ptr_arr_push_back = out.rva_arr8_push_back;
+
+            if (const uint32_t qt_str = pe.FindUniqueStringRdata(" has no attachment node named ", 31u)) {
+                std::vector<std::vector<sig_engine::RipXrefHit>> xhits;
+                sig_engine::BatchFindRipXrefs(pe, &qt_str, 1u, xhits);
+                static constexpr uint8_t kProEntityQt[] = {
+                    0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x40, 0x18, 0x89, 0x50, 0x10, 0x89, 0x48, 0x08
+                };
+                if (!xhits.empty()) {
+                    uint32_t best_fn = 0u, best_cnt = 0u;
+                    for (const auto& h : xhits[0]) {
+                        const uint32_t fn = ResolveRootFunctionRva(pe, h.insn_rva);
+                        if (!fn || fn == best_fn || !pe.IsTextRva(fn, sizeof(kProEntityQt))) continue;
+                        const uint8_t* fp = pe.RvaToPtr(fn, sizeof(kProEntityQt));
+                        if (fp && std::memcmp(fp, kProEntityQt, sizeof(kProEntityQt)) == 0) {
+                            best_fn = fn;
+                            ++best_cnt;
+                        }
+                    }
+                    if (best_cnt == 1u && best_fn) {
+                        out.rva_entity_quadtree_upd = best_fn;
+                    }
+                }
+            }
+
+            static constexpr uint8_t kPatDecListUpd[] = {
+                0x48, 0xC7, 0x43, 0x38, 0x00, 0x00, 0x00, 0x00,
+                0x48, 0x8B, 0x73, 0x20, 0x48, 0x63, 0x43, 0x2C,
+                0x48, 0x8D, 0x2C, 0xC6, 0x48, 0x3B, 0xF5, 0x74
+            };
+            out.rva_decision_cat_list_upd = find_unique_pat_fn(kPatDecListUpd, sizeof(kPatDecListUpd));
+
+            static constexpr uint8_t kPatDecAlertUpd[] = {
+                0x48, 0x8B, 0x86, 0x00, 0x06, 0x00, 0x00, 0x80, 0x78, 0x38, 0x00, 0x74, 0x20,
+                0x80, 0xB8, 0x08, 0x0D, 0x00, 0x00, 0x00, 0x74, 0x17, 0x48, 0x8B, 0x07, 0x48,
+                0x8B, 0xCF, 0xFF, 0x90, 0x80, 0x00, 0x00, 0x00, 0x80, 0x4F, 0x75, 0x10, 0x48,
+                0x83, 0xC4, 0x38, 0x5F, 0x5E
+            };
+            out.rva_decision_cat_alert_upd = find_unique_pat_fn(kPatDecAlertUpd, sizeof(kPatDecAlertUpd));
+
+            // Leaf function (no .pdata entry): direct unique match on RIP-free prologue
+            static constexpr uint8_t kPatGatherOverlay[] = {
+                0x8B, 0x41, 0x74, 0x45, 0x33, 0xD2, 0x83, 0xE8, 0x01,
+                0x4C, 0x8B, 0xCA, 0x4C, 0x63, 0xC0, 0x4C, 0x8B, 0xD9
+            };
+            uint32_t gog_rva = 0u, gog_hits = 0u;
+            for (uint32_t i = 0u; i + sizeof(kPatGatherOverlay) <= tsz; ++i) {
+                if (t[i] == kPatGatherOverlay[0] &&
+                    std::memcmp(t + i, kPatGatherOverlay, sizeof(kPatGatherOverlay)) == 0) {
+                    gog_rva = tva + i;
+                    ++gog_hits;
+                }
+            }
+            if (gog_hits == 1u) {
+                out.rva_gather_overlay_gui = gog_rva;
+            }
+        }
+    }
 }
 
 } // namespace
@@ -7946,6 +8393,31 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_mod_add_single         = ComputeSafeHookLen(pe, out.rva_mod_add_single);
     out.near_mod_clear              = ComputeSafeHookLen(pe, out.rva_mod_clear);
     out.near_mod_dtor               = ComputeSafeHookLen(pe, out.rva_mod_dtor);
+    out.near_parfor_ai_update_v3    = ComputeSafeHookLen(pe, out.rva_parfor_ai_update_v3);
+    out.near_lambda_ai_update_v3    = ComputeSafeHookLen(pe, out.rva_lambda_ai_update_v3);
+    out.near_parfor_sup_consumer    = ComputeSafeHookLen(pe, out.rva_parfor_sup_consumer);
+    out.near_lambda_sup_consumer    = ComputeSafeHookLen(pe, out.rva_lambda_sup_consumer);
+    out.near_parfor_sup_prov        = ComputeSafeHookLen(pe, out.rva_parfor_sup_prov);
+    out.near_lambda_sup_prov        = ComputeSafeHookLen(pe, out.rva_lambda_sup_prov);
+    out.near_parfor_sup_hub         = ComputeSafeHookLen(pe, out.rva_parfor_sup_hub);
+    out.near_lambda_sup_hub         = ComputeSafeHookLen(pe, out.rva_lambda_sup_hub);
+    out.near_parfor_sup_ctry2       = ComputeSafeHookLen(pe, out.rva_parfor_sup_ctry2);
+    out.near_lambda_sup_ctry2       = ComputeSafeHookLen(pe, out.rva_lambda_sup_ctry2);
+    out.near_ai_role_template_score = ComputeSafeHookLen(pe, out.rva_ai_role_template_score);
+    out.near_scripted_diplo_v34     = ComputeSafeHookLen(pe, out.rva_scripted_diplo_v34);
+    out.near_scripted_diplo_v39     = ComputeSafeHookLen(pe, out.rva_scripted_diplo_v39);
+    out.near_scripted_diplo_v60     = ComputeSafeHookLen(pe, out.rva_scripted_diplo_v60);
+    out.near_reinforce_hourly_upd   = ComputeSafeHookLen(pe, out.rva_reinforce_hourly_upd);
+    out.near_army_apply_attrition   = ComputeSafeHookLen(pe, out.rva_army_apply_attrition);
+    out.near_tf_comp_subtract       = ComputeSafeHookLen(pe, out.rva_tf_comp_subtract);
+    out.near_find_reinf_tf          = ComputeSafeHookLen(pe, out.rva_find_reinf_tf);
+    out.near_tf_check_comp          = ComputeSafeHookLen(pe, out.rva_tf_check_comp);
+    out.near_tf_get_mod_value       = ComputeSafeHookLen(pe, out.rva_tf_get_mod_value);
+    out.near_render_2d_tree         = ComputeSafeHookLen(pe, out.rva_render_2d_tree);
+    out.near_entity_quadtree_upd    = ComputeSafeHookLen(pe, out.rva_entity_quadtree_upd);
+    out.near_decision_cat_list_upd  = ComputeSafeHookLen(pe, out.rva_decision_cat_list_upd);
+    out.near_decision_cat_alert_upd = ComputeSafeHookLen(pe, out.rva_decision_cat_alert_upd);
+    out.near_gather_overlay_gui     = ComputeSafeHookLen(pe, out.rva_gather_overlay_gui);
 
     QueryPerformanceCounter(&t1);
     out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /

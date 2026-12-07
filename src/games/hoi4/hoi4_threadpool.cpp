@@ -119,6 +119,39 @@ inline void RecordPoolWorkTimestamp(uint64_t now) noexcept {
     }
 }
 
+__forceinline void IncWaitCalls() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_wait_calls.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_wait_calls.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncWaitFastHits() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_wait_fast_hits.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_wait_fast_hits.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncFastPopHits() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_fast_pop_hits.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_fast_pop_hits.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
 // Checks lane->slots[0..count-1] (stride 0xA0, state byte at +0x98) for any worker in state == 1 (SLEEPING).
 // Used before invoking WorkerWake(lane, 0) so we never trigger its fallback wake-all SRWLock storm when
 // all workers in the lane are already awake/spinning.
@@ -183,7 +216,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         }
         if (!popped) return false;
 
-        g_fast_pop_hits.fetch_add(1u, std::memory_order_relaxed);
+        IncFastPopHits();
         RecordPoolWorkTimestamp(__rdtsc());
 
         const bool more_work = HasQueuedItems(loc_head, loc_tail) ||
@@ -296,7 +329,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 // Workers write state in {2, 3} without signaling an OS primitive, so waits are strictly TSC-bounded
 // with SwitchToThread fallback (100% deadlock-free).
 void __fastcall DetourTaskWait(const void* task) {
-    g_wait_calls.fetch_add(1u, std::memory_order_relaxed);
+    IncWaitCalls();
     if (!task) return;
 
     const auto* impl = *reinterpret_cast<const uint8_t* const*>(
@@ -305,7 +338,7 @@ void __fastcall DetourTaskWait(const void* task) {
 
     const volatile uint8_t* state_ptr = reinterpret_cast<const volatile uint8_t*>(impl + g_off_task_state);
     if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) {
-        g_wait_fast_hits.fetch_add(1u, std::memory_order_relaxed);
+        IncWaitFastHits();
         return;
     }
 
@@ -329,7 +362,7 @@ void __fastcall DetourTaskWait(const void* task) {
 // on very long AI ticks while eliminating thousands of SwitchToThread kernel transitions and giving
 // clean DLL .pdata unwind frames.
 void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
-    g_wait_calls.fetch_add(1u, std::memory_order_relaxed);
+    IncWaitCalls();
     if (!task) {
         g_wait_yield_loops.fetch_add(1u, std::memory_order_relaxed);
         SwitchToThread();
@@ -338,12 +371,12 @@ void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
     const auto* impl = *reinterpret_cast<const uint8_t* const*>(
         reinterpret_cast<const uint8_t*>(task) + g_off_task_impl);
     if (!impl) {
-        g_wait_fast_hits.fetch_add(1u, std::memory_order_relaxed);
+        IncWaitFastHits();
         return;
     }
     const volatile uint8_t* state_ptr = reinterpret_cast<const volatile uint8_t*>(impl + g_off_task_state);
     if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) {
-        g_wait_fast_hits.fetch_add(1u, std::memory_order_relaxed);
+        IncWaitFastHits();
         return;
     }
 

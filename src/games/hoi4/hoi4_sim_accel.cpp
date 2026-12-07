@@ -7,6 +7,8 @@
 #include "hoi4_supply_pwch.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_jzmc_accel.h"
+#include "hoi4_md_sim_accel.h"
+#include "hoi4_render_accel.h"
 #include "hoi4_late_accel.h"
 #include "hoi4_lpt_sched.h"
 #include "hoi4_collapse_accel.h"
@@ -66,35 +68,52 @@ FnModGetVal           g_orig_mod_get     = nullptr;
 // Compact L1-resident flag shadow: 1 byte per modifier ID (4 KB = 64 L1D lines).
 // Bit 7 (0x80): populated | Bit 0 (0x01): allowed by DLC | Bit 1 (0x02): clamp [0, 100000]
 constexpr uint32_t kMaxCachedModIds = 4096u;
-alignas(64) uint8_t g_mod_flags[kMaxCachedModIds]{};
-std::atomic<const uint8_t*> g_cached_db_ptr{nullptr};
-std::atomic<uint32_t>       g_cached_dlc_mask{0xFFFFFFFFu};
+alignas(64) uint8_t          g_mod_flags[kMaxCachedModIds]{};
+alignas(64) std::atomic_flag g_mod_flags_reset_lock = ATOMIC_FLAG_INIT;
+std::atomic<const uint8_t*>  g_cached_db_ptr{nullptr};
+std::atomic<uint32_t>        g_cached_dlc_mask{0xFFFFFFFFu};
 ckit::lifecycle::SessionLifecycleBus<16u> g_session_bus;
 std::atomic<uint64_t>                     g_lifecycle_world_resets{0};
 
 bool g_mod_hooked = false;
 
+__forceinline void EnsureModFlagsSynced(const uint8_t* db, uint32_t cur_dlc) noexcept {
+    const uint8_t* const prev_db = g_cached_db_ptr.load(std::memory_order_acquire);
+    const uint32_t prev_dlc = g_cached_dlc_mask.load(std::memory_order_relaxed);
+    if (prev_db != db || prev_dlc != cur_dlc) {
+        while (g_mod_flags_reset_lock.test_and_set(std::memory_order_acquire)) {
+            _mm_pause();
+        }
+        if (g_cached_db_ptr.load(std::memory_order_relaxed) != db ||
+            g_cached_dlc_mask.load(std::memory_order_relaxed) != cur_dlc) {
+            for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
+                std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
+            }
+            g_cached_dlc_mask.store(cur_dlc, std::memory_order_relaxed);
+            g_cached_db_ptr.store(db, std::memory_order_release);
+        }
+        g_mod_flags_reset_lock.clear(std::memory_order_release);
+    }
+}
+
 __declspec(noinline) int64_t* ResolveAndApplyModSlow(
     const CModifierView* mod, int64_t* out, uint32_t id, int64_t raw_val) noexcept {
-    const uint8_t* db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
+    const uint8_t* const db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
     if (!db) {
         return g_orig_mod_get ? g_orig_mod_get(mod, out, id) : (*out = 0, out);
     }
-    const uint8_t* def = db + static_cast<int64_t>(id) * 0x78;
+    const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
+    const uint32_t cur_dlc = fn ? fn() : 0u;
+    EnsureModFlagsSynced(db, cur_dlc);
+
+    const uint8_t* const def = db + static_cast<int64_t>(id) * 0x78;
     const uint32_t req_dlc = *reinterpret_cast<const uint32_t*>(def + 0x68);
-    bool allowed = true;
-    if (req_dlc != 0) {
-        const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-        if (!fn || (fn() & req_dlc) == 0) {
-            allowed = false;
-        }
-    }
+    const bool allowed = (req_dlc == 0u) || ((cur_dlc & req_dlc) != 0u);
     const uint32_t raw_flags = *reinterpret_cast<const uint32_t*>(def + 0x60);
     const bool clamp = ((raw_flags >> 4) & 1u) != 0;
     const uint8_t fl = static_cast<uint8_t>(0x80u | (allowed ? 0x01u : 0x00u) | (clamp ? 0x02u : 0x00u));
     if (id < kMaxCachedModIds) {
-        // Single-byte store on x86-64 is naturally atomic; idempotent across threads.
-        g_mod_flags[id] = fl;
+        std::atomic_ref<uint8_t>(g_mod_flags[id]).store(fl, std::memory_order_relaxed);
     }
     if (!allowed) {
         *out = 0;
@@ -109,19 +128,89 @@ __declspec(noinline) int64_t* ResolveAndApplyModSlow(
 }
 
 int64_t* __fastcall DetourModifierGetValue(const CModifierView* mod, int64_t* out, uint32_t id) noexcept {
+    const int32_t sz = mod->size;
+    const ModEntry* const data = mod->data;
+    if (sz <= 0 || !data) {
+        *out = 0;
+        return out;
+    }
+
+    // Fast sorted range-reject right in L1 (zero cross-TU call, zero shadow probe)
+    if (id < data[0].id || id > data[sz - 1].id) {
+        *out = 0;
+        return out;
+    }
+
+    // Inline baseline SSE2 4-wide scan for small CModifiers (size <= 8)
+    if (sz <= 8) {
+        const __m128i v_id = _mm_set1_epi32(static_cast<int32_t>(id));
+        int32_t i = 0;
+        for (; i + 4 <= sz; i += 4) {
+            const ModEntry* const p = data + i;
+            const __m128i e0   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0));
+            const __m128i e1   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1));
+            const __m128i e2   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2));
+            const __m128i e3   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 3));
+            const __m128i id01 = _mm_unpacklo_epi32(e0, e1);
+            const __m128i id23 = _mm_unpacklo_epi32(e2, e3);
+            const __m128i ids  = _mm_unpacklo_epi64(id01, id23);
+            const int mask = _mm_movemask_epi8(_mm_cmpeq_epi32(ids, v_id));
+            if (mask != 0) {
+                unsigned long bit_pos = 0u;
+                _BitScanForward(&bit_pos, static_cast<unsigned long>(mask));
+                const ModEntry* const hit = data + i + static_cast<int32_t>(bit_pos >> 2u);
+                if (id < kMaxCachedModIds) {
+                    const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
+                    if (fl & 0x80u) {
+                        if ((fl & 0x01u) == 0u) {
+                            *out = 0;
+                            return out;
+                        }
+                        int64_t val = hit->val;
+                        if (fl & 0x02u) {
+                            if (val < 0) val = 0;
+                            else if (val > 100000) val = 100000;
+                        }
+                        *out = val;
+                        return out;
+                    }
+                }
+                return ResolveAndApplyModSlow(mod, out, id, hit->val);
+            }
+        }
+        for (; i < sz; ++i) {
+            if (data[i].id == id) {
+                if (id < kMaxCachedModIds) {
+                    const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
+                    if (fl & 0x80u) {
+                        if ((fl & 0x01u) == 0u) {
+                            *out = 0;
+                            return out;
+                        }
+                        int64_t val = data[i].val;
+                        if (fl & 0x02u) {
+                            if (val < 0) val = 0;
+                            else if (val > 100000) val = 100000;
+                        }
+                        *out = val;
+                        return out;
+                    }
+                }
+                return ResolveAndApplyModSlow(mod, out, id, data[i].val);
+            }
+        }
+        *out = 0;
+        return out;
+    }
+
     int64_t jzmc_val = 0;
     if (hoi4_accel::TryJzmcModifierGetValue(mod, id, &jzmc_val)) {
         *out = jzmc_val;
         return out;
     }
 
-    size_t rem = static_cast<size_t>(static_cast<int64_t>(mod->size));
-    if (static_cast<int64_t>(rem) <= 0) {
-        *out = 0;
-        return out;
-    }
-
-    const ModEntry* cur = mod->data;
+    size_t rem = static_cast<size_t>(sz);
+    const ModEntry* cur = data;
 
     // Single-CMOV branchless strict-lower_bound (7 volatile GPRs -> zero callee-saved spills)
     while (rem > 1u) {
@@ -141,7 +230,7 @@ int64_t* __fastcall DetourModifierGetValue(const CModifierView* mod, int64_t* ou
     }
 
     if (id < kMaxCachedModIds) {
-        const uint8_t fl = g_mod_flags[id];
+        const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
         if (fl & 0x80u) {
             if ((fl & 0x01u) == 0u) {
                 *out = 0;
@@ -721,7 +810,6 @@ TryEmplaceResult* __fastcall DetourVarMapTryEmplace(
     TryEmplaceResult* const r = g_orig_varmap_try_emplace(map, out_res, hash, key, default_val);
     if (r && r->inserted) {
         RecordTempVarMapInsert(map, r->bucket);
-        hoi4_accel::BumpVarMapEpoch();
     }
     return r;
 }
@@ -733,14 +821,12 @@ __declspec(noinline) int64_t* VarMapGetOrInsSlow(
         g_orig_varmap_try_emplace(map, &res, h, key, &default_val);
         if (res.inserted) {
             RecordTempVarMapInsert(map, res.bucket);
-            hoi4_accel::BumpVarMapEpoch();
         }
         return reinterpret_cast<int64_t*>(res.bucket + 0x28);
     }
     if (t_temp_vm_dirty.map_vmap == obj) {
         t_temp_vm_dirty.overflowed = true;
     }
-    hoi4_accel::BumpVarMapEpoch();
     return g_orig_varmap_get_or_ins(obj, key, default_val);
 }
 
@@ -1730,19 +1816,20 @@ FnUnitNeedSupplyScan g_orig_unit_supply_scan = nullptr;
 bool g_unit_supply_scan_hooked = false;
 
 __declspec(noinline) bool IsModIdAllowedSlow(uint32_t id) noexcept {
-    const uint8_t* db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
+    const uint8_t* const db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
     if (!db) return true;
-    const uint8_t* def = db + static_cast<int64_t>(id) * 0x78;
+    const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
+    const uint32_t cur_dlc = fn ? fn() : 0u;
+    EnsureModFlagsSynced(db, cur_dlc);
+
+    const uint8_t* const def = db + static_cast<int64_t>(id) * 0x78;
     const uint32_t req_dlc = *reinterpret_cast<const uint32_t*>(def + 0x68);
-    bool allowed = true;
-    if (req_dlc != 0) {
-        const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-        if (!fn || (fn() & req_dlc) == 0) allowed = false;
-    }
+    const bool allowed = (req_dlc == 0u) || ((cur_dlc & req_dlc) != 0u);
     const uint32_t raw_flags = *reinterpret_cast<const uint32_t*>(def + 0x60);
     const bool clamp = ((raw_flags >> 4) & 1u) != 0;
     if (id < kMaxCachedModIds) {
-        g_mod_flags[id] = static_cast<uint8_t>(0x80u | (allowed ? 0x01u : 0x00u) | (clamp ? 0x02u : 0x00u));
+        const uint8_t fl = static_cast<uint8_t>(0x80u | (allowed ? 0x01u : 0x00u) | (clamp ? 0x02u : 0x00u));
+        std::atomic_ref<uint8_t>(g_mod_flags[id]).store(fl, std::memory_order_relaxed);
     }
     return allowed;
 }
@@ -1776,7 +1863,7 @@ void* __fastcall DetourUnitNeedSupplyScan(const uint8_t* container) noexcept {
                 for (; m != mend; ++m) {
                     const uint32_t id = m->id;
                     if (id < kMaxCachedModIds) {
-                        const uint8_t fl = g_mod_flags[id];
+                        const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
                         if (fl & 0x80u) {
                             if (fl & 0x01u) return const_cast<uint8_t*>(unit);
                             continue;
@@ -1823,7 +1910,6 @@ void __fastcall DetourVarMapClear(uint8_t* map) noexcept {
         return;
     }
     *reinterpret_cast<int32_t*>(map + 0x20) = 0;
-    hoi4_accel::BumpVarMapEpoch();
     if (!base) return;
 
     // Self-verifying O(size) temp-map clear: clear contiguous Robin-Hood clusters
@@ -8381,9 +8467,14 @@ int64_t* __fastcall DetourSortedEquipRatio(
         return out;
     }
 
+    const int32_t n_self = *reinterpret_cast<const int32_t*>(self + 0x14);
+    if (n_self <= 0) {
+        *out = 0LL;
+        return out;
+    }
+
     const uint8_t* cur_o = *reinterpret_cast<const uint8_t* const*>(other + 8);
     const uint8_t* const self_data = *reinterpret_cast<const uint8_t* const*>(self + 8);
-    const int32_t n_self = *reinterpret_cast<const int32_t*>(self + 0x14);
 
     int64_t sum_num = 0LL;
     int64_t sum_den = 0LL;
@@ -8391,26 +8482,24 @@ int64_t* __fastcall DetourSortedEquipRatio(
     for (int32_t i = 0; i < n_other; ++i) {
         const uint8_t* const o_obj = *reinterpret_cast<const uint8_t* const*>(cur_o);
         sum_den += *reinterpret_cast<const int64_t*>(cur_o + OtherValOff);
-        if (n_self > 0) {
-            const int32_t key = *reinterpret_cast<const int32_t*>(o_obj + 0x478);
-            int32_t lo = 0;
-            int32_t hi = n_self;
-            while (lo < hi) {
-                const int32_t mid = lo + ((hi - lo) >> 1);
-                const uint8_t* const s_obj = *reinterpret_cast<const uint8_t* const*>(
-                    self_data + static_cast<int64_t>(mid) * 0x18LL);
-                if (*reinterpret_cast<const int32_t*>(s_obj + 0x478) < key) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
+        const int32_t key = *reinterpret_cast<const int32_t*>(o_obj + 0x478);
+        int32_t lo = 0;
+        int32_t hi = n_self;
+        while (lo < hi) {
+            const int32_t mid = lo + ((hi - lo) >> 1);
+            const uint8_t* const s_obj = *reinterpret_cast<const uint8_t* const*>(
+                self_data + static_cast<int64_t>(mid) * 0x18LL);
+            if (*reinterpret_cast<const int32_t*>(s_obj + 0x478) < key) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
-            if (lo < n_self) {
-                const uint8_t* const entry = self_data + static_cast<int64_t>(lo) * 0x18LL;
-                const uint8_t* const s_obj = *reinterpret_cast<const uint8_t* const*>(entry);
-                if (*reinterpret_cast<const int32_t*>(s_obj + 0x478) == key) {
-                    sum_num += *reinterpret_cast<const int64_t*>(entry + 0x10);
-                }
+        }
+        if (lo < n_self) {
+            const uint8_t* const entry = self_data + static_cast<int64_t>(lo) * 0x18LL;
+            const uint8_t* const s_obj = *reinterpret_cast<const uint8_t* const*>(entry);
+            if (*reinterpret_cast<const int32_t*>(s_obj + 0x478) == key) {
+                sum_num += *reinterpret_cast<const int64_t*>(entry + 0x10);
             }
         }
         cur_o += OtherStride;
@@ -8764,6 +8853,8 @@ uint32_t          g_wave27_hooked        = 0;
 uint32_t g_supply_pwch_hooked = 0u;
 uint32_t g_kswi_jit_hooked    = 0u;
 uint32_t g_jzmc_accel_hooked  = 0u;
+uint32_t g_md_sim_accel_hooked = 0u;
+uint32_t g_render_accel_hooked = 0u;
 
 void OnSessionReadOnlyReset() noexcept {
     hoi4_save::FlushSaveSpoolBarrier();
@@ -8771,11 +8862,20 @@ void OnSessionReadOnlyReset() noexcept {
     hoi4_accel::OnSupplyPwchSessionReset();
     hoi4_accel::OnKswiJitSessionReset();
     hoi4_accel::OnJzmcSessionReset();
+    hoi4_accel::OnMdSimSessionReset();
+    hoi4_accel::OnRenderAccelSessionReset();
+    while (g_mod_flags_reset_lock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
+        std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
+    }
     g_cached_db_ptr.store(nullptr, std::memory_order_release);
     g_cached_dlc_mask.store(0xFFFFFFFFu, std::memory_order_release);
+    g_mod_flags_reset_lock.clear(std::memory_order_release);
 }
 
-// Iterative stack-DFS 2D GUI transform propagation (0x023205D0) with leaf fast-path & child prefetch
+// Iterative stack-DFS 2D GUI transform propagation (0x023205D0) with inline leaf fast-path & 2-ahead child prefetch
 void __fastcall DetourUpdate2DTreeTransform(uint8_t* root,
                                             const float* parent_pos,
                                             float parent_alpha) noexcept {
@@ -8792,64 +8892,73 @@ void __fastcall DetourUpdate2DTreeTransform(uint8_t* root,
     if (root_cnt <= 0) return;
 
     struct Frame {
-        uint8_t* node;
-        float    px;
-        float    py;
-        float    pa;
+        uint8_t* const* ch;
+        int32_t         cnt;
+        float           px;
+        float           py;
+        float           pa;
     };
     Frame inline_stack[256];
     std::vector<Frame> spill_stack;
     size_t sp = 0u;
     bool using_spill = false;
 
-    auto push_children = [&](uint8_t* const* ch, int32_t cnt, float x, float y, float a) {
-        if (!using_spill && sp + static_cast<size_t>(cnt) <= 256u) {
-            for (int32_t i = cnt - 1; i >= 0; --i) {
-                inline_stack[sp++] = Frame{ ch[i], x, y, a };
-            }
+    auto push_frame = [&](uint8_t* const* ch, int32_t cnt, float x, float y, float a) {
+        if (!using_spill && sp < 256u) {
+            inline_stack[sp++] = Frame{ ch, cnt, x, y, a };
         } else {
             if (!using_spill) {
-                spill_stack.reserve(sp + static_cast<size_t>(cnt) + 64u);
+                spill_stack.clear();
+                spill_stack.reserve(sp + 64u);
                 spill_stack.assign(inline_stack, inline_stack + sp);
                 using_spill = true;
             }
-            for (int32_t i = cnt - 1; i >= 0; --i) {
-                spill_stack.push_back(Frame{ ch[i], x, y, a });
-            }
+            spill_stack.push_back(Frame{ ch, cnt, x, y, a });
         }
     };
 
-    push_children(*reinterpret_cast<uint8_t* const* const*>(root + 0xD0), root_cnt, rx, ry, ra);
+    push_frame(*reinterpret_cast<uint8_t* const* const*>(root + 0xD0), root_cnt, rx, ry, ra);
 
     while (using_spill ? !spill_stack.empty() : (sp > 0u)) {
         Frame f;
         if (using_spill) {
             f = spill_stack.back();
             spill_stack.pop_back();
-            if (!spill_stack.empty()) {
-                _mm_prefetch(reinterpret_cast<const char*>(spill_stack.back().node + 0x80), _MM_HINT_T0);
-            }
         } else {
             f = inline_stack[--sp];
-            if (sp > 0u) {
-                _mm_prefetch(reinterpret_cast<const char*>(inline_stack[sp - 1u].node + 0x80), _MM_HINT_T0);
+        }
+
+        uint8_t* const* const ch = f.ch;
+        const int32_t cnt = f.cnt;
+        const float px = f.px;
+        const float py = f.py;
+        const float pa = f.pa;
+
+        for (int32_t i = 0; i < cnt; ++i) {
+            if (i + 2 < cnt) {
+                const uint8_t* const pf = ch[i + 2];
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 0x80), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(pf + 0xC0), _MM_HINT_T0);
+            }
+            uint8_t* const c = ch[i];
+            const float cx = *reinterpret_cast<const float*>(c + 0x80) + px;
+            const float cy = *reinterpret_cast<const float*>(c + 0x84) + py;
+            const float ca = pa * *reinterpret_cast<const float*>(c + 0x124);
+            *reinterpret_cast<uint32_t*>(c + 0xC8) = 0u;
+            *reinterpret_cast<float*>(c + 0xC0) = cx;
+            *reinterpret_cast<float*>(c + 0xC4) = cy;
+            *reinterpret_cast<float*>(c + 0x90) = ca;
+            *reinterpret_cast<float*>(c + 0xA4) = ca;
+
+            const int32_t c_cnt = *reinterpret_cast<const int32_t*>(c + 0xDC);
+            if (c_cnt > 0) {
+                push_frame(*reinterpret_cast<uint8_t* const* const*>(c + 0xD0), c_cnt, cx, cy, ca);
             }
         }
+    }
 
-        uint8_t* const n = f.node;
-        const float x = *reinterpret_cast<const float*>(n + 0x80) + f.px;
-        const float y = *reinterpret_cast<const float*>(n + 0x84) + f.py;
-        const float a = f.pa * *reinterpret_cast<const float*>(n + 0x124);
-        *reinterpret_cast<uint32_t*>(n + 0xC8) = 0u;
-        *reinterpret_cast<float*>(n + 0xC0) = x;
-        *reinterpret_cast<float*>(n + 0xC4) = y;
-        *reinterpret_cast<float*>(n + 0x90) = a;
-        *reinterpret_cast<float*>(n + 0xA4) = a;
-
-        const int32_t cnt = *reinterpret_cast<const int32_t*>(n + 0xDC);
-        if (cnt > 0) {
-            push_children(*reinterpret_cast<uint8_t* const* const*>(n + 0xD0), cnt, x, y, a);
-        }
+    if (using_spill) {
+        spill_stack.clear();
     }
 }
 
@@ -9044,16 +9153,10 @@ void PollGameWorldLifecycle(void* game_state) noexcept {
 
 void RefreshModifierShadowIfNeeded() noexcept {
     if ((!g_mod_hooked && !g_unit_supply_scan_hooked) || !g_mod_def_db_slot) return;
-    const uint8_t* cur_db = *g_mod_def_db_slot;
+    const uint8_t* const cur_db = *g_mod_def_db_slot;
     const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
     const uint32_t cur_dlc = fn ? fn() : 0u;
-
-    if (cur_db != g_cached_db_ptr.load(std::memory_order_relaxed) ||
-        cur_dlc != g_cached_dlc_mask.load(std::memory_order_relaxed)) {
-        g_cached_db_ptr.store(cur_db, std::memory_order_relaxed);
-        g_cached_dlc_mask.store(cur_dlc, std::memory_order_relaxed);
-        std::memset(g_mod_flags, 0, sizeof(g_mod_flags));
-    }
+    EnsureModFlagsSynced(cur_db, cur_dlc);
 }
 
 bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
@@ -11107,6 +11210,22 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (inst > 0u) any = true;
     }
 
+    // Module E: AI Role Hoist, Scripted Diplo Fast-Return, Fused Reinforcement/Attrition & Naval Spotting/Comp
+    if (cfg.wave27_stutter_and_workers) {
+        uint32_t inst = 0u, fail = 0u;
+        hoi4_accel::InstallMdSimAccelHooks(host_base, s, inst, fail);
+        g_md_sim_accel_hooked = inst;
+        if (inst > 0u) any = true;
+    }
+
+    // Module F: Single-Pass Render2dTree DFS, Lightweight EntityQuadTree Walker, Decision Bucket Index & Overlay Prefetch
+    if (cfg.wave27_stutter_and_workers) {
+        uint32_t inst = 0u, fail = 0u;
+        hoi4_accel::InstallRenderAccelHooks(host_base, s, inst, fail);
+        g_render_accel_hooked = inst;
+        if (inst > 0u) any = true;
+    }
+
     return any;
 }
 
@@ -11160,6 +11279,8 @@ SimAccelStats GetSimAccelStats() {
     st.supply_pwch_hooked  = g_supply_pwch_hooked;
     st.kswi_jit_hooked     = g_kswi_jit_hooked;
     st.jzmc_accel_hooked   = g_jzmc_accel_hooked;
+    st.md_sim_accel_hooked = g_md_sim_accel_hooked;
+    st.render_accel_hooked = g_render_accel_hooked;
     st.cgui_null_rescued   = late_st.cgui_null_rescued;
     st.lifecycle_world_resets = g_lifecycle_world_resets.load(std::memory_order_relaxed);
     return st;

@@ -2000,8 +2000,8 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
             if (fn > 1u) {
                 thread_local uint64_t t_l2_hits = 0u;
                 const uint64_t lh = ++t_l2_hits;
-                if ((lh & 63u) == 1u) {
-                    g_stat_l2_jit_hits.fetch_add((lh == 1u) ? 1u : 64u, std::memory_order_relaxed);
+                if ((lh & 1023u) == 1u) {
+                    g_stat_l2_jit_hits.fetch_add((lh == 1u) ? 1u : 1024u, std::memory_order_relaxed);
                 }
                 return reinterpret_cast<FnBoolTrigEval>(fn)(self, scope);
             }
