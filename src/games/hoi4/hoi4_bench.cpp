@@ -346,7 +346,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(spw.hub_hoist_hits),
             static_cast<unsigned long long>(spw.sparse_retain_resets),
             static_cast<unsigned long long>(spw.sparse_retain_reuses));
-    fprintf(fp, "KSWI/L2JIT: hooks=%u | l2(hit=%llu comp=%llu inl=%llu) flag(hit=%llu miss=%llu) idea_sse2=%llu trade_coal=%llu(fl=%llu)\n",
+    fprintf(fp, "KSWI/L2JIT: hooks=%u | l2(hit=%llu comp=%llu inl=%llu) flag(hit=%llu miss=%llu) idea_sse2=%llu trade_coal=%llu(fl=%llu) meta_skip=%llu\n",
             sim.kswi_jit_hooked,
             static_cast<unsigned long long>(ksw.l2_jit_hits),
             static_cast<unsigned long long>(ksw.l2_jit_compiled),
@@ -355,7 +355,8 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(ksw.flag_kswi_misses),
             static_cast<unsigned long long>(ksw.idea_sse2_hits),
             static_cast<unsigned long long>(ksw.trade_coalesce_saved),
-            static_cast<unsigned long long>(ksw.trade_coalesce_flushes));
+            static_cast<unsigned long long>(ksw.trade_coalesce_flushes),
+            static_cast<unsigned long long>(ksw.meta_scope_bypasses));
     fprintf(fp, "JZMC/Var  : hooks=%u | shadow(hit=%llu zero=%llu) rng_rej=%llu sse2=%llu dyn_skip=%llu sv(gc=%llu clr=%llu ext=%llu) strh=%llu trd=%llu\n",
             sim.jzmc_accel_hooked,
             static_cast<unsigned long long>(jzm.jzmc_shadow_hits),

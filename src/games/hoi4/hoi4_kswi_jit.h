@@ -17,6 +17,7 @@ struct KswiJitStats {
     uint64_t idea_sse2_hits        = 0;
     uint64_t trade_coalesce_saved  = 0;
     uint64_t trade_coalesce_flushes = 0;
+    uint64_t meta_scope_bypasses   = 0;
 };
 
 // Installs K-SWI FlagContainer, CHasIdeaTrigger SSE2, and S-FOLD Offsite Trade hooks,
@@ -62,6 +63,20 @@ struct ScopedOffsiteBuildingEffect {
     }
     ScopedOffsiteBuildingEffect(const ScopedOffsiteBuildingEffect&) = delete;
     ScopedOffsiteBuildingEffect& operator=(const ScopedOffsiteBuildingEffect&) = delete;
+};
+
+// Marks entry/exit of a CMetaTrigger / CMetaEffect transient-AST scope on the current thread.
+// Heap-allocated dynamic triggers/formulas created by meta_trigger/meta_effect are destroyed right
+// after evaluation and must never be cached by address in JIT / Idea / Formula pointer tables.
+bool IsInMetaEvalScope() noexcept;
+void EnterMetaEvalScope() noexcept;
+void ExitMetaEvalScope() noexcept;
+
+struct ScopedMetaEval {
+    ScopedMetaEval() noexcept { EnterMetaEvalScope(); }
+    ~ScopedMetaEval() noexcept { ExitMetaEvalScope(); }
+    ScopedMetaEval(const ScopedMetaEval&) = delete;
+    ScopedMetaEval& operator=(const ScopedMetaEval&) = delete;
 };
 
 // Returns true iff `effect_ptr` is an instance of CAddOffsiteBuildingEffect (dynamically resolved via RTTI).

@@ -5159,7 +5159,7 @@ int64_t* __fastcall DetourSvFormulaEval(const void* formula, int64_t* out_val, v
         return out_val;
     }
     const uintptr_t fp = reinterpret_cast<uintptr_t>(formula);
-    if (IsPointerOnCurrentStack(fp)) {
+    if (IsPointerOnCurrentStack(fp) || hoi4_accel::IsInMetaEvalScope()) {
         return g_orig_sv_formula_eval(f, out_val, scope_ctx);
     }
     const uintptr_t nodes_p = *reinterpret_cast<const uintptr_t*>(f + 0x20);

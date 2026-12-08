@@ -118,7 +118,24 @@ bool RunFrameGovernorPureTest() {
         printf("[FAIL] Must render once 66ms interval elapsed\n");
         return false;
     }
-    printf("[PASS] FrameGovernorCore Speed-5 idle & 0ms input-wake invariants\n");
+
+    // Verify 60 FPS (16ms) foreground Speed-5 cap is honored (not erroneously clamped to 33ms/30 FPS)
+    ckit::frame::GovernorCore gov60;
+    ckit::frame::GovernorPolicy pol60{};
+    pol60.fg_speed5_decouple  = true;
+    pol60.fg_speed5_render_ms = 16.0;
+    pol60.fg_idle_grace_ms    = 0u;
+    gov60.Init(pol60);
+    gov60.NotifyRenderCompletedAt(1000.0);
+    if (!gov60.ShouldSkipForegroundVisualsPure(1010.0, 0u, false)) {
+        printf("[FAIL] Expected 60 FPS skip at dt=10ms (<16ms)\n");
+        return false;
+    }
+    if (gov60.ShouldSkipForegroundVisualsPure(1018.0, 0u, false)) {
+        printf("[FAIL] Expected 60 FPS render at dt=18ms (>=16ms), NOT 30 FPS clamp!\n");
+        return false;
+    }
+    printf("[PASS] FrameGovernorCore Speed-5 60 FPS & 0ms input-wake invariants\n");
     return true;
 }
 
@@ -1178,6 +1195,11 @@ int main(int argc, char** argv) {
     check_nz("rva_loc_mutator2", cold.rva_loc_mutator2);
     check_nz("rva_loc_mutator3", cold.rva_loc_mutator3);
     check_nz("rva_country_army_loop", cold.rva_country_army_loop);
+    check_nz("rva_meta_trig_eval", cold.rva_meta_trig_eval);
+    check_nz("rva_meta_trig_tt1", cold.rva_meta_trig_tt1);
+    check_nz("rva_meta_trig_tt2", cold.rva_meta_trig_tt2);
+    check_nz("rva_meta_eff_exec", cold.rva_meta_eff_exec);
+    check_nz("rva_meta_eff_tt", cold.rva_meta_eff_tt);
     check_near("render_2d_tree", cold.near_render_2d_tree);
     check_near("entity_quadtree_upd", cold.near_entity_quadtree_upd);
     check_near("decision_cat_list_upd", cold.near_decision_cat_list_upd);
@@ -1190,6 +1212,11 @@ int main(int argc, char** argv) {
     check_near("loc_mutator1", cold.near_loc_mutator1);
     check_near("loc_mutator2", cold.near_loc_mutator2);
     check_near("loc_mutator3", cold.near_loc_mutator3);
+    check_near("meta_trig_eval", cold.near_meta_trig_eval);
+    check_near("meta_trig_tt1", cold.near_meta_trig_tt1);
+    check_near("meta_trig_tt2", cold.near_meta_trig_tt2);
+    check_near("meta_eff_exec", cold.near_meta_eff_exec);
+    check_near("meta_eff_tt", cold.near_meta_eff_tt);
 
     if (failures > 0) {
         printf("[FAIL] %d Wave 0-7 semantic checks failed!\n", failures);
@@ -1661,6 +1688,11 @@ int main(int argc, char** argv) {
         warm.rva_loc_mutator2 != cold.rva_loc_mutator2 ||
         warm.rva_loc_mutator3 != cold.rva_loc_mutator3 ||
         warm.rva_country_army_loop != cold.rva_country_army_loop ||
+        warm.rva_meta_trig_eval != cold.rva_meta_trig_eval ||
+        warm.rva_meta_trig_tt1 != cold.rva_meta_trig_tt1 ||
+        warm.rva_meta_trig_tt2 != cold.rva_meta_trig_tt2 ||
+        warm.rva_meta_eff_exec != cold.rva_meta_eff_exec ||
+        warm.rva_meta_eff_tt != cold.rva_meta_eff_tt ||
         warm.near_render_2d_tree != cold.near_render_2d_tree ||
         warm.near_entity_quadtree_upd != cold.near_entity_quadtree_upd ||
         warm.near_decision_cat_list_upd != cold.near_decision_cat_list_upd ||
@@ -1673,6 +1705,11 @@ int main(int argc, char** argv) {
         warm.near_loc_mutator1 != cold.near_loc_mutator1 ||
         warm.near_loc_mutator2 != cold.near_loc_mutator2 ||
         warm.near_loc_mutator3 != cold.near_loc_mutator3 ||
+        warm.near_meta_trig_eval != cold.near_meta_trig_eval ||
+        warm.near_meta_trig_tt1 != cold.near_meta_trig_tt1 ||
+        warm.near_meta_trig_tt2 != cold.near_meta_trig_tt2 ||
+        warm.near_meta_eff_exec != cold.near_meta_eff_exec ||
+        warm.near_meta_eff_tt != cold.near_meta_eff_tt ||
         !warm.struct_layout_ok ||
         warm.rva_gauss_a_ptr != cold.rva_gauss_a_ptr ||
         warm.rva_score_day_ptr != cold.rva_score_day_ptr ||

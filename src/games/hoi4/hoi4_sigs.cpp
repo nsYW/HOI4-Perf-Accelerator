@@ -16,13 +16,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 40u;
-constexpr uint32_t kRvaSlotCount = 463u;
+constexpr uint32_t kCacheVersion = 41u;
+constexpr uint32_t kRvaSlotCount = 468u;
 constexpr uint32_t kOffSlotCount = 24u;
 constexpr uint32_t kExtraBytes   = 320u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v40_20261207";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v41_20261208";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4698,6 +4698,11 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_loc_mutator2);
     rvas.push_back(s.rva_loc_mutator3);
     rvas.push_back(s.rva_country_army_loop);
+    rvas.push_back(s.rva_meta_trig_eval);
+    rvas.push_back(s.rva_meta_trig_tt1);
+    rvas.push_back(s.rva_meta_trig_tt2);
+    rvas.push_back(s.rva_meta_eff_exec);
+    rvas.push_back(s.rva_meta_eff_tt);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4973,6 +4978,11 @@ void PackToVectors(const ResolvedSigs& s,
     extra[268] = s.near_loc_mutator1;
     extra[269] = s.near_loc_mutator2;
     extra[270] = s.near_loc_mutator3;
+    extra[271] = s.near_meta_trig_eval;
+    extra[272] = s.near_meta_trig_tt1;
+    extra[273] = s.near_meta_trig_tt2;
+    extra[274] = s.near_meta_eff_exec;
+    extra[275] = s.near_meta_eff_tt;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5420,6 +5430,11 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_loc_mutator2            = rvas[460];
     s.rva_loc_mutator3            = rvas[461];
     s.rva_country_army_loop       = rvas[462];
+    s.rva_meta_trig_eval          = rvas[463];
+    s.rva_meta_trig_tt1           = rvas[464];
+    s.rva_meta_trig_tt2           = rvas[465];
+    s.rva_meta_eff_exec           = rvas[466];
+    s.rva_meta_eff_tt             = rvas[467];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5694,6 +5709,11 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_loc_mutator1           = extra[268];
     s.near_loc_mutator2           = extra[269];
     s.near_loc_mutator3           = extra[270];
+    s.near_meta_trig_eval         = extra[271];
+    s.near_meta_trig_tt1          = extra[272];
+    s.near_meta_trig_tt2          = extra[273];
+    s.near_meta_eff_exec          = extra[274];
+    s.near_meta_eff_tt            = extra[275];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -7521,6 +7541,11 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         out.rva_orig_tag_trig_eval     = rtti_vslot(".?AVCOriginalTagTrigger@@", 22u);
         out.rva_tag_trig_eval          = rtti_vslot(".?AVCTagTrigger@@", 22u);
         out.rva_foreach_scope_eff_exec = rtti_vslot(".?AVCForEachScopeEffect@@", 13u);
+        out.rva_meta_trig_eval         = rtti_vslot(".?AVCMetaTrigger@@", 22u);
+        out.rva_meta_trig_tt1          = rtti_vslot(".?AVCMetaTrigger@@", 11u);
+        out.rva_meta_trig_tt2          = rtti_vslot(".?AVCMetaTrigger@@", 12u);
+        out.rva_meta_eff_exec          = rtti_vslot(".?AVCMetaEffect@@", 13u);
+        out.rva_meta_eff_tt            = rtti_vslot(".?AVCMetaEffect@@", 8u);
         out.rva_on_actions_fire        = ResolveUniqueStringFn(pe, "an on action is called during deletion", 38u, false);
 
         // Extract IdeaDB IsCharacterAdvisorToken (0x00702200) from CHasIdeaTrigger::v[22] right before rva_tag_get_country
@@ -8555,6 +8580,11 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_loc_mutator1           = ComputeSafeHookLen(pe, out.rva_loc_mutator1);
     out.near_loc_mutator2           = ComputeSafeHookLen(pe, out.rva_loc_mutator2);
     out.near_loc_mutator3           = ComputeSafeHookLen(pe, out.rva_loc_mutator3);
+    out.near_meta_trig_eval         = ComputeSafeHookLen(pe, out.rva_meta_trig_eval);
+    out.near_meta_trig_tt1          = ComputeSafeHookLen(pe, out.rva_meta_trig_tt1);
+    out.near_meta_trig_tt2          = ComputeSafeHookLen(pe, out.rva_meta_trig_tt2);
+    out.near_meta_eff_exec          = ComputeSafeHookLen(pe, out.rva_meta_eff_exec);
+    out.near_meta_eff_tt            = ComputeSafeHookLen(pe, out.rva_meta_eff_tt);
 
     QueryPerformanceCounter(&t1);
     out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /

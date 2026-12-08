@@ -489,6 +489,11 @@ struct ResolvedSigs {
     uint32_t rva_loc_mutator2            = 0; // CLocalisation table mutator 2
     uint32_t rva_loc_mutator3            = 0; // CLocalisation table mutator 3
     uint32_t rva_country_army_loop       = 0; // CCountry::HourlyUpdateUnits army range-for UAF shield site
+    uint32_t rva_meta_trig_eval          = 0; // CMetaTrigger::v[22] Evaluate (transient heap AST guard)
+    uint32_t rva_meta_trig_tt1           = 0; // CMetaTrigger::v[11] GetTooltip
+    uint32_t rva_meta_trig_tt2           = 0; // CMetaTrigger::v[12] GetTooltip2
+    uint32_t rva_meta_eff_exec           = 0; // CMetaEffect::v[13] Execute (transient heap AST guard)
+    uint32_t rva_meta_eff_tt             = 0; // CMetaEffect::v[8] GetTooltip
 
     // Dynamically extracted struct offsets (0 = unresolved -> hook disabled safely)
     uint32_t off_task_impl              = 0; // CTask -> task_impl* (0x18)
@@ -753,6 +758,11 @@ struct ResolvedSigs {
     uint8_t  near_loc_mutator1           = 0;
     uint8_t  near_loc_mutator2           = 0;
     uint8_t  near_loc_mutator3           = 0;
+    uint8_t  near_meta_trig_eval         = 0;
+    uint8_t  near_meta_trig_tt1          = 0;
+    uint8_t  near_meta_trig_tt2          = 0;
+    uint8_t  near_meta_eff_exec          = 0;
+    uint8_t  near_meta_eff_tt            = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;

@@ -91,6 +91,20 @@ FnOnActionsFire      g_orig_on_actions_fire      = nullptr;
 FnForEachScopeExec   g_orig_foreach_scope_exec   = nullptr;
 FnUpdateCountryTrade g_orig_update_country_trade = nullptr;
 
+using FnMetaTrigEval = uint8_t(__fastcall*)(void*, void*);
+using FnMetaTrigTt1  = uint64_t(__fastcall*)(void*, void*, void*, uint64_t, uint64_t, uint64_t, uint64_t);
+using FnMetaTrigTt2  = uint64_t(__fastcall*)(void*, void*, void*, uint64_t, uint64_t, uint64_t);
+using FnMetaEffExec  = uint64_t(__fastcall*)(void*, void*);
+using FnMetaEffTt    = uint64_t(__fastcall*)(void*, void*, void*, uint64_t);
+
+FnMetaTrigEval g_orig_meta_trig_eval = nullptr;
+FnMetaTrigTt1  g_orig_meta_trig_tt1  = nullptr;
+FnMetaTrigTt2  g_orig_meta_trig_tt2  = nullptr;
+FnMetaEffExec  g_orig_meta_eff_exec  = nullptr;
+FnMetaEffTt    g_orig_meta_eff_tt    = nullptr;
+
+thread_local uint32_t t_meta_eval_depth = 0u;
+
 bool g_flag_mutators_hooked  = false;
 bool g_trade_coalesce_active = false;
 
@@ -106,6 +120,34 @@ alignas(64) std::atomic<uint64_t> g_stat_flag_kswi_misses{0u};
 alignas(64) std::atomic<uint64_t> g_stat_idea_sse2_hits{0u};
 alignas(64) std::atomic<uint64_t> g_stat_trade_coalesce_saved{0u};
 alignas(64) std::atomic<uint64_t> g_stat_trade_coalesce_flushes{0u};
+alignas(64) std::atomic<uint64_t> g_stat_meta_scope_bypasses{0u};
+
+uint8_t __fastcall DetourMetaTrigEval(void* self, void* scope) {
+    ScopedMetaEval guard;
+    return g_orig_meta_trig_eval(self, scope);
+}
+
+uint64_t __fastcall DetourMetaTrigTt1(void* a1, void* a2, void* a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6, uint64_t a7) {
+    ScopedMetaEval guard;
+    return g_orig_meta_trig_tt1(a1, a2, a3, a4, a5, a6, a7);
+}
+
+uint64_t __fastcall DetourMetaTrigTt2(void* a1, void* a2, void* a3, uint64_t a4,
+                                      uint64_t a5, uint64_t a6) {
+    ScopedMetaEval guard;
+    return g_orig_meta_trig_tt2(a1, a2, a3, a4, a5, a6);
+}
+
+uint64_t __fastcall DetourMetaEffExec(void* self, void* scope) {
+    ScopedMetaEval guard;
+    return g_orig_meta_eff_exec(self, scope);
+}
+
+uint64_t __fastcall DetourMetaEffTt(void* a1, void* a2, void* a3, uint64_t a4) {
+    ScopedMetaEval guard;
+    return g_orig_meta_eff_tt(a1, a2, a3, a4);
+}
 
 __forceinline bool IsPointerOnCurrentStack(uintptr_t p) noexcept {
     const uintptr_t stack_hi = static_cast<uintptr_t>(__readgsqword(0x08));
@@ -1606,7 +1648,10 @@ struct IdeaClassTlsCache {
 thread_local IdeaClassTlsCache t_idea_cache{};
 
 uint8_t __fastcall DetourHasIdeaTriggerEval(const uint8_t* self, void* scope) noexcept {
-    if (!self || !scope || !g_gamestate_slot || !g_fn_idea_is_char_token) {
+    if (!self || !scope || !g_gamestate_slot || !g_fn_idea_is_char_token || t_meta_eval_depth != 0u) {
+        if (t_meta_eval_depth != 0u) {
+            g_stat_meta_scope_bypasses.fetch_add(1u, std::memory_order_relaxed);
+        }
         return g_orig_has_idea_trig(self, scope);
     }
     const uint8_t* const gs = *g_gamestate_slot;
@@ -1884,6 +1929,43 @@ void InstallKswiJitHooks(uintptr_t base,
             g_trade_coalesce_active = any_scope;
         }
     }
+
+    // C5: CMetaTrigger / CMetaEffect transient-AST scope guards (prevents ABA/UAF in pointer-keyed JIT/Idea/Formula caches)
+    if (sigs.rva_meta_trig_eval && sigs.near_meta_trig_eval >= 5u) {
+        InstallOneHook(base, "HOI4_MetaTriggerEval",
+                       sigs.rva_meta_trig_eval, sigs.near_meta_trig_eval,
+                       reinterpret_cast<void*>(&DetourMetaTrigEval),
+                       reinterpret_cast<void**>(&g_orig_meta_trig_eval),
+                       hooks_installed, hooks_failed);
+    }
+    if (sigs.rva_meta_trig_tt1 && sigs.near_meta_trig_tt1 >= 5u) {
+        InstallOneHook(base, "HOI4_MetaTriggerTt1",
+                       sigs.rva_meta_trig_tt1, sigs.near_meta_trig_tt1,
+                       reinterpret_cast<void*>(&DetourMetaTrigTt1),
+                       reinterpret_cast<void**>(&g_orig_meta_trig_tt1),
+                       hooks_installed, hooks_failed);
+    }
+    if (sigs.rva_meta_trig_tt2 && sigs.near_meta_trig_tt2 >= 5u) {
+        InstallOneHook(base, "HOI4_MetaTriggerTt2",
+                       sigs.rva_meta_trig_tt2, sigs.near_meta_trig_tt2,
+                       reinterpret_cast<void*>(&DetourMetaTrigTt2),
+                       reinterpret_cast<void**>(&g_orig_meta_trig_tt2),
+                       hooks_installed, hooks_failed);
+    }
+    if (sigs.rva_meta_eff_exec && sigs.near_meta_eff_exec >= 5u) {
+        InstallOneHook(base, "HOI4_MetaEffectExec",
+                       sigs.rva_meta_eff_exec, sigs.near_meta_eff_exec,
+                       reinterpret_cast<void*>(&DetourMetaEffExec),
+                       reinterpret_cast<void**>(&g_orig_meta_eff_exec),
+                       hooks_installed, hooks_failed);
+    }
+    if (sigs.rva_meta_eff_tt && sigs.near_meta_eff_tt >= 5u) {
+        InstallOneHook(base, "HOI4_MetaEffectTt",
+                       sigs.rva_meta_eff_tt, sigs.near_meta_eff_tt,
+                       reinterpret_cast<void*>(&DetourMetaEffTt),
+                       reinterpret_cast<void**>(&g_orig_meta_eff_tt),
+                       hooks_installed, hooks_failed);
+    }
 }
 
 void OnKswiJitSessionReset() {
@@ -1925,6 +2007,21 @@ void GetKswiJitStats(KswiJitStats& out) {
     out.idea_sse2_hits         = g_stat_idea_sse2_hits.load(std::memory_order_relaxed);
     out.trade_coalesce_saved   = g_stat_trade_coalesce_saved.load(std::memory_order_relaxed);
     out.trade_coalesce_flushes = g_stat_trade_coalesce_flushes.load(std::memory_order_relaxed);
+    out.meta_scope_bypasses    = g_stat_meta_scope_bypasses.load(std::memory_order_relaxed);
+}
+
+bool IsInMetaEvalScope() noexcept {
+    return t_meta_eval_depth != 0u;
+}
+
+void EnterMetaEvalScope() noexcept {
+    ++t_meta_eval_depth;
+}
+
+void ExitMetaEvalScope() noexcept {
+    if (t_meta_eval_depth > 0u) {
+        --t_meta_eval_depth;
+    }
 }
 
 uint8_t EvalBoolTriggerL2Jit(void* self,
@@ -1935,6 +2032,18 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
 
     if (!self || mode > 2u) {
         return orig_fn ? orig_fn(self, scope) : 0u;
+    }
+
+    // Never read or populate pointer-keyed L2 JIT cache inside CMetaTrigger / CMetaEffect:
+    // transient heap-allocated child triggers are destroyed immediately after evaluation and
+    // LIFO allocators (mimalloc) immediately recycle their addresses on the next while_loop step.
+    if (t_meta_eval_depth != 0u) {
+        g_stat_meta_scope_bypasses.fetch_add(1u, std::memory_order_relaxed);
+        return orig_fn ? orig_fn(self, scope)
+                       : EvalBoolTriggerHoisted(
+                             *reinterpret_cast<const uint8_t* const* const*>(reinterpret_cast<const uint8_t*>(self) + 0x08),
+                             *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(self) + 0x14),
+                             mode, scope);
     }
 
     const auto* const s = reinterpret_cast<const uint8_t*>(self);
@@ -2485,6 +2594,84 @@ bool RunKswiJitUnitTests() {
         delete[] diplo_mgr; delete[] war_rel; delete[] war_obj; delete[] fake_mgr;
 
         if (!dyn_ok) {
+            return false;
+        }
+    }
+
+    // 7. Meta-trigger / Meta-effect transient heap AST ABA-reuse guard test
+    // Reproduces Expert AI 5.0's while_loop_effect + meta_trigger pattern where mimalloc LIFO
+    // recycles the exact same heap address for self & child array across iterations.
+    {
+        OnKswiJitSessionReset();
+        const uintptr_t prev_lo = g_host_lo;
+        const uintptr_t prev_hi = g_host_hi;
+        const uintptr_t prev_v3 = g_addr_trigger_is_valid;
+        const uintptr_t prev_rf = g_addr_trig_ret_false;
+        const uintptr_t prev_rz = g_addr_trig_req_zero;
+        g_host_lo = 0u;
+        g_host_hi = 0u;
+        g_addr_trigger_is_valid = reinterpret_cast<uintptr_t>(&MockLeafEval);
+        g_addr_trig_ret_false   = reinterpret_cast<uintptr_t>(&MockRetFalse);
+        g_addr_trig_req_zero    = reinterpret_cast<uintptr_t>(&MockReqZero);
+
+        static void* kChildVtbl[24]{};
+        kChildVtbl[2]  = reinterpret_cast<void*>(&MockRetFalse);
+        kChildVtbl[3]  = reinterpret_cast<void*>(&MockLeafEval);
+        kChildVtbl[14] = reinterpret_cast<void*>(&MockReqZero);
+        kChildVtbl[22] = reinterpret_cast<void*>(&MockLeafEval);
+
+        alignas(16) auto* heap_nor = new uint8_t[0x40]{};
+        alignas(16) auto* heap_arr = new uint8_t*[2]{};
+        auto* child_a = new MockLeaf{kChildVtbl, 0u, nullptr}; // iter 1: child returns 0 -> NOR returns 1
+        auto* child_b = new MockLeaf{kChildVtbl, 1u, nullptr}; // iter 2: recycled slot returns 1 -> NOR returns 0
+
+        heap_arr[0] = reinterpret_cast<uint8_t*>(child_a);
+        *reinterpret_cast<void**>(heap_nor)            = kChildVtbl;
+        *reinterpret_cast<uint8_t***>(heap_nor + 0x08) = heap_arr;
+        *reinterpret_cast<int32_t*>(heap_nor + 0x14)   = 1;
+
+        // Pre-heat the exact L2 set so any unguarded call compiles immediately
+        const size_t hot_set = HashL2Set(reinterpret_cast<uintptr_t>(heap_nor), 1u);
+        g_l2_set_hits[hot_set].store(kL2HotThreshold + 4u, std::memory_order_relaxed);
+
+        const uint64_t comp_before = g_stat_l2_jit_compiled.load(std::memory_order_relaxed);
+        const uint64_t byp_before  = g_stat_meta_scope_bypasses.load(std::memory_order_relaxed);
+        bool meta_ok = true;
+        {
+            ScopedMetaEval meta_guard;
+            if (!IsInMetaEvalScope()) meta_ok = false;
+            const uint8_t r1 = EvalBoolTriggerL2Jit(heap_nor, nullptr, 1u, nullptr);
+            // Simulate mimalloc LIFO recycling heap_nor + heap_arr with new child_b
+            heap_arr[0] = reinterpret_cast<uint8_t*>(child_b);
+            const uint8_t r2 = EvalBoolTriggerL2Jit(heap_nor, nullptr, 1u, nullptr);
+            if (r1 != 1u || r2 != 0u) meta_ok = false;
+        }
+        if (IsInMetaEvalScope()) meta_ok = false;
+        const uint64_t comp_after_meta = g_stat_l2_jit_compiled.load(std::memory_order_relaxed);
+        const uint64_t byp_after_meta  = g_stat_meta_scope_bypasses.load(std::memory_order_relaxed);
+        if (comp_after_meta != comp_before || byp_after_meta < byp_before + 2u) {
+            meta_ok = false;
+        }
+
+        // Outside ScopedMetaEval, normal permanent heap trigger still compiles & hits L2 JIT
+        const uint8_t r3 = EvalBoolTriggerL2Jit(heap_nor, nullptr, 1u, nullptr);
+        const uint64_t comp_after_normal = g_stat_l2_jit_compiled.load(std::memory_order_relaxed);
+        if (r3 != 0u || comp_after_normal != comp_before + 1u) {
+            meta_ok = false;
+        }
+
+        OnKswiJitSessionReset();
+        g_host_lo               = prev_lo;
+        g_host_hi               = prev_hi;
+        g_addr_trigger_is_valid = prev_v3;
+        g_addr_trig_ret_false   = prev_rf;
+        g_addr_trig_req_zero    = prev_rz;
+        delete[] heap_nor;
+        delete[] heap_arr;
+        delete child_a;
+        delete child_b;
+
+        if (!meta_ok) {
             return false;
         }
     }
