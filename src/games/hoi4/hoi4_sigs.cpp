@@ -22,13 +22,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 42u;
+constexpr uint32_t kCacheVersion = 45u;
 constexpr uint32_t kRvaSlotCount = 468u;
 constexpr uint32_t kOffSlotCount = 24u;
 constexpr uint32_t kExtraBytes   = 320u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v42_body_contracts_20261210";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v43_body_contracts_insn_safe_20261211";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -3724,19 +3724,35 @@ void ResolveWave18And19Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
                         const uint32_t clr_fn = bcalls[1];
                         const uint8_t* cp = pe.RvaToPtr(clr_fn, 64u);
                         if (cp) {
-                            for (uint32_t k = 0; k + 7u <= 60u; ++k) {
-                                if (!out.rva_burning_idle_str && cp[k] == 0x48u && cp[k + 1u] == 0x8Du && cp[k + 2u] == 0x15u) {
-                                    int32_t d = 0; std::memcpy(&d, cp + k + 3u, 4u);
-                                    out.rva_burning_idle_str = static_cast<uint32_t>(static_cast<int64_t>(clr_fn + k + 7u) + d);
+                            uint32_t k = 0u;
+                            while (k < 60u) {
+                                const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(cp + k, 64u - k);
+                                if (ins.len == 0u || k + ins.len > 64u) break;
+                                uint32_t tgt = 0u;
+                                if (!out.rva_burning_idle_str && ins.has_rip_rel &&
+                                    cp[k] == 0x48u && cp[k + 1u] == 0x8Du && cp[k + 2u] == 0x15u &&
+                                    sig_x64::ExtractRipRelTarget(cp + k, ins.len, clr_fn + k, tgt) &&
+                                    pe.IsRdataRva(tgt, 4u)) {
+                                    out.rva_burning_idle_str = tgt;
+                                } else if (!out.rva_burning_anim_fn1 && ins.is_direct_call_rel32 &&
+                                           sig_x64::ExtractCallRel32Target(cp + k, ins.len, clr_fn + k, tgt) &&
+                                           pe.IsTextRva(tgt, 8u)) {
+                                    out.rva_burning_anim_fn1 = tgt;
+                                } else if (!out.rva_burning_anim_fn2 && ins.is_direct_jmp_rel32 &&
+                                           sig_x64::ExtractJmpRel32Target(cp + k, ins.len, clr_fn + k, tgt) &&
+                                           pe.IsTextRva(tgt, 8u)) {
+                                    out.rva_burning_anim_fn2 = tgt;
                                 }
-                                if (!out.rva_burning_anim_fn1 && cp[k] == 0xE8u) {
-                                    int32_t d = 0; std::memcpy(&d, cp + k + 1u, 4u);
-                                    out.rva_burning_anim_fn1 = static_cast<uint32_t>(static_cast<int64_t>(clr_fn + k + 5u) + d);
-                                }
-                                if (!out.rva_burning_anim_fn2 && cp[k] == 0xE9u) {
-                                    int32_t d = 0; std::memcpy(&d, cp + k + 1u, 4u);
-                                    out.rva_burning_anim_fn2 = static_cast<uint32_t>(static_cast<int64_t>(clr_fn + k + 5u) + d);
-                                }
+                                k += ins.len;
+                            }
+                            if (!pe.IsTextRva(out.rva_burning_anim_fn1, 8u) ||
+                                !pe.IsTextRva(out.rva_burning_anim_fn2, 8u) ||
+                                !pe.IsRdataRva(out.rva_burning_idle_str, 4u)) {
+                                out.rva_burning_toggle   = 0u;
+                                out.rva_burning_set_on   = 0u;
+                                out.rva_burning_anim_fn1 = 0u;
+                                out.rva_burning_anim_fn2 = 0u;
+                                out.rva_burning_idle_str = 0u;
                             }
                         }
                     }
@@ -8650,6 +8666,24 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     }
 
     SolveAllOnPeView(pe, out);
+
+    // Universal Post-Solve RVA Bounds Gate: zero any out-of-image RVA (e.g. from a mid-instruction
+    // 0xE8/0xE9 byte coincidence on a future game patch) before computing hook lengths or caching.
+    {
+        std::vector<uint32_t> san_rvas, san_offs;
+        uint8_t san_extra[kExtraBytes]{};
+        PackToVectors(out, san_rvas, san_offs, san_extra);
+        bool any_bad = false;
+        for (uint32_t& v : san_rvas) {
+            if (v >= pe.size_of_image) {
+                v = 0u;
+                any_bad = true;
+            }
+        }
+        if (any_bad) {
+            UnpackFromVectors(san_rvas, san_offs, san_extra, out);
+        }
+    }
 
     // Exact instruction-aligned relocatable hook prologue lengths
     out.near_task_wait         = ComputeSafeHookLen(pe, out.rva_task_wait);

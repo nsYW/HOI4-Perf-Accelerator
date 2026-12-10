@@ -228,17 +228,32 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4F,
             0xC3
         };
+        // Function E/F: mid-function single-byte 0xCC (__debugbreak assert!) BEFORE shifted struct offset
+        // Regression test from HOI4 1.20.3 Delete2DObject: must NOT stop hashing at single 0xCC!
+        static constexpr uint8_t kFnAssertBase[] = {
+            0x48, 0x83, 0xEC, 0x20, 0xCC,
+            0x48, 0x8B, 0x87, 0x10, 0x01, 0x00, 0x00,
+            0xC3
+        };
+        static constexpr uint8_t kFnAssertShift[] = {
+            0x48, 0x83, 0xEC, 0x20, 0xCC,
+            0x48, 0x8B, 0x87, 0x18, 0x01, 0x00, 0x00,
+            0xC3
+        };
         const auto d_base  = sig_engine::ComputeNormalizedBodyContract(kFnBase, sizeof(kFnBase));
         const auto d_reloc = sig_engine::ComputeNormalizedBodyContract(kFnReloc, sizeof(kFnReloc));
         const auto d_shift = sig_engine::ComputeNormalizedBodyContract(kFnShift, sizeof(kFnShift));
         const auto d_stat  = sig_engine::ComputeNormalizedBodyContract(kFnStat, sizeof(kFnStat));
+        const auto d_asrt0 = sig_engine::ComputeNormalizedBodyContract(kFnAssertBase, sizeof(kFnAssertBase));
+        const auto d_asrt1 = sig_engine::ComputeNormalizedBodyContract(kFnAssertShift, sizeof(kFnAssertShift));
         if (d_base.disp_hash == 0ULL || d_base.body_hash == 0ULL ||
             d_base.disp_hash != d_reloc.disp_hash || d_base.body_hash != d_reloc.body_hash ||
-            d_base.disp_hash == d_shift.disp_hash || d_base.disp_hash == d_stat.disp_hash) {
+            d_base.disp_hash == d_shift.disp_hash || d_base.disp_hash == d_stat.disp_hash ||
+            d_asrt0.disp_hash == d_asrt1.disp_hash) {
             printf("[FAIL] BodyContract unit test failed!\n");
             return 1;
         }
-        printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests\n");
+        printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests (incl. 0xCC assert regression)\n");
     }
 
     if (argc >= 4 && std::strcmp(argv[1], "--dump-contracts") == 0) {
@@ -300,6 +315,11 @@ int main(int argc, char** argv) {
 
     printf("[SIGS] Cold 0-RVA solve: %.2f ms (ts=0x%08X img=0x%X)\n",
            cold.solve_ms, cold.pe_timestamp, cold.pe_size_of_image);
+    printf("[CONTRACT] Auto-sleep guard: %u/%u verified, %u slept [%s]\n",
+           cold.body_contracts_checked - cold.body_contracts_slept,
+           cold.body_contracts_checked,
+           cold.body_contracts_slept,
+           cold.body_contract_slept_names);
     printf("  iat_heap_alloc       = 0x%08X\n", cold.iat_heap_alloc);
     printf("  iat_heap_free        = 0x%08X\n", cold.iat_heap_free);
     printf("  iat_heap_realloc     = 0x%08X\n", cold.iat_heap_realloc);
