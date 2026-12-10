@@ -348,6 +348,8 @@ uint8_t LiveAiIsTmplUsable(void* validator, void* tmpl, void*) noexcept {
     return g_fn_ai_is_tmpl_usable(validator, tmpl, 0u);
 }
 
+uint32_t g_off_ai_dlc_flag = 0xBE0u;
+
 void* __fastcall DetourAiRoleTemplateScore(uint8_t* self,
                                            uint8_t* role,
                                            double* out_best_score,
@@ -370,7 +372,7 @@ void* __fastcall DetourAiRoleTemplateScore(uint8_t* self,
     void* const obj2 = reinterpret_cast<FnVtbl0RetPtr>(owner_vtbl2[1])(owner);
     void* const owner_sub = g_fn_ai_get_owner_sub(obj2);
     uint8_t* const dlc_state = g_fn_ai_get_dlc_state(owner_sub);
-    if (*reinterpret_cast<const uint64_t*>(dlc_state + 0xBE0) == 0ULL) {
+    if (!dlc_state || *reinterpret_cast<const uint64_t*>(dlc_state + g_off_ai_dlc_flag) == 0ULL) {
         return g_orig_ai_role_template_score(
             self, role, out_best_score, ignore_role_tags, debug_log_vec, out_template_score);
     }
@@ -419,6 +421,7 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     bool seen_v9_call = false;
     bool seen_flag424 = false;
     bool seen_cvtsi230 = false;
+    uint32_t dec_dlc_flag = 0u;
 
     size_t off = 0u;
     while (off < sizeof(code)) {
@@ -427,14 +430,20 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
             break;
         }
         const uint8_t* p = code + off;
+        // cmp qword ptr [rax+disp32], r12 -> 4C 39 A0 <disp32> right after calls[3] (dlc_state)
+        if (!dec_dlc_flag && call_n == 4u && ins.len == 7u &&
+            p[0] == 0x4Cu && p[1] == 0x39u && p[2] == 0xA0u &&
+            ins.disp32 >= 0xB80 && ins.disp32 <= 0xC80 && (ins.disp32 & 7) == 0) {
+            dec_dlc_flag = static_cast<uint32_t>(ins.disp32);
+        }
         // movss xmm10, dword ptr [rip+disp] -> F3 44 0F 10 15 <disp32>
         if (!fp_const_rva && ins.len == 9u && ins.has_rip_rel &&
             p[0] == 0xF3u && p[1] == 0x44u && p[2] == 0x0Fu && p[3] == 0x10u && p[4] == 0x15u) {
             sig_x64::ExtractRipRelTarget(p, ins.len, fn_rva + static_cast<uint32_t>(off), fp_const_rva);
         }
-        // cmp byte ptr [r14+0x424], 0 -> 41 80 BE 24 04 00 00 00
+        // cmp byte ptr [r14+0x424..0x448], 0 -> 41 80 BE <disp32> 00 (0x424 in 1.20.1, 0x42C in 1.20.2+)
         if (ins.len == 8u && p[0] == 0x41u && p[1] == 0x80u && p[2] == 0xBEu &&
-            ins.disp32 == 0x424 && p[7] == 0x00u) {
+            ins.disp32 >= 0x424 && ins.disp32 <= 0x448 && p[7] == 0x00u) {
             seen_flag424 = true;
         }
         // call qword ptr [rax+0x48] -> FF 50 48
@@ -457,7 +466,7 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         off += ins.len;
     }
 
-    if (call_n < 9u || !fp_const_rva || !seen_v9_call || !seen_flag424 || !seen_cvtsi230) {
+    if (call_n < 9u || !fp_const_rva || !seen_v9_call || !seen_flag424 || !seen_cvtsi230 || !dec_dlc_flag) {
         return false;
     }
     // Sanity check ordering: calls[5..8] must appear around the hot scoring loop.
@@ -471,6 +480,7 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         return false;
     }
 
+    g_off_ai_dlc_flag        = dec_dlc_flag;
     g_ai_role_fp_scale       = scale_val;
     g_fn_ai_get_tag          = reinterpret_cast<FnPtrToPtr>(base + calls[0]);
     g_fn_ai_get_country      = reinterpret_cast<FnPtrToU8Ptr>(base + calls[1]);

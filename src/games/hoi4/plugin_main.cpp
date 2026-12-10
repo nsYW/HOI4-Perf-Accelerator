@@ -110,7 +110,9 @@ void InitPlugin(HMODULE hMod) {
                 g_pe_summary, eng::os::GetTopologyInfo().summary);
     LogLine(msg);
 
-    if (!hoi4_sigs::ResolveHoi4Sigs(hoi4_base, true, wdir, hoi4_sigs::g_sigs)) {
+    const uint8_t body_contract_mode = static_cast<uint8_t>(
+        GetPrivateProfileIntA("general", "body_contract_mode", 1, ini));
+    if (!hoi4_sigs::ResolveHoi4Sigs(hoi4_base, true, wdir, hoi4_sigs::g_sigs, body_contract_mode)) {
         LogLine("[ERR ] 0-RVA semantic resolution failed for hoi4.exe; plugin staying inactive.");
         eng::log::FlushAll();
         return;
@@ -135,6 +137,23 @@ void InitPlugin(HMODULE hMod) {
                 s.rva_naval_astar, s.rva_naval_can_traverse,
                 s.rva_state_res_output, s.rva_has_active_res);
     LogLine(msg);
+    if (s.body_contracts_checked > 0u) {
+        if (s.body_contracts_slept > 0u) {
+            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                        "[CONTRACT] Auto-sleep guard (mode=%u): %u/%u verified, %u safely sleeping [%s]",
+                        static_cast<unsigned>(body_contract_mode),
+                        s.body_contracts_checked - s.body_contracts_slept,
+                        s.body_contracts_checked,
+                        s.body_contracts_slept,
+                        s.body_contract_slept_names);
+        } else {
+            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                        "[CONTRACT] Auto-sleep guard (mode=%u): %u/%u verified (0 slept)",
+                        static_cast<unsigned>(body_contract_mode),
+                        s.body_contracts_checked, s.body_contracts_checked);
+        }
+        LogLine(msg);
+    }
 
     const bool pin_hybrid = GetPrivateProfileIntA("threadpool", "pin_hybrid_cores", 1, ini) != 0;
     if (pin_hybrid && eng::os::IsAsymmetricTopology()) {

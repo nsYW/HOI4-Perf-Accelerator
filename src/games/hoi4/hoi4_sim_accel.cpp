@@ -6067,8 +6067,11 @@ uint8_t __fastcall DetourCanPassStateOwner(void* /*self*/, const uint8_t* state,
     return (*reinterpret_cast<const uint64_t*>(r2 + 0x2F8) != 0ULL) ? 0u : 1u;
 }
 
+uint32_t g_off_sr_naval_valid = 0xA0u;
+uint32_t g_off_sr_sea_zone    = 0xE8u;
+
 int32_t __fastcall DetourCanNavalSupplyAdj(const uint8_t* p1, const uint8_t* p2, const uint8_t* ctx) {
-    if (!p2 || *reinterpret_cast<const int64_t*>(p2 + 0xA0) <= 0) return 2;
+    if (!p2 || *reinterpret_cast<const int64_t*>(p2 + g_off_sr_naval_valid) <= 0) return 2;
 
     const uint8_t* const gs = *g_gamestate_slot;
     const int32_t* const tag_to_idx = *reinterpret_cast<const int32_t* const*>(gs + g_off_gs_tag_to_idx);
@@ -6116,8 +6119,8 @@ int32_t __fastcall DetourCanNavalSupplyAdj(const uint8_t* p1, const uint8_t* p2,
 
         const int32_t n1c = *reinterpret_cast<const int32_t*>(ctx + 0x1C);
         if (n1c != 0) {
-            const void* const sz2 = *reinterpret_cast<const void* const*>(p2 + 0xE8);
-            const void* const sz1 = *reinterpret_cast<const void* const*>(p1 + 0xE8);
+            const void* const sz2 = *reinterpret_cast<const void* const*>(p2 + g_off_sr_sea_zone);
+            const void* const sz1 = *reinterpret_cast<const void* const*>(p1 + g_off_sr_sea_zone);
             if (g_adj_check_sea_1(sz2, ctx + 8) == 2 || g_adj_check_sea_1(sz1, ctx + 8) == 2) return 0;
             const uint8_t* const items = *reinterpret_cast<const uint8_t* const*>(ctx + 0x10);
             for (int32_t i = 0; i < n1c; ++i) {
@@ -6318,6 +6321,9 @@ using FnSupUnitWeight = void(__fastcall*)(const uint8_t* const* ctx_ptr, const i
 FnSupUnitWeight g_orig_sup_unit_weight  = nullptr;
 const int64_t*  g_sup_unit_weight_mul   = nullptr;
 
+uint32_t g_off_sr_weight_a = 0x98u;
+uint32_t g_off_sr_weight_b = 0xA8u;
+
 void __fastcall DetourSupplyUnitWeight(const uint8_t* const* ctx_ptr, const int32_t* range) noexcept {
     int32_t cur = range[0];
     const int32_t end = range[1];
@@ -6340,13 +6346,13 @@ void __fastcall DetourSupplyUnitWeight(const uint8_t* const* ctx_ptr, const int3
 
     for (; cur != end; ++cur) {
         const uint8_t* const prov = (cur >= 1 && cur < prov_cnt) ? provs[cur] : nullptr;
-        const int64_t v98 = *reinterpret_cast<const int64_t*>(prov + 0x98);
+        const int64_t v98 = *reinterpret_cast<const int64_t*>(prov + g_off_sr_weight_a);
         if (v98 <= 0LL) {
             out_flags[cur] = 0u;
             continue;
         }
         const int32_t ucnt = *reinterpret_cast<const int32_t*>(prov + 0x24);
-        const int64_t va8  = *reinterpret_cast<const int64_t*>(prov + 0xA8);
+        const int64_t va8  = *reinterpret_cast<const int64_t*>(prov + g_off_sr_weight_b);
         const uint8_t* const* ucur = *reinterpret_cast<const uint8_t* const* const*>(prov + 0x18);
         const uint8_t* const* const uend = ucur + ucnt;
 
@@ -7182,6 +7188,9 @@ struct NavalZonesTls {
 };
 thread_local NavalZonesTls t_naval_zones_tls;
 
+uint32_t g_off_sr_adjs    = 0xB0u;
+uint32_t g_off_sr_adj_cnt = 0xBCu;
+
 void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t* arg_rdx) noexcept {
     const uint8_t* const ctry = *reinterpret_cast<const uint8_t* const*>(arg_rdx + 0x78);
     const uint8_t* const naval_access = g_fn_get_naval_access(ctry);
@@ -7367,8 +7376,9 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
                 if (zone_id[cid] != -1) continue;
                 zone_id[cid] = my_id;
 
-                const uint8_t* const* const adjs = *reinterpret_cast<const uint8_t* const* const*>(cur + 0xB0);
-                const int32_t acnt = *reinterpret_cast<const int32_t*>(cur + 0xBC);
+                const uint8_t* const* const adjs = *reinterpret_cast<const uint8_t* const* const*>(cur + g_off_sr_adjs);
+                const int32_t acnt = *reinterpret_cast<const int32_t*>(cur + g_off_sr_adj_cnt);
+                if (!adjs || acnt <= 0) continue;
                 for (int32_t a = 0; a < acnt; ++a) {
                     const uint8_t* const adj = adjs[a];
                     const int32_t aid = *reinterpret_cast<const int32_t*>(adj + 0x60);
@@ -7409,8 +7419,9 @@ void __fastcall DetourUpdateNavalSupplyZones(uint8_t* supply_sys, const uint8_t*
             if (avoid_zone[cid] != -1) continue;
             avoid_zone[cid] = seed.id;
 
-            const uint8_t* const* const adjs = *reinterpret_cast<const uint8_t* const* const*>(cur + 0xB0);
-            const int32_t acnt = *reinterpret_cast<const int32_t*>(cur + 0xBC);
+            const uint8_t* const* const adjs = *reinterpret_cast<const uint8_t* const* const*>(cur + g_off_sr_adjs);
+            const int32_t acnt = *reinterpret_cast<const int32_t*>(cur + g_off_sr_adj_cnt);
+            if (!adjs || acnt <= 0) continue;
             for (int32_t a = 0; a < acnt; ++a) {
                 const uint8_t* const adj = adjs[a];
                 const int32_t res = g_fn_can_pass_naval_reg(cur, adj, &ctx);
@@ -10353,9 +10364,31 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
             g_adj_check_sea_2    = reinterpret_cast<FnAdjCheckSea2>(host_base + s.rva_adj_check_sea_2);
             g_adj_check_rule     = reinterpret_cast<FnAdjCheckRule>(host_base + s.rva_adj_check_rule);
             g_adj_can_pass_b     = reinterpret_cast<FnAdjCanPassB>(host_base + s.rva_adj_can_pass_b);
-            hook_w16("HOI4_CanNavalSupplyAdj", s.rva_can_naval_sup_adj, s.near_can_naval_sup_adj,
-                     reinterpret_cast<void*>(&DetourCanNavalSupplyAdj),
-                     reinterpret_cast<void**>(&g_orig_can_naval_sup_adj));
+            uint32_t dec_nv = 0u, dec_sz = 0u;
+            {
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(host_base + s.rva_can_naval_sup_adj);
+                for (size_t k = 0; k + 14 < 0x1D0u; ++k) {
+                    if (!dec_nv && p[k] == 0x48u && p[k + 1] == 0x83u && p[k + 2] == 0xBAu && p[k + 7] == 0x00u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, p + k + 3, 4);
+                        if (d >= 0x90u && d <= 0xD0u && (d & 7u) == 0u) dec_nv = d;
+                    }
+                    if (!dec_sz && p[k] == 0x4Cu && p[k + 1] == 0x8Bu && p[k + 2] == 0xB6u &&
+                        p[k + 7] == 0x4Du && p[k + 8] == 0x8Bu && p[k + 9] == 0xBFu) {
+                        uint32_t d1 = 0u, d2 = 0u;
+                        std::memcpy(&d1, p + k + 3, 4);
+                        std::memcpy(&d2, p + k + 10, 4);
+                        if (d1 == d2 && d1 >= 0xD0u && d1 <= 0x130u && (d1 & 7u) == 0u) dec_sz = d1;
+                    }
+                }
+            }
+            if (dec_nv && dec_sz) {
+                g_off_sr_naval_valid = dec_nv;
+                g_off_sr_sea_zone    = dec_sz;
+                hook_w16("HOI4_CanNavalSupplyAdj", s.rva_can_naval_sup_adj, s.near_can_naval_sup_adj,
+                         reinterpret_cast<void*>(&DetourCanNavalSupplyAdj),
+                         reinterpret_cast<void**>(&g_orig_can_naval_sup_adj));
+            }
         }
         static constexpr uint8_t kExpSite7_r15[7]  = {0x49, 0x0F, 0xBF, 0xC7, 0x66, 0xF3, 0xAB};
         static constexpr uint8_t kExpSite7_r14[7]  = {0x49, 0x0F, 0xBF, 0xC6, 0x66, 0xF3, 0xAB};
@@ -10427,10 +10460,30 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
 
         if (g_gamestate_slot && s.off_gs_tag_to_idx && s.rva_sup_unit_weight_mul) {
-            g_sup_unit_weight_mul = reinterpret_cast<const int64_t*>(host_base + s.rva_sup_unit_weight_mul);
-            hook_w18("HOI4_SupplyUnitWeight", s.rva_sup_unit_weight, s.near_sup_unit_weight,
-                     reinterpret_cast<void*>(&DetourSupplyUnitWeight),
-                     reinterpret_cast<void**>(&g_orig_sup_unit_weight));
+            uint32_t dec_wa = 0u, dec_wb = 0u;
+            {
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_unit_weight);
+                for (size_t k = 0; k + 8 < 0x100u; ++k) {
+                    if (!dec_wa && p[k] == 0x49u && p[k + 1] == 0x8Bu && p[k + 2] == 0x84u && p[k + 3] == 0x24u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, p + k + 4, 4);
+                        if (d >= 0x80u && d <= 0xD0u && (d & 7u) == 0u) dec_wa = d;
+                    }
+                    if (!dec_wb && p[k] == 0x4Du && p[k + 1] == 0x8Bu && p[k + 2] == 0x94u && p[k + 3] == 0x24u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, p + k + 4, 4);
+                        if (d >= 0x90u && d <= 0xE0u && (d & 7u) == 0u) dec_wb = d;
+                    }
+                }
+            }
+            if (dec_wa && dec_wb && dec_wb == dec_wa + 0x10u) {
+                g_off_sr_weight_a = dec_wa;
+                g_off_sr_weight_b = dec_wb;
+                g_sup_unit_weight_mul = reinterpret_cast<const int64_t*>(host_base + s.rva_sup_unit_weight_mul);
+                hook_w18("HOI4_SupplyUnitWeight", s.rva_sup_unit_weight, s.near_sup_unit_weight,
+                         reinterpret_cast<void*>(&DetourSupplyUnitWeight),
+                         reinterpret_cast<void**>(&g_orig_sup_unit_weight));
+            }
         }
 
         if (g_gamestate_slot && s.off_gs_tag_to_idx && g_orig_supply_memo != nullptr) {
@@ -10555,9 +10608,30 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
             s.rva_get_naval_access && s.rva_can_pass_naval_reg) {
             g_fn_get_naval_access   = reinterpret_cast<FnGetNavalAccess>(host_base + s.rva_get_naval_access);
             g_fn_can_pass_naval_reg = reinterpret_cast<FnCanPassNavalRegion>(host_base + s.rva_can_pass_naval_reg);
-            hook_w22("HOI4_UpdateNavalZones", s.rva_update_naval_zones, s.near_update_naval_zones,
-                     reinterpret_cast<void*>(&DetourUpdateNavalSupplyZones),
-                     reinterpret_cast<void**>(&g_orig_update_naval_zones));
+            uint32_t dec_adjs = 0u, dec_acnt = 0u;
+            {
+                const uint8_t* p = reinterpret_cast<const uint8_t*>(host_base + s.rva_update_naval_zones);
+                for (size_t k = 0xD00u; k + 14 < 0x1400u; ++k) {
+                    if (p[k] == 0x49u && p[k + 1] == 0x8Bu && p[k + 2] == 0x98u &&
+                        p[k + 7] == 0x49u && p[k + 8] == 0x63u && p[k + 9] == 0x80u) {
+                        uint32_t d1 = 0u, d2 = 0u;
+                        std::memcpy(&d1, p + k + 3, 4);
+                        std::memcpy(&d2, p + k + 10, 4);
+                        if (d1 >= 0xA0u && d1 <= 0xE0u && (d1 & 7u) == 0u && d2 == d1 + 0x0Cu) {
+                            dec_adjs = d1;
+                            dec_acnt = d2;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (dec_adjs && dec_acnt) {
+                g_off_sr_adjs    = dec_adjs;
+                g_off_sr_adj_cnt = dec_acnt;
+                hook_w22("HOI4_UpdateNavalZones", s.rva_update_naval_zones, s.near_update_naval_zones,
+                         reinterpret_cast<void*>(&DetourUpdateNavalSupplyZones),
+                         reinterpret_cast<void**>(&g_orig_update_naval_zones));
+            }
         }
 
         if (g_gamestate_slot && s.off_gs_tag_to_idx && g_orig_rh160_try_emplace &&

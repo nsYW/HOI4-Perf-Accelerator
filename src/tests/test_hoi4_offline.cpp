@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "hoi4_sigs.h"
+#include "body_contract.h"
 #include "hoi4_startup.h"
 #include "hoi4_save_accel.h"
 #include "hoi4_mp_accel.h"
@@ -192,6 +193,73 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Module F Render2dTree / EntityQuadTree / Decision Bucket / Overlay unit tests\n");
+
+    // Verify sig_engine Normalized Body & Struct-Displacement Contract auto-sleep invariants
+    {
+        // Function A: mov rbx,[r8+0xB0]; movsxd rax,[r8+0xBC]; call +0x1234; cmp ebx,0x4E; ret
+        static constexpr uint8_t kFnBase[] = {
+            0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
+            0x49, 0x63, 0x80, 0xBC, 0x00, 0x00, 0x00,
+            0xE8, 0x34, 0x12, 0x00, 0x00,
+            0x83, 0xFB, 0x4E,
+            0xC3
+        };
+        // Function B: relocated CALL target (+0x5678) -> MUST match BOTH disp_hash & body_hash!
+        static constexpr uint8_t kFnReloc[] = {
+            0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
+            0x49, 0x63, 0x80, 0xBC, 0x00, 0x00, 0x00,
+            0xE8, 0x78, 0x56, 0x00, 0x00,
+            0x83, 0xFB, 0x4E,
+            0xC3
+        };
+        // Function C: struct field shifted +8 (0xB0->0xB8, 0xBC->0xC4) -> MUST fail contract!
+        static constexpr uint8_t kFnShift[] = {
+            0x49, 0x8B, 0x98, 0xB8, 0x00, 0x00, 0x00,
+            0x49, 0x63, 0x80, 0xC4, 0x00, 0x00, 0x00,
+            0xE8, 0x34, 0x12, 0x00, 0x00,
+            0x83, 0xFB, 0x4E,
+            0xC3
+        };
+        // Function D: loop stat count shifted (0x4E->0x4F) -> MUST fail contract!
+        static constexpr uint8_t kFnStat[] = {
+            0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
+            0x49, 0x63, 0x80, 0xBC, 0x00, 0x00, 0x00,
+            0xE8, 0x34, 0x12, 0x00, 0x00,
+            0x83, 0xFB, 0x4F,
+            0xC3
+        };
+        const auto d_base  = sig_engine::ComputeNormalizedBodyContract(kFnBase, sizeof(kFnBase));
+        const auto d_reloc = sig_engine::ComputeNormalizedBodyContract(kFnReloc, sizeof(kFnReloc));
+        const auto d_shift = sig_engine::ComputeNormalizedBodyContract(kFnShift, sizeof(kFnShift));
+        const auto d_stat  = sig_engine::ComputeNormalizedBodyContract(kFnStat, sizeof(kFnStat));
+        if (d_base.disp_hash == 0ULL || d_base.body_hash == 0ULL ||
+            d_base.disp_hash != d_reloc.disp_hash || d_base.body_hash != d_reloc.body_hash ||
+            d_base.disp_hash == d_shift.disp_hash || d_base.disp_hash == d_stat.disp_hash) {
+            printf("[FAIL] BodyContract unit test failed!\n");
+            return 1;
+        }
+        printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests\n");
+    }
+
+    if (argc >= 4 && std::strcmp(argv[1], "--dump-contracts") == 0) {
+        std::vector<uint8_t> dimg;
+        if (!MapPeImageOffline(argv[2], dimg)) {
+            printf("[FAIL] Failed to map PE image: %s\n", argv[2]);
+            return 2;
+        }
+        hoi4_sigs::ResolvedSigs ds{};
+        if (!hoi4_sigs::ResolveHoi4Sigs(reinterpret_cast<uintptr_t>(dimg.data()), false, nullptr, ds, 0u)) {
+            printf("[FAIL] 0-RVA solve failed during --dump-contracts!\n");
+            return 3;
+        }
+        if (!hoi4_sigs::DumpHoi4BodyContractsHeader(reinterpret_cast<uintptr_t>(dimg.data()), false, ds, argv[3])) {
+            printf("[FAIL] Failed to write contracts header: %s\n", argv[3]);
+            return 4;
+        }
+        printf("[PASS] Dumped HOI4 body contracts header to %s (ts=0x%08X img=0x%X)\n",
+               argv[3], ds.pe_timestamp, ds.pe_size_of_image);
+        return 0;
+    }
 
     if (argc < 2) {
         printf("[INFO] No hoi4.exe path passed; skipping live PE 0-RVA verification.\n");
@@ -1914,6 +1982,15 @@ int main(int argc, char** argv) {
            cold.rva_loc_mutator1, cold.near_loc_mutator1,
            cold.rva_loc_mutator2, cold.near_loc_mutator2,
            cold.rva_loc_mutator3, cold.near_loc_mutator3);
+    printf("[INFO] Body-Contract Auto-Sleep Guard: %u/%u verified (slept=%u)\n",
+           cold.body_contracts_checked - cold.body_contracts_slept,
+           cold.body_contracts_checked,
+           cold.body_contracts_slept);
+    if (cold.body_contracts_slept != 0u) {
+        printf("[FAIL] Unexpected body contract sleep on target hoi4.exe: [%s]\n",
+               cold.body_contract_slept_names);
+        return 7;
+    }
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 3 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
            69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + 32u + cold.find_obj_by_id8_count + cold.find_hash_str_count);

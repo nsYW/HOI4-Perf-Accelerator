@@ -2,10 +2,13 @@
 #define NOMINMAX
 #include <windows.h>
 #include "hoi4_sigs.h"
+#include "hoi4_body_contracts.h"
 #include "sig_engine.h"
+#include "body_contract.h"
 #include "x64_len_dec.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -19,14 +22,51 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 41u;
+constexpr uint32_t kCacheVersion = 42u;
 constexpr uint32_t kRvaSlotCount = 468u;
 constexpr uint32_t kOffSlotCount = 24u;
 constexpr uint32_t kExtraBytes   = 320u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v41_20261208";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v42_body_contracts_20261210";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
+}
+
+void ApplyBodyContracts(const sig_engine::PeView& pe,
+                        ResolvedSigs& out,
+                        uint8_t mode_raw) noexcept {
+    out.body_contracts_checked = 0u;
+    out.body_contracts_slept   = 0u;
+    out.body_contract_slept_names[0] = '\0';
+    if (mode_raw == 0u) return;
+    const auto mode = (mode_raw >= 2u) ? sig_engine::BodyContractMode::kStrictBody
+                                       : sig_engine::BodyContractMode::kStructDispSafe;
+    size_t name_pos = 0u;
+    auto check_slot = [&](const char* name, uint32_t rva, uint8_t& near_len,
+                          uint64_t dh1, uint64_t dh2, uint64_t bh1, uint64_t bh2) noexcept {
+        if (!rva || near_len < 5u || (dh1 == 0ULL && bh1 == 0ULL)) return;
+        ++out.body_contracts_checked;
+        sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
+        if (!sig_engine::VerifyBodyContract(pe, rva, spec, mode)) {
+            near_len = 0u; // Fail-closed auto-sleep: keep rva intact for helpers, skip detour!
+            ++out.body_contracts_slept;
+            if (name && name_pos + 2u < sizeof(out.body_contract_slept_names)) {
+                if (name_pos > 0u) {
+                    out.body_contract_slept_names[name_pos++] = ',';
+                }
+                const size_t nlen = std::strlen(name);
+                const size_t avail = sizeof(out.body_contract_slept_names) - 1u - name_pos;
+                const size_t cp = (nlen < avail) ? nlen : avail;
+                std::memcpy(out.body_contract_slept_names + name_pos, name, cp);
+                name_pos += cp;
+                out.body_contract_slept_names[name_pos] = '\0';
+            }
+        }
+    };
+#define HOI4_CHECK_CONTRACT(nm, rf, nf, dh1, dh2, bh1, bh2) \
+    check_slot(nm, out.rf, out.nf, dh1, dh2, bh1, bh2);
+    HOI4_BODY_CONTRACT_SLOTS(HOI4_CHECK_CONTRACT)
+#undef HOI4_CHECK_CONTRACT
 }
 
 using sig_engine::ResolveRootFunctionRva;
@@ -8562,7 +8602,8 @@ void SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
 bool ResolveHoi4Sigs(uintptr_t module_base,
                      bool is_live_relocated,
                      const wchar_t* cache_dir,
-                     ResolvedSigs& out) {
+                     ResolvedSigs& out,
+                     uint8_t body_contract_mode) {
     out = ResolvedSigs{};
     LARGE_INTEGER freq{}, t0{}, t1{};
     QueryPerformanceFrequency(&freq);
@@ -8594,6 +8635,7 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
             if (out.IsCoreReady() &&
                 pe.IsTextRva(out.rva_task_wait, 8) &&
                 pe.IsTextRva(out.rva_hourly_tick, 8)) {
+                ApplyBodyContracts(pe, out, body_contract_mode);
                 QueryPerformanceCounter(&t1);
                 out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
                                static_cast<double>(freq.QuadPart);
@@ -8861,10 +8903,6 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_meta_eff_exec          = ComputeSafeHookLen(pe, out.rva_meta_eff_exec);
     out.near_meta_eff_tt            = ComputeSafeHookLen(pe, out.rva_meta_eff_tt);
 
-    QueryPerformanceCounter(&t1);
-    out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
-                   static_cast<double>(freq.QuadPart);
-
     if (out.IsCoreReady() && cache_dir && cache_dir[0]) {
         std::vector<uint32_t> rvas, offs;
         uint8_t extra[kExtraBytes]{};
@@ -8873,7 +8911,60 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
                                        schema_hash, rvas, offs, extra, kExtraBytes);
     }
 
+    ApplyBodyContracts(pe, out, body_contract_mode);
+
+    QueryPerformanceCounter(&t1);
+    out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                   static_cast<double>(freq.QuadPart);
+
     return out.IsCoreReady();
+}
+
+bool DumpHoi4BodyContractsHeader(uintptr_t module_base,
+                                 bool is_live_relocated,
+                                 const ResolvedSigs& s,
+                                 const char* out_header_path) {
+    if (!out_header_path || !out_header_path[0]) return false;
+    sig_engine::PeView pe;
+    if (!pe.InitFromMappedImage(module_base, is_live_relocated)) return false;
+
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, out_header_path, "wb") != 0 || !fp) return false;
+
+    fprintf(fp, "#pragma once\n");
+    fprintf(fp, "#include <cstdint>\n\n");
+    fprintf(fp, "// Auto-generated Normalized Body & Struct-Displacement Contracts for HOI4.\n");
+    fprintf(fp, "// Source PE: ts=0x%08X img=0x%X\n", pe.timestamp, pe.size_of_image);
+    fprintf(fp, "// Refresh after any HOI4 game update via:\n");
+    fprintf(fp, "//   test_hoi4_offline.exe --dump-contracts <path/to/hoi4.exe> <out_header.h>\n");
+    fprintf(fp, "// Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
+    fprintf(fp, "#define HOI4_BODY_CONTRACT_SLOTS(X) \\\n");
+
+    struct Row { const char* name; const char* rf; const char* nf; uint32_t rva; uint64_t dh2; uint64_t bh2; };
+    std::vector<Row> rows;
+#define HOI4_COLLECT_SLOT(nm, rf, nf, dh1, dh2, bh1, bh2) \
+    rows.push_back(Row{nm, #rf, #nf, s.rf, dh1, bh1});
+    HOI4_BODY_CONTRACT_SLOTS(HOI4_COLLECT_SLOT)
+#undef HOI4_COLLECT_SLOT
+
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        const auto d = r.rva ? sig_engine::ComputeFunctionBodyContract(pe, r.rva, 0u)
+                             : sig_engine::BodyContractDigest{};
+        // Preserve previous primary hash as secondary only if distinct and non-zero.
+        const uint64_t sec_dh = (r.dh2 != 0ULL && r.dh2 != d.disp_hash) ? r.dh2 : 0ULL;
+        const uint64_t sec_bh = (r.bh2 != 0ULL && r.bh2 != d.body_hash) ? r.bh2 : 0ULL;
+        const char* cont = (i + 1u < rows.size()) ? " \\" : "";
+        fprintf(fp, "    X(\"%s\", %s, %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
+                r.name, r.rf, r.nf,
+                static_cast<unsigned long long>(d.disp_hash),
+                static_cast<unsigned long long>(sec_dh),
+                static_cast<unsigned long long>(d.body_hash),
+                static_cast<unsigned long long>(sec_bh),
+                cont);
+    }
+    fclose(fp);
+    return true;
 }
 
 } // namespace hoi4_sigs

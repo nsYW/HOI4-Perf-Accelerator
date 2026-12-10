@@ -766,6 +766,9 @@ struct ResolvedSigs {
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;
+    uint32_t body_contracts_checked      = 0;
+    uint32_t body_contracts_slept        = 0;
+    char     body_contract_slept_names[256]{};
 
     bool IsCoreReady() const noexcept {
         return iat_heap_alloc != 0 && rva_task_wait != 0 && rva_hourly_tick != 0;
@@ -775,7 +778,13 @@ struct ResolvedSigs {
 bool ResolveHoi4Sigs(uintptr_t module_base,
                      bool is_live_relocated,
                      const wchar_t* cache_dir,
-                     ResolvedSigs& out);
+                     ResolvedSigs& out,
+                     uint8_t body_contract_mode = 1u);
+
+bool DumpHoi4BodyContractsHeader(uintptr_t module_base,
+                                 bool is_live_relocated,
+                                 const ResolvedSigs& s,
+                                 const char* out_header_path);
 
 extern ResolvedSigs g_sigs;
 

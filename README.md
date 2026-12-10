@@ -1,4 +1,4 @@
-# HOI4 Performance Accelerator `v1.1.1` (`1.20.1+ / 1.20.2+ x64`)
+# HOI4 Performance Accelerator `v1.1.2` (`1.20.1+ / 1.20.2+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
@@ -54,7 +54,7 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 
 ---
 
-## Complete Optimization Catalog (`v1.1.1`)
+## Complete Optimization Catalog (`v1.1.2`)
 
 Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% bit-exact** equivalence.
 
