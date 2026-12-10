@@ -19,6 +19,9 @@ bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx);
 
 void ResetLptSchedHistory() noexcept;
 
+void SetLptDispatchMode(bool use_static_shadow_steal) noexcept;
+bool IsLptStaticShadowStealEnabled() noexcept;
+
 inline void ResetLptSchedSession() noexcept {
     ResetLptSchedHistory();
 }

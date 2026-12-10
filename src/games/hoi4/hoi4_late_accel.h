@@ -3,7 +3,6 @@
 
 namespace hoi4_sim {
 
-// Shared callbacks / state passed from hoi4_sim_accel into the modular late-game accelerator.
 struct LateAccelContext {
     using FnScriptValEval    = int64_t*(__fastcall*)(const uint8_t* sv, int64_t* out, void* a3, void* a4, uint8_t a5);
     using FnGetTempVarMap    = const uint8_t*(__fastcall*)();
@@ -38,7 +37,6 @@ struct LateAccelStats {
     uint64_t cgui_null_rescued = 0u;
 };
 
-// Shared zero-alloc @TAG/@STATE/@NUMBER dynamic prefix resolver used by both
 // DetourScriptValEval (hoi4_sim_accel.cpp) and DetourBuildVarName/DetourIsInArrayTrigger (hoi4_late_accel.cpp).
 // Writes resolved suffix into dst[0..max_len) and sets out_len. Returns false -> caller falls back to vanilla.
 bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
@@ -47,15 +45,12 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
                                size_t max_len,
                                size_t& out_len) noexcept;
 
-// Pre-publishes context & country tag manager slot before early hooks (e.g. ScriptValEval) go live.
 void PrepareLateAccelContext(uintptr_t host_base, const LateAccelContext& ctx) noexcept;
 
-// Installs all late-game Effect/Array/Order/SubUnitStats/EquipPool/CGui/LandAStar-ERMS hooks.
 bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx);
 
 LateAccelStats GetLateAccelStats() noexcept;
 
-// Comprehensive bit-exact offline unit tests for all late-game accelerators & SDK primitives.
 bool RunLateAccelUnitTests();
 
 } // namespace hoi4_sim

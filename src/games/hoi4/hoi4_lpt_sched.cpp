@@ -6,6 +6,7 @@
 #include "hoi4_lpt_sched.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
+#include "os_tune.h"
 #include "x64_len_dec.h"
 #include "dual_end_lpt.h"
 
@@ -41,6 +42,9 @@ using LptDispatcher = ckit::sched::DualEndLptDispatcher<4096u, 9u, 8192u>;
 LptSchedContext g_lpt_ctx{};
 uint32_t        g_lpt_hooks_installed = 0u;
 uint32_t        g_lpt_sites_active    = 0u;
+uint32_t        g_lpt_p_cores         = 4u;
+uint32_t        g_lpt_e_cores         = 0u;
+bool            g_lpt_shadow_steal    = false;
 
 LptDispatcher   g_disp_ai_update{};
 LptDispatcher   g_disp_ctry_hourly{};
@@ -120,6 +124,75 @@ __forceinline bool IsECoreWorker() noexcept {
     return g_lpt_ctx.is_ecore_fn ? g_lpt_ctx.is_ecore_fn() : false;
 }
 
+template <typename Fn>
+void ApplyToAllDispatchers(Fn&& fn) noexcept {
+    fn(g_disp_ai_update);
+    fn(g_disp_ctry_hourly);
+    fn(g_disp_ctry_daily);
+    fn(g_disp_sup_ctry);
+    fn(g_disp_sup_nonlocal);
+    fn(g_disp_ctry_daily2);
+    fn(g_disp_active_ctry);
+    fn(g_disp_trade_p2);
+    fn(g_disp_sup_score);
+    fn(g_disp_sup_rail);
+    fn(g_disp_ai_update_v3);
+    fn(g_disp_sup_consumer);
+    fn(g_disp_sup_prov);
+    fn(g_disp_sup_hub);
+    fn(g_disp_sup_ctry2);
+}
+
+void ConfigureDispatchersFromTopology() noexcept {
+    const auto& topo = eng::os::GetTopologyInfo();
+    uint32_t p_cores = 4u;
+    uint32_t e_cores = 0u;
+    if (topo.is_hybrid_p_e || topo.is_asymmetric_l3 || topo.bg_cpu_set_count > 0u) {
+        p_cores = (topo.perf_cpu_set_count > 0u)
+            ? topo.perf_cpu_set_count
+            : ((topo.perf_phys_cores > 0u) ? topo.perf_phys_cores : 1u);
+        e_cores = (topo.bg_cpu_set_count > 0u) ? topo.bg_cpu_set_count : topo.bg_phys_cores;
+    } else if (topo.logical_cpus > 0u) {
+        p_cores = topo.logical_cpus;
+        e_cores = 0u;
+    }
+    g_lpt_p_cores = p_cores;
+    g_lpt_e_cores = e_cores;
+    ApplyToAllDispatchers([&](LptDispatcher& d) noexcept {
+        d.SetHeteroConfig(p_cores, e_cores);
+    });
+}
+
+__forceinline uint32_t GetLptWorkerSlot(bool is_ecore) noexcept {
+    static std::atomic<uint32_t> s_next_p{0u};
+    static std::atomic<uint32_t> s_next_e{0u};
+    thread_local uint32_t tl_slot  = 0xFFFFFFFFu;
+    thread_local bool     tl_was_e = false;
+    if (tl_slot == 0xFFFFFFFFu || tl_was_e != is_ecore) {
+        tl_was_e = is_ecore;
+        const uint32_t p = (g_lpt_p_cores > 0u) ? g_lpt_p_cores : 1u;
+        if (!is_ecore || g_lpt_e_cores == 0u) {
+            tl_slot = s_next_p.fetch_add(1u, std::memory_order_relaxed) % p;
+        } else {
+            tl_slot = p + (s_next_e.fetch_add(1u, std::memory_order_relaxed) % g_lpt_e_cores);
+        }
+    }
+    return tl_slot;
+}
+
+__forceinline int32_t PopWorkerSlot(LptDispatcher& disp, bool from_tail) noexcept {
+    if (disp.GetDispatchMode() == ckit::sched::DispatchMode::StaticShadowSteal) {
+        return disp.PopForWorker(GetLptWorkerSlot(from_tail), from_tail);
+    }
+    return from_tail ? disp.PopTail(true) : disp.PopHead();
+}
+
+__forceinline uint32_t WorkerSpeedQ8(bool from_tail) noexcept {
+    return from_tail
+        ? ckit::sched::EwmaCostTable<8192u>::kDefaultECoreQ8
+        : ckit::sched::EwmaCostTable<8192u>::kDefaultSpeedQ8;
+}
+
 __forceinline bool RangeEligibleForLpt(const ParallelRange* range, const void* capture, uint32_t& out_n) noexcept {
     if (!range || !capture) return false;
     if (range->start != 0) return false;
@@ -195,20 +268,18 @@ __forceinline void RunLptFallbackWorker(void* arg,
 
     const void* const cap_ptr = ctx + 0x28;
     const bool from_tail      = IsECoreWorker();
+    const uint32_t spd_q8     = WorkerSpeedQ8(from_tail);
     for (;;) {
-        const int32_t slot = disp.PopSlot(from_tail);
+        const int32_t slot = PopWorkerSlot(disp, from_tail);
         if (slot < 0) break;
         const uint32_t idx = disp.OriginalIndex(slot);
         const int32_t range_pair[2] = { static_cast<int32_t>(idx), static_cast<int32_t>(idx + 1u) };
         const uint64_t t0 = __rdtsc();
         fb(cap_ptr, range_pair);
-        disp.RecordSlotCycles(slot, __rdtsc() - t0);
+        disp.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
     }
 }
 
-// -----------------------------------------------------------------------------
-// Site 1: AIUpdate ParallelFor (capture+0x00 = CPdxArray<CCountryAI*>*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForAiUpdate(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -248,21 +319,19 @@ void __fastcall DetourLambdaAiUpdate(void* arg) {
     const uint8_t* const arr = reinterpret_cast<const uint8_t*>(tok);
     void* const* const data  = *reinterpret_cast<void* const* const*>(arr);
     const bool from_tail     = IsECoreWorker();
+    const uint32_t spd_q8    = WorkerSpeedQ8(from_tail);
     for (;;) {
-        const int32_t slot = g_disp_ai_update.PopSlot(from_tail);
+        const int32_t slot = PopWorkerSlot(g_disp_ai_update, from_tail);
         if (slot < 0) break;
         const uint32_t idx = g_disp_ai_update.OriginalIndex(slot);
         void* const ai     = data[idx];
         const uint64_t t0  = __rdtsc();
         const void* const* vt = *reinterpret_cast<const void* const* const*>(ai);
         reinterpret_cast<FnAiV2>(vt[2])(ai);
-        g_disp_ai_update.RecordSlotCycles(slot, __rdtsc() - t0);
+        g_disp_ai_update.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
     }
 }
 
-// -----------------------------------------------------------------------------
-// Site 2: CountryHourly ParallelFor (capture+0x00 = CPdxArray<CCountry*>*, +0x08 = flag)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForCtryHourly(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -303,20 +372,18 @@ void __fastcall DetourLambdaCtryHourly(void* arg) {
     void* const* const data  = *reinterpret_cast<void* const* const*>(arr);
     const int32_t flag       = *reinterpret_cast<const int32_t*>(ctx + 0x30);
     const bool from_tail     = IsECoreWorker();
+    const uint32_t spd_q8    = WorkerSpeedQ8(from_tail);
     for (;;) {
-        const int32_t slot = g_disp_ctry_hourly.PopSlot(from_tail);
+        const int32_t slot = PopWorkerSlot(g_disp_ctry_hourly, from_tail);
         if (slot < 0) break;
         const uint32_t idx = g_disp_ctry_hourly.OriginalIndex(slot);
         void* const ctry   = data[idx];
         const uint64_t t0  = __rdtsc();
         g_fn_ctry_hourly_body(ctry, flag);
-        g_disp_ctry_hourly.RecordSlotCycles(slot, __rdtsc() - t0);
+        g_disp_ctry_hourly.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
     }
 }
 
-// -----------------------------------------------------------------------------
-// Site 3: CountryDaily ParallelFor (capture+0x00 = DailyCap*{idx_arr*, gs*})
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForCtryDaily(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -371,20 +438,18 @@ void __fastcall DetourLambdaCtryDaily(void* arg) {
     const int32_t* const idx_data = *reinterpret_cast<const int32_t* const*>(idx_arr);
     void* const* const countries  = *reinterpret_cast<void* const* const*>(gs + g_lpt_ctx.off_gs_countries);
     const bool from_tail          = IsECoreWorker();
+    const uint32_t spd_q8         = WorkerSpeedQ8(from_tail);
     for (;;) {
-        const int32_t slot = g_disp_ctry_daily.PopSlot(from_tail);
+        const int32_t slot = PopWorkerSlot(g_disp_ctry_daily, from_tail);
         if (slot < 0) break;
         const uint32_t idx = g_disp_ctry_daily.OriginalIndex(slot);
         void* const ctry   = countries[idx_data[idx]];
         const uint64_t t0  = __rdtsc();
         g_fn_ctry_daily_body(ctry);
-        g_disp_ctry_daily.RecordSlotCycles(slot, __rdtsc() - t0);
+        g_disp_ctry_daily.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
     }
 }
 
-// -----------------------------------------------------------------------------
-// Site 4: SupplyPerCountry ParallelFor (capture+0x00 = idx_arr*, +0x08 = CSupplySys*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForSupCtry(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -435,20 +500,18 @@ void __fastcall DetourLambdaSupCtry(void* arg) {
     const int32_t* const idx_data = *reinterpret_cast<const int32_t* const*>(idx_arr);
     void* const* const slots      = *reinterpret_cast<void* const* const*>(sys + 0x108);
     const bool from_tail          = IsECoreWorker();
+    const uint32_t spd_q8         = WorkerSpeedQ8(from_tail);
     for (;;) {
-        const int32_t slot = g_disp_sup_ctry.PopSlot(from_tail);
+        const int32_t slot = PopWorkerSlot(g_disp_sup_ctry, from_tail);
         if (slot < 0) break;
         const uint32_t idx = g_disp_sup_ctry.OriginalIndex(slot);
         void* const obj    = slots[idx_data[idx]];
         const uint64_t t0  = __rdtsc();
         if (obj) g_fn_sup_ctry_body(obj);
-        g_disp_sup_ctry.RecordSlotCycles(slot, __rdtsc() - t0);
+        g_disp_sup_ctry.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
     }
 }
 
-// -----------------------------------------------------------------------------
-// Site 5: Supply NonLocal/Dijkstra ParallelFor (capture+0x00 = idx_arr*, +0x08 = CSupplySys*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForSupNonLocal(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -481,9 +544,6 @@ void __fastcall DetourLambdaSupNonLocal(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_nonlocal, g_orig_lambda_sup_nonlocal, g_fb_sup_nonlocal, true);
 }
 
-// -----------------------------------------------------------------------------
-// Site 6: country.daily_parallel ParallelFor (capture+0x00 = Cap*{gs*, arg2, idx_arr*})
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForCtryDaily2(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -524,9 +584,6 @@ void __fastcall DetourLambdaCtryDaily2(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_ctry_daily2, g_orig_lambda_ctry_daily2, g_fb_ctry_daily2, false);
 }
 
-// -----------------------------------------------------------------------------
-// Site 7: Active countries ParallelFor (capture+0x00 = Cap*{CPdxArray<Obj*>*, Ctx*})
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForActiveCtry(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -558,9 +615,6 @@ void __fastcall DetourLambdaActiveCtry(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_active_ctry, g_orig_lambda_active_ctry, g_fb_active_ctry, false);
 }
 
-// -----------------------------------------------------------------------------
-// Site 8: Trade Phase 2 ParallelFor (capture+0x00 = CPdxArray<Triple24B>*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForTradeP2(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -589,9 +643,6 @@ void __fastcall DetourLambdaTradeP2(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_trade_p2, g_orig_lambda_trade_p2, g_fb_trade_p2, false);
 }
 
-// -----------------------------------------------------------------------------
-// Site 9: Supply score flow ParallelFor (capture+0x00 = CPdxArray<Entry0xD8>*, +0x08 = CSupplySys*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForSupScore(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -622,10 +673,7 @@ void __fastcall DetourLambdaSupScore(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_score, g_orig_lambda_sup_score, g_fb_sup_score, true);
 }
 
-// -----------------------------------------------------------------------------
-// Site 10: Supply rail rebuild ParallelFor (capture+0x00 = idx_arr*, +0x08 = CSupplySys*)
 // Worker lambda ABI (direct-ctx vs task_obj*) is auto-detected at InstallLptPair time.
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForSupRail(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -675,9 +723,6 @@ FnParForFallback ExtractFallbackFromParFor(uintptr_t pf_addr) noexcept {
     return nullptr;
 }
 
-// -----------------------------------------------------------------------------
-// Site 11: AIUpdate v[3] ParallelFor (capture+0x00 = CPdxArray<CCountryAI*>*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForAiUpdateV3(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -717,21 +762,19 @@ void __fastcall DetourLambdaAiUpdateV3(void* arg) {
     const uint8_t* const arr = reinterpret_cast<const uint8_t*>(tok);
     void* const* const data  = *reinterpret_cast<void* const* const*>(arr);
     const bool from_tail     = IsECoreWorker();
+    const uint32_t spd_q8    = WorkerSpeedQ8(from_tail);
     for (;;) {
-        const int32_t slot = g_disp_ai_update_v3.PopSlot(from_tail);
+        const int32_t slot = PopWorkerSlot(g_disp_ai_update_v3, from_tail);
         if (slot < 0) break;
         const uint32_t idx = g_disp_ai_update_v3.OriginalIndex(slot);
         void* const ai     = data[idx];
         const uint64_t t0  = __rdtsc();
         const void* const* vt = *reinterpret_cast<const void* const* const*>(ai);
         reinterpret_cast<FnAiV2>(vt[3])(ai);
-        g_disp_ai_update_v3.RecordSlotCycles(slot, __rdtsc() - t0);
+        g_disp_ai_update_v3.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
     }
 }
 
-// -----------------------------------------------------------------------------
-// Site 12: Supply Consumer Demand ParallelFor (capture+0x00 = idx_arr*, +0x08 = CSupplySys*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForSupConsumer(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -764,9 +807,6 @@ void __fastcall DetourLambdaSupConsumer(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_consumer, g_orig_lambda_sup_consumer, g_fb_sup_consumer, true);
 }
 
-// -----------------------------------------------------------------------------
-// Site 13: Supply Province Pass ParallelFor (32B capture: +0x00 = idx_arr*, +0x08 = sys*, +0x10 = provs*, +0x18 = weather**)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForSupProv(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -797,9 +837,6 @@ void __fastcall DetourLambdaSupProv(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_prov, g_orig_lambda_sup_prov, g_fb_sup_prov, true);
 }
 
-// -----------------------------------------------------------------------------
-// Site 14: Supply Hub Pass ParallelFor (capture+0x00 = idx_arr*, +0x08 = CSupplySys*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForSupHub(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -832,9 +869,6 @@ void __fastcall DetourLambdaSupHub(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_hub, g_orig_lambda_sup_hub, g_fb_sup_hub, true);
 }
 
-// -----------------------------------------------------------------------------
-// Site 15: Supply Country Pass 2 ParallelFor (capture+0x00 = idx_arr*, +0x08 = CSupplySys*)
-// -----------------------------------------------------------------------------
 void __fastcall DetourParForSupCtry2(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -902,6 +936,7 @@ bool InstallLptPair(uintptr_t host_base,
 
 bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
     g_lpt_ctx = ctx;
+    ConfigureDispatchersFromTopology();
     const auto& s = hoi4_sigs::g_sigs;
     bool any = false;
 
@@ -1102,21 +1137,19 @@ bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
 }
 
 void ResetLptSchedHistory() noexcept {
-    g_disp_ai_update.ResetHistoryIfIdle();
-    g_disp_ctry_hourly.ResetHistoryIfIdle();
-    g_disp_ctry_daily.ResetHistoryIfIdle();
-    g_disp_sup_ctry.ResetHistoryIfIdle();
-    g_disp_sup_nonlocal.ResetHistoryIfIdle();
-    g_disp_ctry_daily2.ResetHistoryIfIdle();
-    g_disp_active_ctry.ResetHistoryIfIdle();
-    g_disp_trade_p2.ResetHistoryIfIdle();
-    g_disp_sup_score.ResetHistoryIfIdle();
-    g_disp_sup_rail.ResetHistoryIfIdle();
-    g_disp_ai_update_v3.ResetHistoryIfIdle();
-    g_disp_sup_consumer.ResetHistoryIfIdle();
-    g_disp_sup_prov.ResetHistoryIfIdle();
-    g_disp_sup_hub.ResetHistoryIfIdle();
-    g_disp_sup_ctry2.ResetHistoryIfIdle();
+    ApplyToAllDispatchers([](LptDispatcher& d) noexcept { d.ResetHistoryIfIdle(); });
+}
+
+void SetLptDispatchMode(bool use_static_shadow_steal) noexcept {
+    g_lpt_shadow_steal = use_static_shadow_steal;
+    const auto mode = use_static_shadow_steal
+        ? ckit::sched::DispatchMode::StaticShadowSteal
+        : ckit::sched::DispatchMode::DynamicDualEnd;
+    ApplyToAllDispatchers([mode](LptDispatcher& d) noexcept { d.SetDispatchMode(mode); });
+}
+
+bool IsLptStaticShadowStealEnabled() noexcept {
+    return g_lpt_shadow_steal;
 }
 
 LptSchedStats GetLptSchedStats() noexcept {
@@ -1127,7 +1160,6 @@ LptSchedStats GetLptSchedStats() noexcept {
 }
 
 bool RunLptSchedUnitTests() {
-    // 1. Multi-threaded exact-once execution across mixed P-core (head) & E-core (tail) workers (4096-item capacity)
     {
         auto disp_ptr = std::make_unique<ckit::sched::DualEndLptDispatcher<4096u, 9u>>();
         auto& disp = *disp_ptr;
@@ -1137,12 +1169,10 @@ bool RunLptSchedUnitTests() {
             keys[i] = 0x100000ULL + static_cast<uintptr_t>(i) * 64ULL;
         }
 
-        // Seed EWMA so indices 1400, 750, 50 are heaviest (should sort to slots 0, 1, 2)
         if (!disp.BeginDispatch(kN, 0xCAFEu, keys)) {
             printf("[FAIL] LptSched BeginDispatch round 1 failed\n");
             return false;
         }
-        // Nested BeginDispatch must fail cleanly without corrupting active state
         if (disp.BeginDispatch(kN, 0xCAFEu, keys)) {
             printf("[FAIL] LptSched nested BeginDispatch was not rejected\n");
             return false;
@@ -1159,7 +1189,6 @@ bool RunLptSchedUnitTests() {
         }
         disp.EndDispatch();
 
-        // Round 2: verify LPT order + 8-thread concurrent dual-end exact-once pop
         if (!disp.BeginDispatch(kN, 0xBEEFu, keys)) {
             printf("[FAIL] LptSched BeginDispatch round 2 failed\n");
             return false;
@@ -1199,7 +1228,6 @@ bool RunLptSchedUnitTests() {
             }
         }
 
-        // Round 3: ResetHistoryIfIdle resets EWMA to identity tie-break order
         disp.ResetHistoryIfIdle();
         if (!disp.BeginDispatch(kN, 0x1234u, keys)) {
             printf("[FAIL] LptSched BeginDispatch after reset failed\n");
@@ -1213,7 +1241,6 @@ bool RunLptSchedUnitTests() {
         }
     }
 
-    // 2. End-to-end DetourParForCtryHourly + DetourLambdaCtryHourly simulation with P/E split
     {
         static std::atomic<int32_t> s_flag_sum{0};
         static std::atomic<uint32_t> s_seen[16]{};
@@ -1290,7 +1317,6 @@ bool RunLptSchedUnitTests() {
         }
     }
 
-    // 3. End-to-end direct-ctx ABI simulation for Site 10 (SupRail: rcx == ctx, fallback delegation)
     {
         static std::atomic<uint32_t> s_rail_seen[20]{};
         for (auto& x : s_rail_seen) x.store(0u);
@@ -1387,7 +1413,74 @@ bool RunLptSchedUnitTests() {
         }
     }
 
-    printf("[PASS] LptSched SDK unit tests (DualEndLptDispatcher<4096> exact-once P/E, EWMA LPT sort, nested fallback, ABI auto-detect, CountryHourly & SupRail direct-ctx E2E)\n");
+    {
+        ConfigureDispatchersFromTopology();
+        if (g_lpt_p_cores == 0u) {
+            printf("[FAIL] LptSched topology p_cores resolved to 0\n");
+            return false;
+        }
+        SetLptDispatchMode(true);
+        if (!IsLptStaticShadowStealEnabled() ||
+            g_disp_ctry_hourly.GetDispatchMode() != ckit::sched::DispatchMode::StaticShadowSteal) {
+            SetLptDispatchMode(false);
+            printf("[FAIL] LptSched SetLptDispatchMode(true) did not enable StaticShadowSteal\n");
+            return false;
+        }
+
+        auto disp_ptr = std::make_unique<ckit::sched::DualEndLptDispatcher<4096u, 9u>>();
+        auto& disp = *disp_ptr;
+        disp.SetHeteroConfig(4u, 4u);
+        disp.SetDispatchMode(ckit::sched::DispatchMode::StaticShadowSteal);
+        constexpr uint32_t kM = 256u;
+        uintptr_t keys[kM]{};
+        for (uint32_t i = 0u; i < kM; ++i) keys[i] = 0x200000ULL + static_cast<uintptr_t>(i) * 32ULL;
+
+        if (!disp.BeginDispatch(kM, 0x51A7u, keys)) {
+            SetLptDispatchMode(false);
+            printf("[FAIL] LptSched StaticShadowSteal warmup BeginDispatch failed\n");
+            return false;
+        }
+        for (;;) {
+            const int32_t s = disp.PopForWorker(0u, false);
+            if (s < 0) break;
+            const uint32_t orig = disp.OriginalIndex(s);
+            disp.RecordSlotCycles(s, (orig < 8u) ? 500000ULL : (1000ULL + orig * 10ULL));
+        }
+        disp.EndDispatch();
+
+        if (!disp.BeginDispatch(kM, 0x51A8u, keys) || disp.StaticWorkerCount() != 8u) {
+            SetLptDispatchMode(false);
+            printf("[FAIL] LptSched StaticShadowSteal round 2 BeginDispatch failed\n");
+            return false;
+        }
+        std::atomic<uint32_t> hits[kM]{};
+        std::vector<std::thread> workers;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            const bool is_e = (w >= 4u);
+            workers.emplace_back([&, w, is_e]() {
+                for (;;) {
+                    const int32_t s = disp.PopForWorker(w, is_e);
+                    if (s < 0) break;
+                    const uint32_t orig = disp.OriginalIndex(s);
+                    hits[orig].fetch_add(1u, std::memory_order_relaxed);
+                    disp.RecordSlotCycles(s, 2000ULL, is_e ? 159u : 256u);
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        disp.EndDispatch();
+        SetLptDispatchMode(false);
+
+        for (uint32_t i = 0u; i < kM; ++i) {
+            if (hits[i].load(std::memory_order_relaxed) != 1u) {
+                printf("[FAIL] LptSched StaticShadowSteal exact-once violation at idx=%u hits=%u\n",
+                       i, hits[i].load(std::memory_order_relaxed));
+                return false;
+            }
+        }
+    }
+
+    printf("[PASS] LptSched SDK unit tests (DualEndLptDispatcher<4096> exact-once P/E, EWMA LPT sort, nested fallback, ABI auto-detect, CountryHourly & SupRail direct-ctx E2E, topology + StaticShadowSteal)\n");
     return true;
 }
 

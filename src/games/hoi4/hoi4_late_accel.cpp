@@ -124,11 +124,7 @@ __forceinline int64_t FixedDiv100k(int64_t x) noexcept {
     return eng::algo::FixedDiv100kExact(x);
 }
 
-// -----------------------------------------------------------------------------
-// 1. CScriptedValue::BuildVariableName (0x0058DB20)
 //    Handles plain names, @TAG/@STATE/@NUMBER dynamic prefixes (sv+0x90 != 0),
-//    and ^num / ^<int> array indices on the stack with 0 temp heap strings!
-// -----------------------------------------------------------------------------
 uint8_t* __fastcall DetourBuildVarName(
     const uint8_t* sv, uint8_t* out_std_str, void* scope_ctx, const uint8_t* idx_sv) noexcept {
     const uint64_t base_len = *reinterpret_cast<const uint64_t*>(sv + 0x80);
@@ -181,11 +177,7 @@ uint8_t* __fastcall DetourBuildVarName(
     return g_orig_build_var_name(sv, out_std_str, scope_ctx, idx_sv);
 }
 
-// -----------------------------------------------------------------------------
-// 2. CIsInArrayTrigger::v[22] (0x003F9880)
 //    Hoists dynamic @TAG/@STATE prefix + ResolveVarMap + DynMap guard + FNV-1a
-//    prefix hash out of the 0..N-1 loop with 0 heap allocations!
-// -----------------------------------------------------------------------------
 uint8_t __fastcall DetourIsInArrayTrigger(const uint8_t* self, void* scope) noexcept {
     int64_t fp_size = 0LL;
     g_ctx.eval_sv_fn(self + 0x128, &fp_size, scope, nullptr, 0u);
@@ -288,12 +280,8 @@ uint8_t __fastcall DetourIsInArrayTrigger(const uint8_t* self, void* scope) noex
     return g_orig_is_in_array_trig(self, scope);
 }
 
-// -----------------------------------------------------------------------------
-// 3. CEffect::Execute (0x00585F50) & CScriptedEffectTemplate::v[13] (0x005866A0)
-// -----------------------------------------------------------------------------
 void __fastcall DetourEffectExecute(const uint8_t* eff, void* scope) noexcept {
     // S-FOLD Offsite Trade Coalescer: strictly scope deferral to CAddOffsiteBuildingEffect;
-    // flush pending UpdateCountryTrade calls before any other effect executes.
     const bool is_offsite = eff && hoi4_accel::IsOffsiteBuildingEffect(const_cast<uint8_t*>(eff));
     if (!is_offsite) {
         hoi4_accel::FlushDeferredCountryTrades();
@@ -357,9 +345,6 @@ void __fastcall DetourScriptedEffectList(const uint8_t* self, void* scope) noexc
     }
 }
 
-// -----------------------------------------------------------------------------
-// 4. Late-Game Equipment Stockpile SSE2 Accelerators (0x0109A290 & 0x010980F0)
-// -----------------------------------------------------------------------------
 uint8_t __fastcall DetourEquipPoolIsAllZero(const uint8_t* arr) noexcept {
     const int32_t n = *reinterpret_cast<const int32_t*>(arr + 0x14);
     if (n <= 0) return 1u;
@@ -385,9 +370,6 @@ int64_t* __fastcall DetourEquipPoolGetAmount(
     return out;
 }
 
-// -----------------------------------------------------------------------------
-// 5. CGui::CleanupDeletedGuiObjects Null-Crash Shield (0x022C0160)
-// -----------------------------------------------------------------------------
 constexpr ckit::gui::GuiCleanupLayout kHoi4GuiLayout{
     0x100u, 0x10Cu, 0xE8u, 0xF4u, 0xB8u, 0x161u, 0x162u, 0x75u, 0x04u, 7u
 };
@@ -396,10 +378,7 @@ void __fastcall DetourCleanupDeletedGuiObjects(uint8_t* gui) {
     ckit::gui::CleanupDeletedGuiObjectsSafe(gui, kHoi4GuiLayout, g_fn_cgui_post_cleanup, g_cgui_null_rescued);
 }
 
-// -----------------------------------------------------------------------------
-// 6. COrder::GetRootGroup (0x00C47060) & COrder::GetParentGroup (0x00C46A70)
 //    Eliminates 450B release-mode O(N^2) debug assert + 16-core spinlock bouncing!
-// -----------------------------------------------------------------------------
 void* __fastcall DetourOrderGetRootGroup(uint8_t* order) noexcept {
     return ckit::sync::ReadDirtyCachedPtrLockFree(
         order,
@@ -439,10 +418,7 @@ const uint8_t* __fastcall DetourOrderFindOwner(const uint8_t* list_arr, const vo
     return nullptr;
 }
 
-// -----------------------------------------------------------------------------
-// 7. AccumulateSubUnitStats (0x014CB050) — 78-stat sparse fixed-point accumulator
 //    4-wide baseline SSE2 zero-skip skips ~85-90% of zero slots in 3 cycles!
-// -----------------------------------------------------------------------------
 void __fastcall DetourAccumSubUnitStats(
     int64_t* dst_base,
     const int64_t* mod_base,
@@ -504,12 +480,6 @@ void __fastcall DetourAccumSubUnitStats(
     }
 }
 
-// -----------------------------------------------------------------------------
-// 9. CTechnologySharing::v[16] — Count Researched Members (0x00DEF0F0)
-//    Inlines tag->country->tech->entry lookup and the unique status==4 check
-//    (non-all-{1,6} exclusives && entry.level >= techDef.maxLevel) using 12
-//    dynamically extracted struct offsets.
-// -----------------------------------------------------------------------------
 int32_t __fastcall DetourTechSharingCountResearched(const uint8_t* self, const uint8_t* tech) noexcept {
     const int32_t n = *reinterpret_cast<const int32_t*>(self + g_ts_off.members_cnt);
     if (n <= 0) return 0;
@@ -592,11 +562,6 @@ int32_t __fastcall DetourTechSharingCountResearched(const uint8_t* self, const u
     return count;
 }
 
-// -----------------------------------------------------------------------------
-// 10. Monthly Railway A* (0x00F058F0)
-//     TLS generation-stamped 40B node buffer + exact tie-breaking binary
-//     min-heap + fast ExactISqrt32 + RAII re-entrancy guard.
-// -----------------------------------------------------------------------------
 struct RailPathNode40 {
     int64_t         f;
     int64_t         g;
@@ -857,7 +822,6 @@ uint8_t __fastcall DetourRailwayAStar(
                     if (dx < neg_half_w) dx += map_w;
                     if (dx > half_w)     dx -= map_w;
                 }
-                // Unsigned 32-bit multiply/add matches x86 imul/add wrapping without signed-overflow UB.
                 const uint32_t ud2 = static_cast<uint32_t>(dx) * static_cast<uint32_t>(dx) +
                                      static_cast<uint32_t>(dy) * static_cast<uint32_t>(dy);
                 const int32_t d2   = static_cast<int32_t>(ud2);
@@ -896,11 +860,9 @@ uint8_t __fastcall DetourRailwayAStar(
 
 } // namespace
 
-// -----------------------------------------------------------------------------
 // Shared @TAG / @STATE / @NUMBER Dynamic Prefix Formatter (0 Heap Allocs!)
 // Exact parity with CScriptedValue::BuildVariableName (0x0058DB76..0x0058DE36)
 // and ScopeFromFixedPointId (0x0058CA50..0x0058D1BF).
-// -----------------------------------------------------------------------------
 bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
                                void* scope_ctx,
                                char* dst,
@@ -919,7 +881,6 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
 
     const uint64_t tag_hi = static_cast<uint64_t>(fp) & 0xFFFFFFFFF0000000ULL;
 
-    // Case A: Country Tag scope ID (0x40000000 | up to 3 ASCII bytes, bits 24..27 MUST be 0)
     if (tag_hi == 0x0000000040000000ULL) {
         const uint8_t* const mgr = g_country_tag_mgr_slot ? *g_country_tag_mgr_slot : nullptr;
         const uint8_t* const gs  = g_ctx.gamestate_slot ? *g_ctx.gamestate_slot : nullptr;
@@ -959,7 +920,6 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
         const int32_t cidx = t2i[resolved_id];
         if (cidx < 0 || cidx >= ctry_cnt) return false;
 
-        // Verify live country (ctry+0x484 > 0, matching 0xC0A00F fastpath); dead/aliased tags fall back.
         const uint8_t* const ctry = countries[cidx];
         if (!ctry || *reinterpret_cast<const int32_t*>(ctry + 0x484) <= 0) return false;
 
@@ -978,7 +938,6 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
         return true;
     }
 
-    // Case B: Tagged State Scope ID (-0x40000000 | state_id)
     if (tag_hi == 0xFFFFFFFFC0000000ULL) {
         const uint8_t* const gs = g_ctx.gamestate_slot ? *g_ctx.gamestate_slot : nullptr;
         if (!gs) return false;
@@ -992,7 +951,6 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
         return false;
     }
 
-    // Case C: Non-negative plain number or integer state ID (0 <= fp < 0x10000000)
     // Both state-ID path (int_to_string(whole)) and numeric path (uint32_to_string(whole) + optional "_" + frac)
     // produce bit-identical ASCII output! Verified separator literal at hoi4+0x27A3D64 is "_".
     if (fp >= 0LL && tag_hi == 0ULL) {
@@ -1038,21 +996,18 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         return false;
     };
 
-    // 1. CScriptedValue::BuildVariableName (0x0058DB20)
     if (s.rva_build_var_name && s.near_build_var_name >= 5u) {
         hook_late("HOI4_BuildVariableName", s.rva_build_var_name, s.near_build_var_name,
                   reinterpret_cast<void*>(&DetourBuildVarName),
                   reinterpret_cast<void**>(&g_orig_build_var_name));
     }
 
-    // 2. CIsInArrayTrigger::v[22] (0x003F9880)
     if (g_ctx.eval_sv_fn && s.rva_is_in_array_trig && s.near_is_in_array_trig >= 5u) {
         hook_late("HOI4_IsInArrayTrigger", s.rva_is_in_array_trig, s.near_is_in_array_trig,
                   reinterpret_cast<void*>(&DetourIsInArrayTrigger),
                   reinterpret_cast<void**>(&g_orig_is_in_array_trig));
     }
 
-    // 3. CEffect::Execute (0x00585F50) & CScriptedEffectTemplate::v[13] (0x005866A0)
     if (g_ctx.gamestate_slot && g_ctx.prof_enabled_slot && g_ctx.tls_index_slot &&
         g_ctx.sv_guard_ctor_fn && g_ctx.sv_guard_dtor_fn &&
         s.rva_effect_log_slot && s.rva_effect_check_scope &&
@@ -1070,7 +1025,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // 4. Equipment Stockpile SSE2 (0x0109A290 & 0x010980F0)
     if (s.rva_equip_is_all_zero && s.near_equip_is_all_zero >= 5u) {
         hook_late("HOI4_EquipPoolIsAllZero", s.rva_equip_is_all_zero, s.near_equip_is_all_zero,
                   reinterpret_cast<void*>(&DetourEquipPoolIsAllZero), nullptr);
@@ -1080,16 +1034,13 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void*>(&DetourEquipPoolGetAmount), nullptr);
     }
 
-    // 5. CGui::CleanupDeletedGuiObjects Null-Crash Shield (0x022C0160)
     if (s.rva_cgui_cleanup && s.near_cgui_cleanup >= 5u && s.rva_cgui_post_cleanup) {
         g_fn_cgui_post_cleanup = reinterpret_cast<FnCGuiPostCleanup>(host_base + s.rva_cgui_post_cleanup);
         hook_late("HOI4_CGuiCleanupDeleted", s.rva_cgui_cleanup, s.near_cgui_cleanup,
                   reinterpret_cast<void*>(&DetourCleanupDeletedGuiObjects), nullptr);
     }
 
-    // 6. COrder::GetRootGroup (0x00C47060) & COrder::GetParentGroup (0x00C46A70) + FindOwnerOf (0x00C46E10)
-    //    MUST hook BOTH GetRootGroup and GetParentGroup together so every caller of UpdateGroupCache
-    //    brackets writes with the striped SeqLock epoch (guaranteeing zero ABA on clean reads).
+    // Must hook both GetRootGroup and GetParentGroup together so UpdateGroupCache is SeqLock-bracketed.
     if (s.rva_order_get_root && s.near_order_get_root >= 5u &&
         s.rva_order_get_parent && s.near_order_get_parent >= 5u &&
         s.rva_order_update_cache && s.rva_rwlock_wlock && s.rva_rwlock_wunlock) {
@@ -1111,13 +1062,11 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void*>(&DetourOrderFindOwner), nullptr);
     }
 
-    // 7. AccumulateSubUnitStats (0x014CB050) — 78-stat 4-wide SSE2 zero-skip
     if (s.rva_accum_subunit_stats && s.near_accum_subunit_stats >= 5u) {
         hook_late("HOI4_AccumSubUnitStats", s.rva_accum_subunit_stats, s.near_accum_subunit_stats,
                   reinterpret_cast<void*>(&DetourAccumSubUnitStats), nullptr);
     }
 
-    // 8. Land A* 330KB scalar 24B-stride zero loop -> ERMS/FSRM rep stosb (0 stack touch, 100% unwind-safe)
     if (s.rva_land_astar_zero_loop) {
         static constexpr uint8_t kExpZero31[31] = {
             0x8B, 0xCF, 0x49, 0x8D, 0x45, 0x10, 0x0F, 0x1F, 0x40, 0x00,
@@ -1144,7 +1093,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // 9. CTechnologySharing::v[16] — Count Researched Members (0x00DEF0F0)
     if (g_ctx.gamestate_slot && g_ctx.off_gs_tag_to_idx && g_ctx.off_gs_countries &&
         s.rva_tshare_v16 && s.near_tshare_v16 >= 5u &&
         s.off_tshare_members_ptr && s.off_tshare_members_cnt &&
@@ -1170,7 +1118,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_tshare_v16));
     }
 
-    // 10. Monthly Railway A* (0x00F058F0)
     if (g_ctx.sea_dist_slot && g_ctx.state_path_recon_fn && g_ctx.get_prov_edge_target_fn &&
         s.rva_railway_astar && s.near_railway_astar >= 5u) {
         hook_late("HOI4_RailwayAStar", s.rva_railway_astar, s.near_railway_astar,
@@ -1189,11 +1136,7 @@ LateAccelStats GetLateAccelStats() noexcept {
     return st;
 }
 
-// -----------------------------------------------------------------------------
-// Bit-Exact Offline Unit Tests for Late-Game Accelerators & SDK Primitives
-// -----------------------------------------------------------------------------
 bool RunLateAccelUnitTests() {
-    // 1. FormatInt32Decimal & FormatUInt32Decimal exact parity
     {
         const int32_t fmt_cases[] = { 0, 1, -1, 9, 10, 42, -42, 123456, -987654, 2147483647, -2147483647 - 1 };
         for (int32_t v : fmt_cases) {
@@ -1219,13 +1162,11 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 2. Dynamic @TAG / @STATE / @NUMBER prefix + BuildVariableName (SSO, heap, ^num, ^<int>, negative)
     {
         const auto saved_ctx = g_ctx;
         const auto saved_mgr = g_country_tag_mgr_slot;
         g_ctx.op_new_fn = +[](size_t sz) noexcept -> void* { return std::malloc(sz); };
 
-        // Mock CCountryTagManager + CGameState for @GER, @state_42, @3.5 (3_50000)
         alignas(16) uint8_t end_node[0x40]{};
         alignas(16) uint8_t ger_node[0x40]{};
         *reinterpret_cast<uint8_t**>(ger_node + 0x08) = end_node;
@@ -1277,7 +1218,6 @@ bool RunLateAccelUnitTests() {
         g_ctx.off_gs_countries  = 0x310u;
         g_ctx.off_gs_tag_to_idx = 0x340u;
 
-        // Test @GER, @state_42, @3_50000
         alignas(16) uint8_t pfx_sv[0xA0]{}; pfx_sv[9] = 1u;
         alignas(16) uint8_t sv_b[0xC0]{};
         std::memcpy(sv_b + 0x70, "eq@", 4);
@@ -1288,12 +1228,10 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<int64_t*>(idx_val + 0x40) = 700000LL; // ^7
 
         alignas(16) uint8_t out_s[0x20]{};
-        // @GER^7 -> "eq@ger^7"
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = static_cast<int64_t>(0x40000000ULL | 'G' | ('E' << 8) | ('R' << 16));
         DetourBuildVarName(sv_b, out_s, nullptr, idx_val);
         bool ok_dyn = (std::strcmp(reinterpret_cast<const char*>(out_s), "eq@ger^7") == 0);
 
-        // @state_42^7 -> "eq@42^7"
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = static_cast<int64_t>(0xFFFFFFFFC0000000ULL | 42ULL);
         DetourBuildVarName(sv_b, out_s, nullptr, idx_val);
         ok_dyn = ok_dyn && (std::strcmp(reinterpret_cast<const char*>(out_s), "eq@42^7") == 0);
@@ -1303,7 +1241,6 @@ bool RunLateAccelUnitTests() {
         DetourBuildVarName(sv_b, out_s, nullptr, idx_val);
         ok_dyn = ok_dyn && (std::strcmp(reinterpret_cast<const char*>(out_s), "eq@3_50000^7") == 0);
 
-        // Heap string >15B with ^num
         const char* long_base = "bice_late_game_equipment_array@";
         *reinterpret_cast<const char**>(sv_b + 0x70) = long_base;
         *reinterpret_cast<uint64_t*>(sv_b + 0x80)    = std::strlen(long_base);
@@ -1316,8 +1253,6 @@ bool RunLateAccelUnitTests() {
                  std::strcmp(heap_ptr, "bice_late_game_equipment_array@ger^num") == 0;
         std::free(const_cast<char*>(heap_ptr));
 
-        // Edge-case guards:
-        // (a) Bits 24..27 non-zero in 0x40000000 tag space must be rejected (0x41524547 != "GER").
         char rbuf[32]{};
         size_t rlen = 0u;
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = static_cast<int64_t>(0x41000000ULL | 'G' | ('E' << 8) | ('R' << 16));
@@ -1326,7 +1261,6 @@ bool RunLateAccelUnitTests() {
         t2i[5] = 0xFFFFFFFFu;
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = static_cast<int64_t>(0x40000000ULL | 'G' | ('E' << 8) | ('R' << 16));
         ok_dyn = ok_dyn && !TryFormatDynamicVarPrefix(pfx_sv, nullptr, rbuf, sizeof(rbuf), rlen);
-        // (c) MsvcUnorderedMapFindFnv1a on null-buckets map must safely return nullptr!
         alignas(16) uint8_t empty_umap[0x40]{};
         ok_dyn = ok_dyn && (algo::MsvcUnorderedMapFindFnv1a(empty_umap, "GER", 3ULL) == nullptr);
 
@@ -1340,7 +1274,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 3. EquipPool IsAllZero & GetAmount SSE2
     {
         struct EquipPair { const uint8_t* arch; int64_t amount; };
         auto* arch_a = new uint8_t[0x20]{}; arch_a[0x10] = 1u;
@@ -1373,7 +1306,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 4. CGui::CleanupDeletedGuiObjects NULL-crash shield
     {
         static uint32_t s_gui_dtor_cnt = 0u, s_gui_post_cnt = 0u;
         s_gui_dtor_cnt = 0u; s_gui_post_cnt = 0u;
@@ -1413,7 +1345,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 5. COrder::GetRootGroup / GetParentGroup lock-free clean read + dirty write-lock refresh + FindOwnerOf SSE2
     {
         static uint32_t s_wl = 0u, s_wu = 0u, s_upd = 0u;
         s_wl = 0u; s_wu = 0u; s_upd = 0u;
@@ -1446,7 +1377,6 @@ bool RunLateAccelUnitTests() {
             return false;
         }
 
-        // FindOwnerOf SSE2
         void* tgt = reinterpret_cast<void*>(0xBEEF0001ULL);
         void* items0[3] = { reinterpret_cast<void*>(0x1), reinterpret_cast<void*>(0x2), reinterpret_cast<void*>(0x3) };
         void* items1[5] = { reinterpret_cast<void*>(0x4), reinterpret_cast<void*>(0x5), reinterpret_cast<void*>(0x6), tgt, reinterpret_cast<void*>(0x7) };
@@ -1465,7 +1395,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 6. AccumulateSubUnitStats 78-stat bit-exact parity vs literal scalar reference (all 5 special indices!)
     {
         int64_t dst_ref[100]{}, dst_opt[100]{}, mod_buf[100]{}, src_buf[80]{};
         dst_ref[2] = dst_opt[2] = 150000LL; // stat 0x45 multiplier
@@ -1473,7 +1402,6 @@ bool RunLateAccelUnitTests() {
             mod_buf[12 + i] = static_cast<int64_t>((i * 7 - 30) * 1000LL);
             dst_ref[12 + i] = dst_opt[12 + i] = static_cast<int64_t>(i * 5000LL);
         }
-        // Populate sparse entries including ALL 5 special indices (3, 0x10, 0x3E, 0x41, 0x45) + tail 0x4D!
         const int active[] = { 0, 3, 11, 0x10, 0x25, 0x3E, 0x41, 0x45, 0x4C, 0x4D };
         for (int idx : active) src_buf[idx] = static_cast<int64_t>((idx + 1) * 12345LL);
 
@@ -1507,7 +1435,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 7. CTechnologySharing::v[16] count researched members (exclusives, maxLevel, null/bounds)
     {
         const auto saved_ctx = g_ctx;
         const auto saved_off = g_ts_off;
@@ -1679,7 +1606,6 @@ bool RunLateAccelUnitTests() {
         int dummy_out = 1;
         const uint8_t found = DetourRailwayAStar(
             nullptr, starts_arr, s_provs[3], &dummy_out, 8, 0, starts_arr, pred_fn, cost_fn, ok_fn);
-        // Depth limit 1 cannot reach 3 (2 hops away)
         const uint8_t blocked_depth = DetourRailwayAStar(
             nullptr, starts_arr, s_provs[3], nullptr, 8, 1, starts_arr, pred_fn, cost_fn, ok_fn);
 

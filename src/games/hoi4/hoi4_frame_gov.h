@@ -31,11 +31,8 @@ struct FrameGovStats {
 
 bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg);
 
-// Called by hoi4_bench on every CHourlyTick to track simulation liveness & Speed-5 cadence.
 void NotifyHourlyTick(double start_ms, double end_ms) noexcept;
 
-// Called by MP CSendChunk / CTransfer::ReceiveChunk hooks to unthrottle VSync during
-// active multiplayer save transfers / hotjoins (100% vanilla-peer wire-compatible!).
 void NotifyMpTransferActive() noexcept;
 
 bool IsMpTransferRecentlyActive() noexcept;

@@ -283,7 +283,6 @@ uint64_t ComputeHoi4PlaysetHash(const char* host_exe_dir, uint32_t pe_ts, uint32
             h *= 1099511628211ULL;
         }
     };
-    // Manifest schema salt: ensures clean real-files-only recording supersedes legacy manifests.
     static constexpr uint32_t kManifestSalt = 0x5245414Cu; // "REAL"
     feed(&kManifestSalt, sizeof(kManifestSalt));
     feed(&pe_ts, sizeof(pe_ts));
@@ -312,7 +311,6 @@ uint64_t ComputeHoi4PlaysetHash(const char* host_exe_dir, uint32_t pe_ts, uint32
 
 void OnStartupAssetRead(const wchar_t* path) noexcept {
     if (g_prefetch_armed.exchange(false, std::memory_order_acq_rel)) {
-        // Safely outside DllMain Loader Lock: launch parallel OS page-cache prewarm.
         g_prefetch_engine.launch_prefetch(
             std::move(g_pending_paths), 8u, 1536ULL * 1024ULL * 1024ULL, nullptr);
     }
@@ -360,7 +358,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
     bool any_ok = false;
     g_vfs_cache_ref = cfg.vfs_cache;
 
-    // 1. Zero-signature DX11 D3DCOMPILER_47.dll!D3DCompile disk DXBC cache
     if (cfg.shader_disk_cache && cfg.dll_dir_w && cfg.dll_dir_w[0]) {
         std::wstring cache_dir(cfg.dll_dir_w);
         if (cache_dir.back() != L'\\' && cache_dir.back() != L'/') cache_dir += L'\\';
@@ -378,7 +375,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 1b. Phase-0 RW-lock O(1) shader lookup cache (eliminates 16-worker mutex contention in InitSpriteTypes)
     if (cfg.shader_lookup_cache &&
         hoi4_sigs::g_sigs.rva_get_or_load_shader &&
         hoi4_sigs::g_sigs.near_get_or_load_shader >= 5u) {
@@ -400,7 +396,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 1c. Phase-0 64-shard missing-texture negative cache (short-circuits repeated missing .dds/.tga/.png probes)
     if (cfg.texture_neg_cache &&
         hoi4_sigs::g_sigs.rva_open_texture_file &&
         hoi4_sigs::g_sigs.rva_msvc_str_dtor &&
@@ -424,7 +419,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 2. Adaptive PHYSFS_setBuffer read-buffer clamping (0-RVA PE export resolution)
     if (cfg.physfs_adaptive_buffer) {
         ckit::vfs::PhysfsExports pex{};
         if (ckit::vfs::ResolvePhysfsExports(host_base, pex) &&
@@ -451,7 +445,6 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    // 3. Playset-keyed parallel OS page-cache prewarmer (deferred launch outside DllMain)
     if (cfg.startup_prefetch && cfg.dll_dir_w && cfg.dll_dir_w[0]) {
         g_manifest_path.assign(cfg.dll_dir_w);
         if (g_manifest_path.back() != L'\\' && g_manifest_path.back() != L'/') {

@@ -45,16 +45,13 @@ struct StartupAccelStats {
     uint32_t vfs_cached_dirs         = 0;
 };
 
-// Pure helper exposed for offline unit testing (4KB-aligned clamp for read-mode PhysFS buffers).
 uint64_t ComputeAdaptivePhysfsReadBufferSize(uint64_t requested, int64_t file_length) noexcept;
 
 // Call inside BeginHookBatch()..EndHookBatch() (safe under DllMain Loader Lock; spawns zero threads).
 bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg);
 
-// Call on the first CHourlyTick to finalize/save the startup prefetch manifest and reclaim RAM.
 void OnFirstGameplayTick() noexcept;
 
-// Call on plugin shutdown.
 void ShutdownStartupAccel(bool process_terminating) noexcept;
 
 StartupAccelStats GetStartupAccelStats() noexcept;

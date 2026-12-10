@@ -11,9 +11,7 @@
 
 namespace hoi4_mp {
 
-// ============================================================================
 // Pure Adaptive Window Controller (AIMD + Backpressure + Stall Retransmit)
-// ============================================================================
 
 void TransferWindowController::Configure(const MpAccelConfig& cfg) noexcept {
     max_window_      = std::clamp(cfg.max_in_flight_chunks, kVanillaMinWindow, kHardMaxWindow);
@@ -110,7 +108,6 @@ uint32_t TransferWindowController::OnAckProgress(uintptr_t key,
         return init_window_;
     }
 
-    // Additive increase: +1 window slot every 4 ACKs up to max_window_
     ++s.ack_streak;
     if (s.ack_streak >= 4u) {
         s.ack_streak = 0u;
@@ -152,7 +149,6 @@ uint32_t TransferWindowController::CheckStallRetransmit(uintptr_t key,
     if (s.retransmit_rounds >= max_retransmits_) return 0u;
     if ((now_sec - s.last_progress_sec) < retransmit_sec_) return 0u;
 
-    // Multiplicative decrease on stall timeout + re-queue up to target_window missing chunks
     s.target_window     = std::max(kVanillaMinWindow, s.target_window / 2u);
     s.ack_streak        = 0u;
     s.last_progress_sec = now_sec;
@@ -168,9 +164,7 @@ uint32_t TransferWindowController::ActiveCount() const noexcept {
     return cnt;
 }
 
-// ============================================================================
 // Live HOI4 CSendFileTransfer & CSteamNetwork Hooks (100% 0-RVA)
-// ============================================================================
 
 namespace {
 
@@ -283,7 +277,6 @@ void PumpPendingChunks(void* self) {
         return;
     }
 
-    // Clamp any negative in_flight drift from duplicate late ACKs
     if (*in_flight_ptr < 0) {
         *in_flight_ptr = 0;
     }
@@ -291,7 +284,6 @@ void PumpPendingChunks(void* self) {
     const double now = NowSec();
     const uintptr_t key = reinterpret_cast<uintptr_t>(self);
 
-    // Check stall/timeout retransmit when pending stack is drained but chunks remain unacked
     uint32_t requeue_budget = 0u;
     uint32_t target_win = TransferWindowController::kVanillaMinWindow;
     {
@@ -311,7 +303,6 @@ void PumpPendingChunks(void* self) {
         const int32_t max_scan = (std::min)({total_chunks, acked_cnt, chunks_cnt});
         const int32_t max_push = (std::min)(static_cast<int32_t>(requeue_budget), pend_cap);
         int32_t pushed = 0;
-        // Push highest missing indices first so lowest missing chunk sits at top of LIFO stack
         for (int32_t i = max_scan - 1; i >= 0 && pushed < max_push; --i) {
             if (acked_ptr[i] == 0u) {
                 pend_ptr[pushed++] = i;
@@ -342,7 +333,6 @@ void PumpPendingChunks(void* self) {
 
         void* cmd = g_fn_op_new(kSendChunkSize);
         if (!cmd) {
-            // Re-push chunk on OOM and yield until next frame
             pend_ptr[*pend_cnt_ptr] = chunk_idx;
             *pend_cnt_ptr = top_idx + 1;
             break;
@@ -405,7 +395,6 @@ void __fastcall DetourOnChunkReceived(void* self, int32_t chunk_idx) {
         return;
     }
 
-    // Refill pipeline immediately on ACK instead of waiting for next game frame tick
     if (g_cfg.immediate_ack_refill && pend_cnt > 0 && in_flight < static_cast<int32_t>(target_win)) {
         g_ack_refills.fetch_add(1u, std::memory_order_relaxed);
         PumpPendingChunks(self);

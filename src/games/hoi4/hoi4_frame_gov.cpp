@@ -168,7 +168,6 @@ void __fastcall DetourGraphicalMapUpdate(void* gmap, void* camera, float dt, voi
 }
 
 // CEntityAnim::Update (0x002B6AC0) — drives 0x22F5370 (Main#2 1.81s, 3D attachment animation).
-// Called by CInGameIdler::v[4] right after CGraphicalMap::Update; skipped in 1:1 lockstep on skipped frames!
 void __fastcall DetourEntityAnimUpdate(void* gmap, float dt) {
     if (g_gmap_hooked && g_skip_render_this_frame) {
         g_accum_anim_dt += dt;

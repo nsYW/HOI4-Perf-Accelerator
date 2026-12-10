@@ -1,10 +1,5 @@
 #pragma once
-// -----------------------------------------------------------------------------
-// HOI4-Perf-Accelerator: Serial Simulation, AI Role Scorer, Scripted Diplomacy,
 // Reinforcement, Attrition, Naval Spotting & Task-Force Composition Accelerators
-//
-// Baseline x86-64 (SSE2-only), thread-safe, 100% bit-exact, zero heap leaks.
-// -----------------------------------------------------------------------------
 
 #include <cstdint>
 

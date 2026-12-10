@@ -21,9 +21,6 @@ namespace hoi4_accel {
 
 namespace {
 
-// -----------------------------------------------------------------------------
-// Constants & Shared State
-// -----------------------------------------------------------------------------
 constexpr uint32_t kMaxCountries        = 2048u;
 constexpr uint32_t kMaxProvinces        = 65536u;
 constexpr int32_t  kMaxDijkProvs        = 65530;
@@ -35,7 +32,6 @@ constexpr int64_t  kMemoSentinel        = -100000LL;
 constexpr uint32_t kTlsMemoDefaultCap   = 32768u;
 constexpr uint32_t kTlsMemoMaxCap       = 65536u;
 
-// Resolved game globals & callbacks
 const uint8_t* const* g_gamestate_slot        = nullptr;
 uint32_t              g_off_gs_tag_to_idx     = 0x340u;
 const void*           g_pdx_new_del_alloc     = nullptr;
@@ -59,7 +55,6 @@ SupplyPwchContext::FnScoreEmplace16  g_fn_score_emplace16 = nullptr;
 bool                                 g_sparse_lookup_hooked          = false;
 bool                                 g_supply_prov_range_dtor_hooked = false;
 
-// Originals for the 5 hooked functions
 using FnUpdateSupply        = void(__fastcall*)(uint8_t* supply_sys, uint8_t bIncremental);
 using FnRebuildHubRail      = void(__fastcall*)(int32_t prov_u, uint8_t* inner_map);
 using FnSupplyNonLocalRoute = void(__fastcall*)(uint8_t* ctry_supply, uint8_t* supply_sys,
@@ -75,7 +70,6 @@ FnSupplyNonLocalRoute g_orig_supply_nonlocal      = nullptr;
 FnSupplyHubProvDist   g_orig_supply_hub_prov_dist = nullptr;
 FnSupplyHubAllyMotor  g_orig_supply_hub_ally_mot  = nullptr;
 
-// Global monotonic epochs
 std::atomic<uint64_t> g_session_epoch{1u};
 std::atomic<uint64_t> g_supply_full_reset_epoch{1u};
 std::atomic<uint64_t> g_supply_tick_epoch{1u};
@@ -105,9 +99,6 @@ std::atomic<uint64_t> g_stat_sparse_retain_resets{0u};
 std::atomic<uint64_t> g_stat_sparse_retain_reuses{0u};
 std::atomic<uint64_t> g_stat_sparse_retain_trimmed{0u};
 
-// -----------------------------------------------------------------------------
-// Low-Level Utility Primitives (Baseline x86-64 Safe, Zero Unaligned UB)
-// -----------------------------------------------------------------------------
 __forceinline uint32_t SupplyMurmur32(uint32_t x) noexcept {
     x = (x ^ (x >> 16)) * 0x45D9F3Bu;
     x = (x ^ (x >> 16)) * 0x45D9F3Bu;
@@ -249,9 +240,6 @@ __forceinline bool OuterRailGraphContains(const uint8_t* r8_graph, int32_t prov_
     return false;
 }
 
-// =============================================================================
-// B1: Rail/River Graph Content Hashing (0x01AA45E0) + UpdateSupply (0x00F4D4C0)
-// =============================================================================
 struct RailBucketDigest {
     uint64_t h1      = 0u;
     uint64_t h2      = 0u;
@@ -386,9 +374,6 @@ void __fastcall DetourRebuildHubRailGraph(int32_t prov_u, uint8_t* inner_map) no
     RecordRebuiltHubRailDigest(prov_u, inner_map);
 }
 
-// =============================================================================
-// B1: Per-Country Supply Dijkstra P-WCH Witness Cache
-// =============================================================================
 struct DijkHubInputRec {
     int32_t  hub_idx;
     int32_t  prov_id;
@@ -480,7 +465,6 @@ struct alignas(64) CountryDijkPwc {
     int64_t              naval_add             = 0;
     int64_t              naval_min             = 0;
 
-    // Verified inputs
     std::vector<int32_t>               sys_arr160;
     std::vector<PairI32>               hub_map;
     std::vector<DijkHubInputRec>       hub_inputs;
@@ -489,13 +473,11 @@ struct alignas(64) CountryDijkPwc {
     std::vector<DijkNavalHubInputRec>  naval_hub_inputs;
     std::vector<DijkNavalPortStateRec> naval_port_states;
 
-    // Minimal P-WCH witnesses
     std::vector<DijkRailWitnessRec>    witness_rail_present;
     std::vector<uint16_t>              witness_rail_absent;
     std::vector<uint16_t>              witness_req_zero;
     std::vector<uint16_t>              witness_req_nonzero;
 
-    // Bit-exact outputs to replay
     int32_t                            settled_count = 0;
     int32_t                            rh24_mask     = 0;
     int32_t                            rh24_size     = 0;
@@ -599,9 +581,6 @@ __forceinline int64_t EvalHubCostExact(const uint8_t* r12_sys, uint64_t pair_u64
     return InlineCalcHubCost(r12_sys, pair_u64);
 }
 
-// =============================================================================
-// B2: Per-Country Naval Supply Zones Output-Diff Cache (0x012B82A0)
-// =============================================================================
 struct alignas(64) CountryNavalCache {
     std::atomic<uint8_t> busy{0u};
     bool                 valid            = false;
@@ -671,7 +650,6 @@ bool TrySkipNavalSupplyScatterImpl(void* work_raw,
     const size_t   z_bytes  = static_cast<size_t>(num_regions) * zone_elem_bytes;
     const size_t   a_bytes  = static_cast<size_t>(num_regions) * avoid_elem_bytes;
 
-    // Collect current Loop 5 port provinces (type == 3 || type == 5) from work+0xB8
     const uint8_t* const nodes_base = *reinterpret_cast<const uint8_t* const*>(work + 0xB8);
     const int32_t        node_cnt   = *reinterpret_cast<const int32_t*>(work + 0xC4);
     if (node_cnt < 0 || node_cnt > 16384) {
@@ -692,7 +670,6 @@ bool TrySkipNavalSupplyScatterImpl(void* work_raw,
         std::memcmp(c->last_zone_bytes.data(), region_zone, z_bytes) == 0 &&
         std::memcmp(c->last_avoid_bytes.data(), region_avoid, a_bytes) == 0) {
         // Sea-province zone_id & avoid_zone are 100% byte-identical!
-        // Clear any previously written Loop 5 coastal land port provinces to -1 so lost ports
         // never retain stale values, then let Loop 5 write the current ports!
         for (int32_t old_np : c->last_port_provs) {
             if (old_np >= 0) {
@@ -724,7 +701,6 @@ bool TrySkipNavalSupplyScatterImpl(void* work_raw,
         return true;
     }
 
-    // Miss: record state for next tick
     try {
         c->last_zone_bytes.resize(z_bytes);
         c->last_avoid_bytes.resize(a_bytes);
@@ -756,9 +732,6 @@ bool TrySkipNavalSupplyScatterImpl(void* work_raw,
     return false;
 }
 
-// =============================================================================
-// B3: 30.9 GB Heap Killer — TLS FlatGenMemo on 0x012AF910 / 0x012AF0C0
-// =============================================================================
 struct TlsSupplyMemoState {
     std::vector<uint32_t> stamps;
     std::vector<int64_t>  vals;
@@ -854,11 +827,6 @@ void __fastcall DetourSupplyNonLocalRoute(
     g_orig_supply_nonlocal(ctry_supply, supply_sys, ctry_ctx, all_ctry_supplies);
 }
 
-// =============================================================================
-// B4: S-FOLD Hoist on 0x0129FB60 (SupplyHubProvDist) & 0x012BB9D0 (SupplyHubAllyMotor)
-// =============================================================================
-
-// Exact replica of 0x12AC1E0 + pre-reserve for CPdxArray<PairMotor8> at hub + 0x60
 void ReservePairMotor8(uint8_t* arr_hdr, int32_t need_cap) noexcept {
     const int32_t cap = *reinterpret_cast<const int32_t*>(arr_hdr + 0x08);
     if (need_cap <= cap) return;
@@ -984,7 +952,6 @@ void __fastcall DetourSupplyHubProvDist(
                     *slot = incoming;
                 }
             }
-            // Refresh TLS hoist snapshot
             if (cache_cnt <= 256) {
                 try {
                     hh.last_cache_snap.resize(static_cast<size_t>(cache_cnt));
@@ -1036,7 +1003,6 @@ void __fastcall DetourSupplyHubProvDist(
     }
 }
 
-// Inline BSearch40 matching DetourBSearch40 (0x0129FD80)
 __forceinline const uint8_t* InlineBSearch40(const uint8_t* arr_hdr, int32_t k0, int32_t k1) noexcept {
     const uint8_t* base = *reinterpret_cast<const uint8_t* const*>(arr_hdr + 0x00);
     const int32_t  n    = *reinterpret_cast<const int32_t*>(arr_hdr + 0x0C);
@@ -1106,7 +1072,6 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
         return;
     }
 
-    // Hoist TagToIndex resolution ONCE across all hubs of this country!
     int32_t max_aidx = 0;
     bool all_small = true;
     for (int32_t a = 0; a < ally_cnt; ++a) {
@@ -1193,7 +1158,6 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
                 ++prereserves;
             }
 
-            // Replay exact vanilla insertion order & motor max-update
             for (int32_t a = 0; a < ally_cnt; ++a) {
                 const uint32_t raw_ally = ally_tags[a];
                 const int32_t  aidx_i32 = sc.ally_indices[static_cast<size_t>(a)];
@@ -1294,9 +1258,6 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
     }
 }
 
-// =============================================================================
-// B5: 150-185 GB Heap Killer — Capacity-Retaining ResetSparseData Pool
-// =============================================================================
 struct alignas(64) SparseRetainSlot {
     std::atomic<uint8_t>   state{0u}; // 0 = free, 1 = claiming/locked, 2 = active
     std::atomic<uintptr_t> sparse_ptr{0u};
@@ -1359,7 +1320,6 @@ SparseRetainSlot* FindOrClaimSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
     const uint32_t base_idx = HashPtrU32(sparse_ptr) & kSparseTableMask;
     uint32_t first_free = UINT32_MAX;
 
-    // Pass 1: locate any existing active slot for `sparse_ptr`
     for (uint32_t probe = 0u; probe < 64u; ++probe) {
         const uint32_t idx = (base_idx + probe) & kSparseTableMask;
         SparseRetainSlot& s = g_sparse_retain_tbl[idx];
@@ -1392,7 +1352,6 @@ SparseRetainSlot* FindOrClaimSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
         }
     }
 
-    // Pass 2: claim a free slot via strict 0 -> 1 CAS
     if (first_free != UINT32_MAX) {
         SparseRetainSlot& s = g_sparse_retain_tbl[first_free];
         uint8_t exp = 0u;
@@ -1469,10 +1428,6 @@ bool InstallOneHook(uintptr_t base,
 
 } // namespace
 
-// =============================================================================
-// Public API Implementations
-// =============================================================================
-
 void InstallSupplyPwchHooks(uintptr_t base,
                             const hoi4_sigs::ResolvedSigs& sigs,
                             const SupplyPwchContext& ctx,
@@ -1480,7 +1435,6 @@ void InstallSupplyPwchHooks(uintptr_t base,
                             uint32_t& hooks_failed) noexcept {
     if (base == 0u) return;
 
-    // Resolve globals & callbacks (ctx overrides take priority over raw base + rva)
     g_gamestate_slot    = sigs.rva_gamestate_ptr ? reinterpret_cast<const uint8_t* const*>(base + sigs.rva_gamestate_ptr) : nullptr;
     g_off_gs_tag_to_idx = sigs.off_gs_tag_to_idx ? sigs.off_gs_tag_to_idx : 0x340u;
     g_pdx_new_del_alloc = sigs.rva_pdx_new_del_alloc ? reinterpret_cast<const void*>(base + sigs.rva_pdx_new_del_alloc) : nullptr;
@@ -1512,28 +1466,24 @@ void InstallSupplyPwchHooks(uintptr_t base,
     g_sparse_lookup_hooked          = ctx.sparse_lookup_hooked;
     g_supply_prov_range_dtor_hooked = ctx.supply_prov_range_dtor_hooked;
 
-    // B1 Hook 1: CSupplySystem::UpdateSupply (0x00F4D4C0)
     InstallOneHook(base, "HOI4_SupplyUpdateMain",
                    sigs.rva_supply_update_main, sigs.near_supply_update_main,
                    reinterpret_cast<void*>(&DetourUpdateSupply),
                    reinterpret_cast<void**>(&g_orig_update_supply),
                    hooks_installed, hooks_failed);
 
-    // B1 Hook 2: RebuildHubRailGraph (0x01AA45E0)
     InstallOneHook(base, "HOI4_RebuildHubRailGraph",
                    sigs.rva_rebuild_hub_rail, sigs.near_rebuild_hub_rail,
                    reinterpret_cast<void*>(&DetourRebuildHubRailGraph),
                    reinterpret_cast<void**>(&g_orig_rebuild_hub_rail),
                    hooks_installed, hooks_failed);
 
-    // B3 Hook 3: SupplyNonLocalRoute (0x012AF910) -> activates TLS FlatGenMemo
     InstallOneHook(base, "HOI4_SupplyNonLocalRoute",
                    sigs.rva_supply_nonlocal_route, sigs.near_supply_nonlocal_route,
                    reinterpret_cast<void*>(&DetourSupplyNonLocalRoute),
                    reinterpret_cast<void**>(&g_orig_supply_nonlocal),
                    hooks_installed, hooks_failed);
 
-    // B4 Hook 4: SupplyHubProvDist (0x0129FB60) -> S-FOLD idempotent hub+0x60 hoist + fuse
     if (g_fn_gauss_mul_leaf && g_fn_sparse_lookup && g_fn_score_emplace16) {
         InstallOneHook(base, "HOI4_SupplyHubProvDist",
                        sigs.rva_supply_hub_prov_dist, sigs.near_supply_hub_prov_dist,
@@ -1542,7 +1492,6 @@ void InstallSupplyPwchHooks(uintptr_t base,
                        hooks_installed, hooks_failed);
     }
 
-    // B4 Hook 5: SupplyHubAllyMotor (0x012BB9D0) -> pre-reserve + hoisted TagToIndex
     if (g_gamestate_slot && g_off_gs_tag_to_idx) {
         InstallOneHook(base, "HOI4_SupplyHubAllyMotor",
                        sigs.rva_supply_hub_ally_motor, sigs.near_supply_hub_ally_motor,
@@ -1591,10 +1540,6 @@ void GetSupplyPwchStats(SupplyPwchStats& out) noexcept {
     out.sparse_retain_trimmed  = g_stat_sparse_retain_trimmed.load(std::memory_order_relaxed);
 }
 
-// -----------------------------------------------------------------------------
-// B1 Implementation: TryReplaySupplyDijkstraWitness & DijkWitnessCapture
-// -----------------------------------------------------------------------------
-
 bool TryReplaySupplyDijkstraWitness(bool is_mode2,
                                     uint8_t* r14_out,
                                     const uint8_t* r8_graph,
@@ -1637,7 +1582,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         return false;
     }
 
-    // 1. Verify normalized 32B start_node
     uint8_t norm_start[32];
     std::memcpy(norm_start, r9_start, 32u);
     norm_start[0x1E] = 0u;
@@ -1647,7 +1591,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         return false;
     }
 
-    // 2. Verify static defines / sea distance matrix
     const uint8_t* const cur_sea   = g_dijk_sea_dist_ptr ? *g_dijk_sea_dist_ptr : nullptr;
     const int64_t        cur_hca   = g_dijk_hub_cost_a   ? *g_dijk_hub_cost_a   : 0LL;
     const int64_t        cur_hcb   = g_dijk_hub_cost_b   ? *g_dijk_hub_cost_b   : 0LL;
@@ -1660,7 +1603,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         return false;
     }
 
-    // 3. Verify sys_arr160
     const int32_t* const sys_arr160 = *reinterpret_cast<const int32_t* const*>(r12_sys + 0x160);
     const int32_t        sys_cnt160 = *reinterpret_cast<const int32_t*>(r12_sys + 0x16C);
     if (sys_cnt160 < 0 || static_cast<size_t>(sys_cnt160) != slot->sys_arr160.size()) {
@@ -1674,7 +1616,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         return false;
     }
 
-    // 4. Verify hub_map & pre-Dijkstra hub input fields
     const auto* const hmap       = *reinterpret_cast<const PairI32* const*>(r14_out + 0x2C0);
     const int32_t     hub_cnt    = *reinterpret_cast<const int32_t*>(r14_out + 0x2CC);
     uint8_t* const    hubs       = *reinterpret_cast<uint8_t* const*>(r14_out + 0xB8);
@@ -1714,7 +1655,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         }
     }
 
-    // 5. Verify pure CalcHubCost (r12_sys + 0x90) for every settled local hub
     for (const DijkHubOutputRec& ho : slot->hub_outputs) {
         const uint64_t pair_u64 = static_cast<uint64_t>(static_cast<uint32_t>(ho.prov_id)) |
                                   (static_cast<uint64_t>(static_cast<uint32_t>(ho.hub_type)) << 32);
@@ -1724,7 +1664,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         }
     }
 
-    // 6. Verify naval inputs ONLY if any settled hub had type == 3
     if (slot->any_settled_naval_hub) {
         const auto* const    nav1 = *reinterpret_cast<const PairI32* const*>(r14_out + 0x2F0);
         const int32_t        nc1  = *reinterpret_cast<const int32_t*>(r14_out + 0x2FC);
@@ -1789,7 +1728,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         }
     }
 
-    // 7. Verify global rail/river graph (O(1) fast path -> fine-grained per-node witness fallback)
     const uint64_t cur_rail_ep = g_global_rail_epoch.load(std::memory_order_acquire);
     const int32_t  cur_osize   = *reinterpret_cast<const int32_t*>(r8_graph + 0xF8);
     if (slot->saved_global_rail_ep != cur_rail_ep || slot->outer_graph_size != cur_osize) {
@@ -1810,7 +1748,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         }
     }
 
-    // 8. Verify minimal allow_arr witnesses (true P-WCH structural induction!)
     const uint8_t* const allow_arr = *reinterpret_cast<const uint8_t* const*>(r14_out + 0xD0);
     if (!slot->witness_req_zero.empty() || !slot->witness_req_nonzero.empty()) {
         if (!allow_arr) {
@@ -1857,9 +1794,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         return false;
     }
 
-    // -------------------------------------------------------------------------
     // ALL WITNESSES VERIFIED -> 100% BIT-EXACT OUTPUT REPLAY!
-    // -------------------------------------------------------------------------
     *reinterpret_cast<int32_t*>(r14_out + 0x154) = 0;
     *reinterpret_cast<int32_t*>(r14_out + 0x144) = slot->settled_count;
 
@@ -1881,7 +1816,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         *reinterpret_cast<int64_t*>(h + 0x98) = ho.f98;
     }
 
-    // Restore RH24 (r14_out + 0x00)
     if (use_rh24_dir) {
         for (const DijkRh24SlotRec& r : slot->rh24_slots) {
             uint8_t* const b = rh24_buckets + static_cast<int64_t>(r.slot_idx) * 0x18LL;
@@ -1902,7 +1836,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         }
     }
 
-    // Restore RH12 (r14_out + 0x20)
     if (use_rh12_dir) {
         for (const DijkRh12SlotRec& r : slot->rh12_slots) {
             uint8_t* const b = rh12_buckets + static_cast<int64_t>(r.slot_idx) * 12LL;
@@ -1940,7 +1873,6 @@ bool DijkWitnessCapture::Begin(bool is_mode2,
         return false;
     }
 
-    // Fail-closed if RH24/RH12 already hold pre-existing entries
     if (*reinterpret_cast<const int32_t*>(r14_out + 0x10) != 0 ||
         *reinterpret_cast<const int32_t*>(r14_out + 0x30) != 0) {
         return false;
@@ -2188,7 +2120,6 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
         slot->settled_count         = settled_count;
         slot->arr148_hits           = cap.arr148_hits;
 
-        // Capture finalized 10 hub output fields for every settled local hub
         slot->hub_outputs.clear();
         slot->hub_outputs.reserve(cap.settled_local_hubs.size());
         if (!cap.settled_local_hubs.empty() && !hubs) return;
@@ -2211,7 +2142,6 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
             slot->hub_outputs.push_back(ho);
         }
 
-        // Capture naval zone states ONLY if any settled naval hub existed
         slot->nav_list1.clear();
         slot->nav_list2.clear();
         slot->naval_hub_inputs.clear();
@@ -2247,7 +2177,6 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
             }
         }
 
-        // Snapshot RH24 (r14_out + 0x00)
         slot->rh24_slots.clear();
         slot->rh24_direct_ok = false;
         {
@@ -2285,7 +2214,6 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
             }
         }
 
-        // Snapshot RH12 (r14_out + 0x20)
         slot->rh12_slots.clear();
         slot->rh12_direct_ok = false;
         {
@@ -2326,10 +2254,6 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
     }
 }
 
-// -----------------------------------------------------------------------------
-// B2 Implementation: Public Entrypoints
-// -----------------------------------------------------------------------------
-
 uint32_t ResolveSupplyCountryIndex(const void* ctry_ctx) noexcept {
     return ResolveCountryIdxInternal(reinterpret_cast<const uint8_t*>(ctry_ctx));
 }
@@ -2351,10 +2275,6 @@ bool TrySkipNavalSupplyScatter(void* work,
     return TrySkipNavalSupplyScatterImpl(
         work, region_zone, sizeof(uint16_t), region_avoid, sizeof(uint8_t), num_regions, cidx);
 }
-
-// -----------------------------------------------------------------------------
-// B3 Implementation: TLS FlatGenMemo Entrypoints
-// -----------------------------------------------------------------------------
 
 bool TryTlsSupplyMemoProbe(const void* memo_map, uint32_t key, int64_t& out_val) noexcept {
     if (!memo_map) return false;
@@ -2412,10 +2332,6 @@ bool TryTlsSupplyMemoLookup(void* memo_map, uint32_t key, int64_t** out_slot) no
     return true;
 }
 
-// -----------------------------------------------------------------------------
-// B5 Implementation: Capacity-Retaining ResetSparseData Pool
-// -----------------------------------------------------------------------------
-
 bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
     if (!sparse_data || !g_sparse_lookup_hooked || !g_supply_prov_range_dtor_hooked ||
         !g_gamestate_slot || !(*g_gamestate_slot) ||
@@ -2455,7 +2371,6 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
         const uint16_t k = *reinterpret_cast<const uint16_t*>(elem + 0x00);
         idx_map[k] = -1;
 
-        // Verify exact allocator ownership invariants before retaining in-place
         const bool alloc_ok =
             (*reinterpret_cast<const void* const*>(elem + 0x28) == g_pdx_new_del_alloc) &&
             (*reinterpret_cast<const void* const*>(elem + 0x40) == elem + 0x48) &&
@@ -2476,7 +2391,6 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
             break;
         }
 
-        // Bound pathological outlier capacities so we never hoard multi-MB spikes
         if (*reinterpret_cast<const int32_t*>(elem + 0x20) > 4096) {
             void* const p18 = *reinterpret_cast<void**>(elem + 0x18);
             if (p18) {
@@ -2656,9 +2570,6 @@ int32_t ExpandSparseRangeDtorEnd(uint8_t** arr_slot, int32_t begin_idx, int32_t 
     return new_end;
 }
 
-// =============================================================================
-// Offline Bit-Exact Verification Suite (B1, B2, B3, B4, B5)
-// =============================================================================
 namespace {
 
 struct MockAllocator {
@@ -2755,7 +2666,6 @@ static void* __fastcall MockScoreEmplace16(
 } // namespace
 
 bool RunSupplyPwchUnitTests() {
-    // Save live globals so offline unit tests leave zero side effects
     const auto saved_gs_slot    = g_gamestate_slot;
     const auto saved_off_tag    = g_off_gs_tag_to_idx;
     const auto saved_new_del    = g_pdx_new_del_alloc;
@@ -2797,7 +2707,6 @@ bool RunSupplyPwchUnitTests() {
 
     OnSupplyPwchSessionReset();
 
-    // Synthetic GameState with tag_to_idx at +0x340, num_states (+0x2D4)=8, num_regions (+0x2EC)=8
     alignas(64) uint8_t fake_gs[0x400]{};
     uint32_t fake_tag_to_idx[64]{};
     for (uint32_t i = 0; i < 64u; ++i) fake_tag_to_idx[i] = i;
@@ -2827,9 +2736,6 @@ bool RunSupplyPwchUnitTests() {
     g_dijk_naval_add     = &c_zero;
     g_dijk_naval_min     = &c_zero;
 
-    // -------------------------------------------------------------------------
-    // Test B1: Dijkstra P-WCH Witness Capture, Replay, Allow Witness & Rail Hash
-    // -------------------------------------------------------------------------
     {
         alignas(64) uint8_t r14[0x320]{};
         alignas(64) uint8_t r8_graph[0x120]{};
@@ -2838,23 +2744,19 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<uint32_t*>(fake_ctry + 0x08) = 7u; // cidx = 7
         *reinterpret_cast<uint8_t**>(r12_sys + 0x78)   = fake_ctry;
 
-        // CalcHubCost RH24 at r12_sys + 0x90 (mask=7, max_psl=1, 9 buckets of 0x18)
         alignas(64) uint8_t chc_buckets[9 * 0x18]{};
         *reinterpret_cast<uint8_t**>(r12_sys + 0x90) = chc_buckets;
         *reinterpret_cast<int32_t*>(r12_sys + 0x9C)  = 7;
         r12_sys[0xA0] = 1u;
-        // Entry for (prov=10, type=1): hash = (10*13 + 1) & 7 = 131 & 7 = 3
         chc_buckets[3 * 0x18 + 4] = 1u;
         *reinterpret_cast<uint32_t*>(chc_buckets + 3 * 0x18 + 0x08) = 10u;
         *reinterpret_cast<uint32_t*>(chc_buckets + 3 * 0x18 + 0x0C) = 1u;
         *reinterpret_cast<int64_t*>(chc_buckets + 3 * 0x18 + 0x10)  = 5000LL;
 
-        // sys_arr160 = { 10 }
         int32_t s160[1] = { 10 };
         *reinterpret_cast<int32_t**>(r12_sys + 0x160) = s160;
         *reinterpret_cast<int32_t*>(r12_sys + 0x16C)  = 1;
 
-        // RH24 (r14+0x00) & RH12 (r14+0x20) empty buckets
         alignas(64) uint8_t rh24_b[10 * 0x18]{};
         alignas(64) uint8_t rh12_b[10 * 12]{};
         *reinterpret_cast<uint8_t**>(r14 + 0x08) = rh24_b;
@@ -2864,7 +2766,6 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<int32_t*>(r14 + 0x34)  = 7;
         r14[0x38] = 2u;
 
-        // Hubs array (1 local hub at prov=10)
         alignas(64) uint8_t hubs[0xE8]{};
         *reinterpret_cast<int32_t*>(hubs + 0x04) = 10;
         *reinterpret_cast<int32_t*>(hubs + 0x08) = 1;
@@ -2889,7 +2790,6 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<int32_t**>(r14 + 0x148) = arr148_buf;
         *reinterpret_cast<int32_t*>(r14 + 0x150)  = 8;
 
-        // Inner rail map for prov 10 to test rail content-hash skip vs change
         alignas(64) uint8_t inner_edges[4 * 0xA0]{};
         int32_t edge_reqs[1] = { 11 };
         inner_edges[0 * 0xA0 + 4] = 1u;
@@ -2928,13 +2828,11 @@ bool RunSupplyPwchUnitTests() {
         }
         *reinterpret_cast<int32_t*>(r14 + 0x10) = 0;
 
-        // First call: must miss
         if (TryReplaySupplyDijkstraWitness(false, r14, r8_graph, r12_sys, start_node, 32)) {
             restore_globals();
             return false;
         }
 
-        // Simulate Dijkstra miss run + capture
         DijkWitnessCapture cap;
         if (!cap.Begin(false, r14, r8_graph, r12_sys, start_node, 32)) {
             restore_globals();
@@ -2945,7 +2843,6 @@ bool RunSupplyPwchUnitTests() {
         cap.NoteAllowPassed(11);
         cap.NoteAllowBlocked(12);
 
-        // Write simulated Dijkstra outputs onto r14 & hubs
         *reinterpret_cast<int64_t*>(hubs + 0x18) = 100000LL;
         *reinterpret_cast<int64_t*>(hubs + 0x20) = 0LL;
         *reinterpret_cast<int64_t*>(hubs + 0x38) = 195000LL;
@@ -3032,9 +2929,6 @@ bool RunSupplyPwchUnitTests() {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Test B2: UpdateNavalSupplyZones Output-Diff Scatter Skip + Lost Port Clear
-    // -------------------------------------------------------------------------
     {
         alignas(64) uint8_t work[0x320]{};
         int16_t pz[16]{};
@@ -3056,7 +2950,6 @@ bool RunSupplyPwchUnitTests() {
         int16_t rz[4] = { -1, 2, 2, -1 };
         int16_t ra[4] = { -1, -1, 3, -1 };
 
-        // First call -> miss (populates cache)
         if (TrySkipNavalSupplyScatter(work, rz, ra, 4u, 9u)) {
             restore_globals();
             return false;
@@ -3082,9 +2975,6 @@ bool RunSupplyPwchUnitTests() {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Test B3: TLS FlatGenMemo Binding, Hit/Miss & Out-of-Range Fallback
-    // -------------------------------------------------------------------------
     {
         alignas(64) uint8_t fake_rh[0x28]{}; // empty stack RH24 (size=0, mask=0)
         TlsSupplyMemoScope scope(1024u);
@@ -3108,7 +2998,6 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // Out-of-range key triggers clean fallback & sets bypassed=true
         int64_t* slot_oor = nullptr;
         if (TryTlsSupplyMemoLookup(fake_rh, 999999u, &slot_oor)) {
             restore_globals();
@@ -3120,9 +3009,6 @@ bool RunSupplyPwchUnitTests() {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Test B4: SupplyHubProvDist Hoist & SupplyHubAllyMotor Pre-Reserve
-    // -------------------------------------------------------------------------
     {
         alignas(64) uint8_t ctry_sup[0x320]{};
         alignas(64) uint8_t ctry_ctx[0x200]{};
@@ -3138,7 +3024,6 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<uint32_t**>(ctry_sup + 0xE8) = allies;
         *reinterpret_cast<int32_t*>(ctry_sup + 0xF4)   = 3;
 
-        // Sorted Entry40 at ctry_ctx + 0x188 matching (10, 1) with motor { (2, 1), (5, 2) }
         PairMotor8 r15_elems[2] = { { 2u, 1u, {0,0,0} }, { 5u, 2u, {0,0,0} } };
         alignas(64) uint8_t e40[40]{};
         *reinterpret_cast<int32_t*>(e40 + 0x00)       = 10;
@@ -3162,7 +3047,6 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // Test SupplyHubProvDist hoist across 2 provinces on same hub
         int32_t sp_imap[16];
         for (int i = 0; i < 16; ++i) sp_imap[i] = -1;
         alignas(64) uint8_t sp_dense[4 * 0xD8]{};
@@ -3202,7 +3086,6 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<int64_t*>(item3 + 0x08) = 900LL;
         DetourSupplyHubProvDist(nullptr, hub, item3, hub_cache, arg5);
 
-        // Verify motor updated to 5 and all 3 provinces received doubled scores
         const auto* const mdata2 = *reinterpret_cast<const PairMotor8* const*>(hub + 0x60);
         const auto* const sc0 = reinterpret_cast<const SupplyScoreItem16*>(sp_dense + 0 * 0xD8 + 0x50);
         const auto* const sc1 = reinterpret_cast<const SupplyScoreItem16*>(sp_dense + 1 * 0xD8 + 0x50);
@@ -3215,9 +3098,6 @@ bool RunSupplyPwchUnitTests() {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Test B5: Capacity-Retaining ResetSparseData + Reuse + Shrink Trim + Dtor
-    // -------------------------------------------------------------------------
     {
         g_mock_small_frees = 0;
         const int32_t frees_start = mock_alloc.free_count;
@@ -3243,7 +3123,6 @@ bool RunSupplyPwchUnitTests() {
         void* p18_2 = MockAllocator::DoAlloc(&mock_alloc, 64u, 8u);
         void* p30_1 = MockSmallAlloc(nullptr, 256u, 8u); // spilled > 8!
 
-        // Init slot 0 (prov 2), slot 1 (prov 5), slot 2 (prov 7)
         void* p18_arr[3] = { p18_0, p18_1, p18_2 };
         uint16_t prov_arr[3] = { 2u, 5u, 7u };
         for (int s = 0; s < 3; ++s) {
@@ -3264,7 +3143,6 @@ bool RunSupplyPwchUnitTests() {
         imap[5] = 1;
         imap[7] = 2;
 
-        // Verify unhooked gate: must reject unless BOTH sparse_lookup and range_dtor hooks are active
         g_sparse_lookup_hooked          = false;
         g_supply_prov_range_dtor_hooked = true;
         if (TryFastRetainResetSparseData(sparse)) {
@@ -3279,7 +3157,6 @@ bool RunSupplyPwchUnitTests() {
         }
         g_supply_prov_range_dtor_hooked = true;
 
-        // Reset #1: retains p18_0, p18_1, p18_2, and spilled p30_1 with ZERO frees!
         if (!TryFastRetainResetSparseData(sparse)) {
             restore_globals();
             return false;
@@ -3295,7 +3172,6 @@ bool RunSupplyPwchUnitTests() {
         // Session reset MUST NOT orphan live retained tracking!
         OnSupplyPwchSessionReset();
 
-        // Reuse slot 0 for prov 9 -> preserves p18_0 across session reset!
         if (!TryFastInitRetainedSparseSlot(sparse, 0, 9)) {
             restore_globals();
             return false;
@@ -3311,7 +3187,6 @@ bool RunSupplyPwchUnitTests() {
         imap[9] = 0;
         *reinterpret_cast<int32_t*>(sparse + 0x24) = 1;
 
-        // Partial tail range-dtor with begin_idx=2 (> 0), end_idx=2:
         // MUST expand 2 -> 3 to free slot 2 while keeping [0..2) tracked!
         const int32_t part_end = ExpandSparseRangeDtorEnd(
             reinterpret_cast<uint8_t**>(sparse + 0x18), 2, 2);
@@ -3349,7 +3224,6 @@ bool RunSupplyPwchUnitTests() {
             restore_globals();
             return false;
         }
-        // Slot must now be released (subsequent call returns end_idx=0 unchanged)
         if (ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0) != 0) {
             restore_globals();
             return false;

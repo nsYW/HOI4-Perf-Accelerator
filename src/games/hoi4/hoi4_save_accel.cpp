@@ -518,7 +518,6 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     void* p_enumerate    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerate",   "?PHYSFS_enumerate@@");
     void* p_enum_files   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerateFiles", "?PHYSFS_enumerateFiles@@");
 
-    // Require all core write + lifecycle exports so spool handles can never leak into unhooked PhysFS calls.
     if (!p_open_write || !p_write_bytes || !p_write || !p_flush ||
         !p_tell || !p_seek || !p_file_len || !p_close || !p_get_wdir) {
         return false;
@@ -559,7 +558,6 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
 
     g_get_write_dir = reinterpret_cast<FnPhysfsGetWriteDir>(p_get_wdir);
 
-    // Coherency barrier hooks on PhysFS read/delete/stat/enum + Win32 MoveFileExW/DeleteFileW.
     if (p_open_read && InstallExportHook("PHYSFS_openRead(SaveBarrier)", p_open_read, reinterpret_cast<void*>(&DetourPhysfsOpenRead), &orig)) {
         g_orig_open_read = reinterpret_cast<FnPhysfsOpenRead>(orig); ++hooks;
     }

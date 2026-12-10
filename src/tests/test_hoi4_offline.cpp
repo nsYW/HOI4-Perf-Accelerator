@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
     if (!RunFrameGovernorPureTest()) return 1;
     if (!RunStartupAccelUnitTest()) return 1;
     if (!hoi4_sim::RunSimAccelUnitTests()) {
-        printf("[FAIL] Wave 1 SimAccel unit tests failed!\n");
+        printf("[FAIL] SimAccel unit tests failed!\n");
         return 1;
     }
     if (!hoi4_accel::RunSupplyPwchUnitTests()) {
@@ -206,13 +206,11 @@ int main(int argc, char** argv) {
     }
     printf("[INFO] Mapped %s (SizeOfImage=0x%zX)\n", exe_path, img.size());
 
-    // Prepare temporary cache dir for cold -> warm disk cache round-trip test
     wchar_t tmp_dir[MAX_PATH]{};
     GetTempPathW(MAX_PATH, tmp_dir);
     wcscat_s(tmp_dir, L"hoi4_perf_test_cache\\");
     CreateDirectoryW(tmp_dir, nullptr);
 
-    // Clean any stale cache file in tmp_dir
     WIN32_FIND_DATAW fd{};
     wchar_t pat[MAX_PATH]{};
     _snwprintf_s(pat, _TRUNCATE, L"%s*", tmp_dir);
@@ -226,7 +224,6 @@ int main(int argc, char** argv) {
         FindClose(hFind);
     }
 
-    // 1. Cold 0-RVA semantic resolution
     hoi4_sigs::ResolvedSigs cold{};
     if (!hoi4_sigs::ResolveHoi4Sigs(reinterpret_cast<uintptr_t>(img.data()), false, tmp_dir, cold)) {
         printf("[FAIL] Cold 0-RVA resolution failed!\n");
@@ -934,9 +931,6 @@ int main(int argc, char** argv) {
         check_near("find_hash_str", cold.near_find_hash_str[i]);
     }
 
-    // Late-Game 0-RVA: Effect Script Engine, Array/Variable Fast-Path, Dynamic @TAG/@STATE Prefix,
-    // COrder Lock-Free Root/Parent + SSE2 FindOwner, SSE2 AccumulateSubUnitStats, Land A* ERMS,
-    // Equipment Pools & CGui Null-Crash Shield
     check_nz("rva_effect_execute", cold.rva_effect_execute);
     check_nz("rva_effect_check_scope", cold.rva_effect_check_scope);
     check_nz("rva_effect_log_slot", cold.rva_effect_log_slot);
@@ -969,7 +963,6 @@ int main(int argc, char** argv) {
     check_near("order_find_owner", cold.near_order_find_owner);
     check_near("accum_subunit_stats", cold.near_accum_subunit_stats);
 
-    // TechSharing, Monthly Railway A*, and 4-site Per-Country LPT Dual-End P/E ParallelFor
     check_nz("rva_tshare_v16", cold.rva_tshare_v16);
     check_nz("rva_railway_astar", cold.rva_railway_astar);
     check_nz("rva_parfor_ai_update", cold.rva_parfor_ai_update);
@@ -1006,7 +999,6 @@ int main(int argc, char** argv) {
     check_near("parfor_sup_ctry", cold.near_parfor_sup_ctry);
     check_near("lambda_sup_ctry", cold.near_lambda_sup_ctry);
 
-    // Event/collapse theatre bundle, CArea rebuild, and diplomacy target collection
     check_nz("rva_theatre_begin_bundle", cold.rva_theatre_begin_bundle);
     check_nz("rva_theatre_end_bundle", cold.rva_theatre_end_bundle);
     check_nz("rva_theatre_batch_refcount", cold.rva_theatre_batch_refcount);
@@ -1039,7 +1031,6 @@ int main(int argc, char** argv) {
     check_near("diplo_has_access_to", cold.near_diplo_has_access_to);
     check_near("diplo_has_wargoal_action", cold.near_diplo_has_wargoal_action);
 
-    // ScriptedGUI, P-WCH v2.0 threadpool/LPT, Supply Witness/S-FOLD, K-SWI/Layer-2 JIT, J-ZMC & ScriptVar
     check_nz("rva_scripted_win_mgr_upd", cold.rva_scripted_win_mgr_upd);
     check_nz("rva_localq_try_pop", cold.rva_localq_try_pop);
     check_nz("rva_globalq_try_pop", cold.rva_globalq_try_pop);
@@ -1129,7 +1120,6 @@ int main(int argc, char** argv) {
     check_near("mod_clear", cold.near_mod_clear);
     check_near("mod_dtor", cold.near_mod_dtor);
 
-    // Additional skewed ParallelFor LPT sites (Sites 11..15)
     check_nz("rva_parfor_ai_update_v3", cold.rva_parfor_ai_update_v3);
     check_nz("rva_lambda_ai_update_v3", cold.rva_lambda_ai_update_v3);
     check_nz("rva_parfor_sup_consumer", cold.rva_parfor_sup_consumer);
@@ -1151,7 +1141,6 @@ int main(int argc, char** argv) {
     check_near("parfor_sup_ctry2", cold.near_parfor_sup_ctry2);
     check_near("lambda_sup_ctry2", cold.near_lambda_sup_ctry2);
 
-    // Module E: AI straggler, serial Army/Navy & composition hooks
     check_nz("rva_ai_role_template_score", cold.rva_ai_role_template_score);
     check_nz("rva_scripted_diplo_v34", cold.rva_scripted_diplo_v34);
     check_nz("rva_scripted_diplo_v39", cold.rva_scripted_diplo_v39);
@@ -1179,7 +1168,6 @@ int main(int argc, char** argv) {
     check_near("tf_check_comp", cold.near_tf_check_comp);
     check_near("tf_get_mod_value", cold.near_tf_get_mod_value);
 
-    // Module F: Render2dTree, EntityQuadTree, Decision UI & Overlay Gather hooks
     check_nz("rva_render_2d_tree", cold.rva_render_2d_tree);
     check_nz("rva_gui_global_ptr", cold.rva_gui_global_ptr);
     check_nz("rva_ptr_arr_push_back", cold.rva_ptr_arr_push_back);
@@ -1219,11 +1207,10 @@ int main(int argc, char** argv) {
     check_near("meta_eff_tt", cold.near_meta_eff_tt);
 
     if (failures > 0) {
-        printf("[FAIL] %d Wave 0-7 semantic checks failed!\n", failures);
+        printf("[FAIL] %d core semantic checks failed!\n", failures);
         return 4;
     }
 
-    // 2. Warm disk-cache round-trip check
     hoi4_sigs::ResolvedSigs warm{};
     if (!hoi4_sigs::ResolveHoi4Sigs(reinterpret_cast<uintptr_t>(img.data()), false, tmp_dir, warm)) {
         printf("[FAIL] Warm cache resolution failed!\n");
@@ -1719,7 +1706,6 @@ int main(int argc, char** argv) {
         printf("[FAIL] Warm cache mismatch! from_disk_cache=%d\n", warm.from_disk_cache ? 1 : 0);
         return 6;
     }
-    // Offline unit test for PhysfsVfsCache::TryNegativeOpenW + ancestor pruning + allow_readonly_dds
     {
         wchar_t tmp_base[MAX_PATH]{};
         GetTempPathW(MAX_PATH, tmp_base);
@@ -1744,18 +1730,15 @@ int main(int argc, char** argv) {
         vfs.Configure(pol);
 
         uint32_t err = 0;
-        // 1. Existing file must NOT be short-circuited (populates dlc01 dir cache!)
         if (vfs.TryNegativeOpenW(real_file.c_str(), err)) {
             printf("[FAIL] TryNegativeOpenW false-positived on existing file\n");
             return 7;
         }
-        // 2. Missing file in existing dir -> NegHit (ERROR_FILE_NOT_FOUND)
         std::wstring miss_file = dlc_dir + L"missing.txt";
         if (!vfs.TryNegativeOpenW(miss_file.c_str(), err) || err != ERROR_FILE_NOT_FOUND) {
             printf("[FAIL] TryNegativeOpenW missed absent file (err=%u)\n", err);
             return 7;
         }
-        // 3. Deep missing subtree under cached dlc01 -> ancestor pruning (ERROR_PATH_NOT_FOUND, 0 new dir scans!)
         const uint32_t dirs_before = vfs.CachedDirCount();
         std::wstring deep_dds = dlc_dir + L"gfx\\interface\\ideas\\nope.dds";
         if (!vfs.TryNegativeOpenW(deep_dds.c_str(), err) || err != ERROR_PATH_NOT_FOUND ||
@@ -1770,7 +1753,6 @@ int main(int argc, char** argv) {
             printf("[FAIL] TryNegativeOpenW failed to bypass flagfiles_0.dds\n");
             return 7;
         }
-        // 4b. FindFirstFileW negative dir enumeration filter (absent dir\* -> ERROR_PATH_NOT_FOUND)
         std::wstring missing_dir_pat = dlc_dir + L"events\\*";
         if (!vfs.TryNegativeDirEnumW(missing_dir_pat.c_str(), err) || err != ERROR_PATH_NOT_FOUND) {
             printf("[FAIL] TryNegativeDirEnumW missed absent dir pattern (err=%u)\n", err);
@@ -1781,7 +1763,6 @@ int main(int argc, char** argv) {
             printf("[FAIL] TryNegativeDirEnumW false-positived on existing dir\n");
             return 7;
         }
-        // 5. ReclaimAfterStartup disables all filtering
         vfs.ReclaimAfterStartup();
         if (vfs.TryNegativeOpenW(miss_file.c_str(), err)) {
             printf("[FAIL] TryNegativeOpenW stayed active after ReclaimAfterStartup\n");
@@ -1796,7 +1777,6 @@ int main(int argc, char** argv) {
                vfs.PeakCachedDirCount());
     }
 
-    // Offline unit test for SaveAccel path classifier (strict allowlist for local .hoi4 saves)
     {
         if (!hoi4_save::IsLocalHoi4SavePath("save games/autosave.hoi4") ||
             !hoi4_save::IsLocalHoi4SavePath("/save games/Ironman_Germany.hoi4.tmp") ||
@@ -1811,7 +1791,6 @@ int main(int argc, char** argv) {
         printf("[PASS] SaveAccel path classifier verified (strict local save games/*.hoi4/.tmp allowlist)\n");
     }
 
-    // Offline unit test for hoi4_mp::TransferWindowController (AIMD + Backpressure + Stall Retransmit + Cleanup)
     {
         hoi4_mp::TransferWindowController ctrl;
         hoi4_mp::MpAccelConfig mcfg{};
@@ -1826,7 +1805,6 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer OnStart mismatch\n");
             return 9;
         }
-        // 4 ACKs should trigger AIMD +1 (32 -> 33)
         bool done = false;
         uint32_t w = 32u;
         for (int i = 1; i <= 4; ++i) {
@@ -1837,14 +1815,12 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer AIMD expected 33, got %u\n", w);
             return 9;
         }
-        // 2 consecutive backpressure events halve window (33 -> 16)
         ctrl.OnBackpressure(k1, 2.0);
         w = ctrl.OnBackpressure(k1, 2.1);
         if (w != 16u) {
             printf("[FAIL] MpTransfer backpressure halve expected 16, got %u\n", w);
             return 9;
         }
-        // Stall before timeout -> 0; stall after 10s -> re-queue budget = 8 (16/2)
         if (ctrl.CheckStallRetransmit(k1, 0, 10, 4, 200, 10.0) != 0u) {
             printf("[FAIL] MpTransfer triggered stall retransmit early\n");
             return 9;
@@ -1859,7 +1835,6 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer max_retransmit_rounds cap failed\n");
             return 9;
         }
-        // Completion clears active slot
         ctrl.OnAckProgress(k1, 200, 200, 36.0, done);
         if (!done || ctrl.ActiveCount() != 0u) {
             printf("[FAIL] MpTransfer completion cleanup failed\n");
@@ -1876,7 +1851,7 @@ int main(int argc, char** argv) {
            cold.rva_mp_transfer_dtor, cold.near_mp_transfer_dtor,
            cold.rva_mp_steam_send_pkt, cold.near_mp_steam_send_pkt,
            cold.rva_mp_op_new, cold.rva_mp_send_chunk_ctor, cold.rva_mp_post_command);
-    printf("[INFO] Wave 27+28 + Startup 0-RVA: del2d=0x%08X(%u) unreg=0x%08X rem_ptr=0x%08X(%u) rel2=0x%08X(%u) edge=0x%08X(%u) find12=0x%08X(%u) 2dtree=0x%08X(%u) shd_lk=0x%08X(%u) tex_neg=0x%08X(%u,dtor=0x%08X) | struct_audit=%u/6\n",
+    printf("[INFO] Main-Thread + Startup 0-RVA: del2d=0x%08X(%u) unreg=0x%08X rem_ptr=0x%08X(%u) rel2=0x%08X(%u) edge=0x%08X(%u) find12=0x%08X(%u) 2dtree=0x%08X(%u) shd_lk=0x%08X(%u) tex_neg=0x%08X(%u,dtor=0x%08X) | struct_audit=%u/6\n",
            cold.rva_delete_2d_object, cold.near_delete_2d_object, cold.rva_unregister_2d_obj,
            cold.rva_remove_ptr_arr, cold.near_remove_ptr_arr,
            cold.rva_any_ctry_rel_state2, cold.near_any_ctry_rel_state2,

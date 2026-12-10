@@ -76,7 +76,6 @@ bool CanEnterTheatreBundle() noexcept {
     const int32_t cur2 = *g_theatre_refcount2;
     if (cur1 < 0 || cur1 > 4096 || cur2 < 0 || cur2 > 4096) return false;
 
-    // Both bundle states carry a _Locked flag byte at +5 bytes past the int32 refcount.
     const uint8_t locked1 = *(reinterpret_cast<const uint8_t*>(g_theatre_refcount) + 5u);
     const uint8_t locked2 = *(reinterpret_cast<const uint8_t*>(g_theatre_refcount2) + 5u);
     if (locked1 != 0u || locked2 != 0u) return false;
@@ -428,7 +427,6 @@ bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx) {
     g_hooks_installed = 0u;
     g_bundles_entered.store(0u, std::memory_order_relaxed);
 
-    // 1. Native CTheatreManager::BeginBundle / EndBundle around scripted events & state transfers
     if (s.rva_theatre_begin_bundle && s.rva_theatre_end_bundle &&
         s.rva_theatre_batch_refcount && s.rva_theatre_batch_refcount2) {
         g_fn_begin_bundle   = reinterpret_cast<FnVoid>(host_base + s.rva_theatre_begin_bundle);
@@ -446,7 +444,6 @@ bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx) {
                        reinterpret_cast<void**>(&g_orig_select_event_option));
     }
 
-    // 2. CArea rebuild hot-path accelerators
     if (s.rva_carea_add_province && s.near_carea_add_province >= 5 &&
         s.rva_carea_prov_register && s.rva_carea_arr_push &&
         s.rva_carea_dirty_guard && s.rva_carea_dirty_flag) {
@@ -473,7 +470,6 @@ bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx) {
                        reinterpret_cast<void**>(&g_orig_common_pair16));
     }
 
-    // 3. Diplomacy target collection & war-declare hot-path accelerators
     if (s.rva_diplo_has_special_rel && s.near_diplo_has_special_rel >= 5 &&
         g_gamestate_slot && g_off_gs_tag_to_idx && g_fn_tag_get_country) {
         InstallOneHook(host_base, "HOI4_DiploHasSpecialRel",
@@ -514,7 +510,6 @@ CollapseAccelStats GetCollapseAccelStats() noexcept {
 }
 
 bool RunCollapseAccelUnitTests() {
-    // 1. FindPtrSse2 exact parity across odd/even sizes, duplicates, and misses
     const void* ptrs[9] = {
         reinterpret_cast<const void*>(0x1001ull),
         reinterpret_cast<const void*>(0x2002ull),
@@ -533,7 +528,6 @@ bool RunCollapseAccelUnitTests() {
     if (eng::algo::FindPtrSse2(ptrs, 0, reinterpret_cast<const void*>(0x1001ull)) != -1) return false;
     if (eng::algo::FindPtrSse2(nullptr, 4, reinterpret_cast<const void*>(0x1001ull)) != -1) return false;
 
-    // 2. PairKeyIndex uninitialized safety, first-match preservation, saturation & O(1) reset
     eng::algo::PairKeyIndex idx;
     if (idx.Find(1u, 2u) != -1) return false;
     if (idx.InsertFirst(1u, 2u, 0)) return false;
@@ -556,7 +550,6 @@ bool RunCollapseAccelUnitTests() {
     if (small_idx.InsertFirst(99999u, 0u, 999)) return false;
     if (small_idx.Find(99999u, 0u) != -1) return false;
 
-    // 3. HasCommonPair16Sse2 small (SSE2 path) & large (PairKeyIndex path)
     struct Pair16 { uint64_t a, b; };
     std::vector<Pair16> pa(32), pb(32);
     for (uint64_t i = 0; i < 32; ++i) {
@@ -571,7 +564,6 @@ bool RunCollapseAccelUnitTests() {
     pb[27] = pa[19];
     if (!eng::algo::HasCommonPair16Sse2(pa.data(), 32, pb.data(), 32)) return false;
 
-    // 4. ContainsSortedComposite12Branchless exact match vs scalar
     struct Entry12 { int32_t primary; uint32_t tag; int32_t val; };
     static const int32_t kMap[8] = { 0, 50, 10, 40, 20, 30, 60, 5 };
     auto map_fn = [](uint32_t t) noexcept -> int32_t { return t < 8u ? kMap[t] : 0; };
@@ -590,7 +582,6 @@ bool RunCollapseAccelUnitTests() {
     if (eng::algo::ContainsSortedComposite12Branchless(tbl, 5, 10, kMap[6], map_fn)) return false;
     if (eng::algo::ContainsSortedComposite12Branchless(tbl, 0, 9,  kMap[7], map_fn)) return false;
 
-    // 5. NativeScopeGuard RAII nesting parity
     static int s_depth = 0;
     static int s_flushes = 0;
     s_depth = 0;

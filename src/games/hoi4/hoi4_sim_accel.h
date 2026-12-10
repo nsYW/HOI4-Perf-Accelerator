@@ -104,15 +104,12 @@ struct SimAccelStats {
 
 bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg);
 
-// Refreshes the L1 CModifierDefinition flag shadow if g_ModDefDB or active DLC mask changed.
 void RefreshModifierShadowIfNeeded() noexcept;
 
-// Polls CGameState* via SessionLifecycleBus to invalidate read-only caches on campaign reload.
 void PollGameWorldLifecycle(void* game_state) noexcept;
 
 SimAccelStats GetSimAccelStats();
 
-// Offline unit tests (100% bit-exact parity verification)
 bool RunSimAccelUnitTests();
 
 } // namespace hoi4_sim

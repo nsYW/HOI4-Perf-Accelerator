@@ -6,12 +6,11 @@
 
 #include "hoi4_kswi_jit.h"
 #include "hoi4_sigs.h"
-#include "compat_shield.h"
+#include "flag_container_index.h"
 #include "hook_util.h"
-#include "kswi_bitset.h"
 #include "sig_engine.h"
-#include "virtual_arena.h"
 #include "x64_len_dec.h"
+#include "x64_trigger_asm.h"
 
 #include <atomic>
 #include <cstddef>
@@ -22,10 +21,6 @@
 namespace hoi4_accel {
 
 namespace {
-
-// ============================================================================
-// Common Helpers, Function Signatures & Shared Runtime State
-// ============================================================================
 
 using FnBoolTrigEval      = uint8_t(__fastcall*)(void* self, void* scope);
 using FnTrigOpt           = uint8_t(__fastcall*)(void* self);
@@ -38,11 +33,6 @@ using FnOnActionsFire     = void(__fastcall*)(void* mgr, void* on_action, void* 
 using FnForEachScopeExec  = void(__fastcall*)(void* self, void* scope);
 using FnUpdateCountryTrade = void(__fastcall*)(void* country);
 
-using FnRtlAddGrowableFunctionTable    = DWORD(NTAPI*)(PVOID*, PRUNTIME_FUNCTION, DWORD, DWORD, ULONG_PTR, ULONG_PTR);
-using FnRtlGrowFunctionTable           = VOID(NTAPI*)(PVOID, DWORD);
-using FnRtlDeleteGrowableFunctionTable = VOID(NTAPI*)(PVOID);
-
-// Host PE bounds & resolved game globals
 uintptr_t             g_host_lo              = 0u;
 uintptr_t             g_host_hi              = 0u;
 const uint8_t* const* g_gamestate_slot       = nullptr;
@@ -60,7 +50,6 @@ uint32_t g_off_ctech_entries_ptr = 0x88u;
 uint32_t g_off_ctech_entries_cnt = 0x94u;
 uint32_t g_off_entry_status      = 0x170u;
 
-// Resolved trigger vtable entry points for Layer-2 JIT matching
 uintptr_t g_addr_trigger_is_valid   = 0u;
 uintptr_t g_addr_trig_ret_false     = 0u;
 uintptr_t g_addr_trig_req_zero      = 0u;
@@ -81,7 +70,6 @@ uintptr_t g_addr_has_idea_eval      = 0u;
 uintptr_t g_add_offsite_bldg_vtbl = 0u;
 uintptr_t g_add_offsite_bldg_v13  = 0u;
 
-// Original hooked function trampolines
 FnFlagFind           g_orig_flag_find            = nullptr;
 FnFlagAdd            g_orig_flag_add             = nullptr;
 FnFlagRem            g_orig_flag_rem             = nullptr;
@@ -296,371 +284,16 @@ void ResolveAddOffsiteBuildingEffectRtti(uintptr_t base) noexcept {
     }
 }
 
-// ============================================================================
-// C1. Layer-2 W^X Bool-Trigger JIT (65,536-slot 4-Way + Flattening + 8 Leaves)
-// ============================================================================
+//     W^X dual-mapped slab pool & CompactX64Asm provided by clausewitz_kit.
 
-bool NeedsJccErratumPad() noexcept {
-    static std::atomic<int> s_needs{-1};
-    const int cached = s_needs.load(std::memory_order_acquire);
-    if (cached >= 0) return cached != 0;
-    int regs[4]{};
-    __cpuidex(regs, 0, 0);
-    char vendor[13]{};
-    std::memcpy(vendor + 0, &regs[1], 4);
-    std::memcpy(vendor + 4, &regs[3], 4);
-    std::memcpy(vendor + 8, &regs[2], 4);
-    bool needs = false;
-    if (std::strcmp(vendor, "GenuineIntel") == 0 && regs[0] >= 1) {
-        __cpuidex(regs, 1, 0);
-        const uint32_t eax = static_cast<uint32_t>(regs[0]);
-        const uint32_t fam = (eax >> 8) & 0xFu;
-        const uint32_t mod = ((eax >> 4) & 0xFu) | (((eax >> 16) & 0xFu) << 4);
-        if (fam == 6u && (mod == 0x4Eu || mod == 0x55u || mod == 0x5Eu || mod == 0x8Eu ||
-                          mod == 0x9Eu || mod == 0xA5u || mod == 0xA6u)) {
-            needs = true;
-        }
-    }
-    s_needs.store(needs ? 1 : 0, std::memory_order_release);
-    return needs;
-}
-
-struct L2JitSlab {
-    eng::mem::WxDualMap mem{};
-    uint8_t*            rw_base = nullptr;
-    uint8_t*            rx_base = nullptr;
-    size_t              cap     = 0u;
-    size_t              used    = 0u;
-
-    PVOID               grow_tbl        = nullptr;
-    RUNTIME_FUNCTION*   rf_arr          = nullptr;
-    DWORD               rf_cnt          = 0u;
-    DWORD               rf_max          = 0u;
-    uint32_t            unwind_l2_rva   = 0u;
-    uint32_t            unwind_leaf_rva = 0u;
-};
-
-struct UnwindInfoL2 {
-    uint8_t  ver_flags;
-    uint8_t  prolog_sz;
-    uint8_t  code_cnt;
-    uint8_t  frame_reg;
-    uint16_t codes[4];
-};
-
-struct UnwindInfoLeaf {
-    uint8_t ver_flags;
-    uint8_t prolog_sz;
-    uint8_t code_cnt;
-    uint8_t frame_reg;
-};
-
-constexpr size_t kL2SlabBytes      = 4u * 1024u * 1024u;
-constexpr size_t kL2MaxSlabs       = 12u;
-constexpr DWORD  kL2MaxFuncsPerSlab = 16384u;
-
-FnRtlAddGrowableFunctionTable    g_l2_rtl_add_gft  = nullptr;
-FnRtlGrowFunctionTable           g_l2_rtl_grow_gft = nullptr;
-FnRtlDeleteGrowableFunctionTable g_l2_rtl_del_gft  = nullptr;
-bool                             g_l2_rtl_probed   = false;
-
-SRWLOCK                 g_l2_slab_lock = SRWLOCK_INIT;
-L2JitSlab*              g_l2_cur_slab  = nullptr;
-std::vector<L2JitSlab*> g_l2_all_slabs;
-
-void EnsureL2UnwindApisLocked() noexcept {
-    if (g_l2_rtl_probed) return;
-    g_l2_rtl_probed = true;
-    HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
-    if (hNt) {
-        g_l2_rtl_add_gft  = reinterpret_cast<FnRtlAddGrowableFunctionTable>(GetProcAddress(hNt, "RtlAddGrowableFunctionTable"));
-        g_l2_rtl_grow_gft = reinterpret_cast<FnRtlGrowFunctionTable>(GetProcAddress(hNt, "RtlGrowFunctionTable"));
-        g_l2_rtl_del_gft  = reinterpret_cast<FnRtlDeleteGrowableFunctionTable>(GetProcAddress(hNt, "RtlDeleteGrowableFunctionTable"));
-    }
-}
-
-inline uint16_t MakeUnwindCode(uint8_t prolog_off, uint8_t op, uint8_t info) noexcept {
-    return static_cast<uint16_t>(prolog_off) |
-           static_cast<uint16_t>((op & 0x0Fu) << 8) |
-           static_cast<uint16_t>((info & 0x0Fu) << 12);
-}
-
-L2JitSlab* CreateNewL2SlabLocked(size_t min_bytes) {
-    if (g_l2_all_slabs.size() >= kL2MaxSlabs) return nullptr;
-    const size_t sz = (min_bytes > kL2SlabBytes) ? ((min_bytes + 65535u) & ~size_t(65535u)) : kL2SlabBytes;
-    auto* slab = new L2JitSlab();
-
-    eng::mem::WxDualMap reg{};
-    // Strict W^X dual-mapping: PAGE_READWRITE + PAGE_EXECUTE_READ (zero RWX, zero VirtualProtect race!)
-    if (!eng::mem::AllocWxDualMap(sz, true, reg, true) || !reg.rx_base || !reg.rw_base || !reg.wx_dual) {
-        delete slab;
-        return nullptr;
-    }
-
-    slab->mem     = reg;
-    slab->rw_base = reg.rw_base;
-    slab->rx_base = reg.rx_base;
-    slab->cap     = reg.size;
-
-    // Matches L2 prologue: endbr64(4); push rbx(5); push rsi(6); push rdi(7); sub rsp, 0x20(11)
-    UnwindInfoL2 uil2{};
-    uil2.ver_flags = 1u;
-    uil2.prolog_sz = 11u;
-    uil2.code_cnt  = 4u;
-    uil2.frame_reg = 0u;
-    uil2.codes[0]  = MakeUnwindCode(11u, 2u, (0x20u / 8u) - 1u); // UWOP_ALLOC_SMALL 0x20
-    uil2.codes[1]  = MakeUnwindCode(7u,  0u, 7u);                // UWOP_PUSH_NONVOL RDI
-    uil2.codes[2]  = MakeUnwindCode(6u,  0u, 6u);                // UWOP_PUSH_NONVOL RSI
-    uil2.codes[3]  = MakeUnwindCode(5u,  0u, 3u);                // UWOP_PUSH_NONVOL RBX
-
-    UnwindInfoLeaf uileaf{};
-    uileaf.ver_flags = 1u;
-    uileaf.prolog_sz = 0u;
-    uileaf.code_cnt  = 0u;
-    uileaf.frame_reg = 0u;
-
-    slab->unwind_l2_rva = 0u;
-    std::memcpy(slab->rw_base + 0u, &uil2, sizeof(uil2));
-    slab->unwind_leaf_rva = 16u;
-    std::memcpy(slab->rw_base + 16u, &uileaf, sizeof(uileaf));
-    slab->used = 32u;
-
-    eng::compat::RegisterSelfCodeRange(reinterpret_cast<uintptr_t>(slab->rx_base), slab->cap);
-
-    EnsureL2UnwindApisLocked();
-    if (g_l2_rtl_add_gft) {
-        slab->rf_arr = new RUNTIME_FUNCTION[kL2MaxFuncsPerSlab]{};
-        slab->rf_max = kL2MaxFuncsPerSlab;
-        slab->rf_cnt = 0u;
-        const uintptr_t rx_u = reinterpret_cast<uintptr_t>(slab->rx_base);
-        if (g_l2_rtl_add_gft(&slab->grow_tbl, slab->rf_arr, 0u, slab->rf_max, rx_u, rx_u + slab->cap) != 0u) {
-            delete[] slab->rf_arr;
-            slab->rf_arr   = nullptr;
-            slab->grow_tbl = nullptr;
-        }
-    }
-
-    g_l2_all_slabs.push_back(slab);
-    return slab;
-}
+ckit::jit::DualMapWxCodeSlabPool g_l2_slab_pool;
 
 void* CommitL2JitCode(const uint8_t* code_bytes, size_t len, bool is_leaf) {
-    if (!code_bytes || len == 0u) return nullptr;
-    AcquireSRWLockExclusive(&g_l2_slab_lock);
-    size_t aligned = g_l2_cur_slab ? ((g_l2_cur_slab->used + 31u) & ~size_t(31u)) : 0u;
-    if (!g_l2_cur_slab || aligned + len > g_l2_cur_slab->cap ||
-        (g_l2_cur_slab->grow_tbl && g_l2_cur_slab->rf_cnt >= g_l2_cur_slab->rf_max)) {
-        g_l2_cur_slab = CreateNewL2SlabLocked(len + 128u);
-        if (!g_l2_cur_slab) {
-            ReleaseSRWLockExclusive(&g_l2_slab_lock);
-            return nullptr;
-        }
-        aligned = (g_l2_cur_slab->used + 31u) & ~size_t(31u);
-    }
-
-    uint8_t* const rw_dst = g_l2_cur_slab->rw_base + aligned;
-    uint8_t* const rx_dst = g_l2_cur_slab->rx_base + aligned;
-    std::memcpy(rw_dst, code_bytes, len);
-    g_l2_cur_slab->used = aligned + len;
-    FlushInstructionCache(GetCurrentProcess(), rx_dst, len);
-
-    if (g_l2_cur_slab->grow_tbl && g_l2_cur_slab->rf_arr && g_l2_cur_slab->rf_cnt < g_l2_cur_slab->rf_max) {
-        RUNTIME_FUNCTION& rf = g_l2_cur_slab->rf_arr[g_l2_cur_slab->rf_cnt++];
-        rf.BeginAddress = static_cast<DWORD>(aligned);
-        rf.EndAddress   = static_cast<DWORD>(aligned + len);
-        rf.UnwindData   = is_leaf ? g_l2_cur_slab->unwind_leaf_rva : g_l2_cur_slab->unwind_l2_rva;
-        if (g_l2_rtl_grow_gft) {
-            g_l2_rtl_grow_gft(g_l2_cur_slab->grow_tbl, g_l2_cur_slab->rf_cnt);
-        }
-    }
-
-    ReleaseSRWLockExclusive(&g_l2_slab_lock);
-    return rx_dst;
+    return g_l2_slab_pool.Commit(code_bytes, len, is_leaf);
 }
 
-// Compact x86-64 emitter with rel32 labels, cold block out-of-line stubs, and JCC erratum mitigation.
-struct L2Asm {
-    static constexpr uint8_t RAX = 0u;
-    static constexpr uint8_t RCX = 1u;
-    static constexpr uint8_t RDX = 2u;
-    static constexpr uint8_t RBX = 3u;
-    static constexpr uint8_t RSI = 6u;
-    static constexpr uint8_t RDI = 7u;
-    static constexpr uint8_t R8  = 8u;
+using L2Asm = ckit::jit::CompactX64Asm;
 
-    static constexpr uint8_t CC_E  = 0x84u; // jz / je
-    static constexpr uint8_t CC_NE = 0x85u; // jnz / jne
-    static constexpr uint8_t CC_AE = 0x83u; // jae / jnb (unsigned >=)
-    static constexpr uint8_t CC_LE = 0x8Eu; // jle (signed <=)
-    static constexpr uint8_t CC_G  = 0x8Fu; // jg  (signed >)
-
-    struct Fixup {
-        size_t   disp32_off;
-        uint32_t label_id;
-    };
-
-    std::vector<uint8_t> code;
-    std::vector<size_t>  labels;
-    std::vector<Fixup>   fixups;
-    bool                 pad_jcc_erratum = NeedsJccErratumPad();
-    bool                 failed          = false;
-
-    static constexpr size_t kUnbound = ~size_t(0u);
-
-    uint32_t NewLabel() {
-        const uint32_t id = static_cast<uint32_t>(labels.size());
-        labels.push_back(kUnbound);
-        return id;
-    }
-
-    void Bind(uint32_t lbl) {
-        if (lbl < labels.size()) {
-            labels[lbl] = code.size();
-        }
-    }
-
-    void B(uint8_t b0) { code.push_back(b0); }
-    void B(uint8_t b0, uint8_t b1) { code.push_back(b0); code.push_back(b1); }
-    void B(uint8_t b0, uint8_t b1, uint8_t b2) { code.push_back(b0); code.push_back(b1); code.push_back(b2); }
-    void B(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
-        code.push_back(b0); code.push_back(b1); code.push_back(b2); code.push_back(b3);
-    }
-    void B(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4) {
-        code.push_back(b0); code.push_back(b1); code.push_back(b2); code.push_back(b3); code.push_back(b4);
-    }
-
-    void I32(int32_t v) {
-        const uint32_t u = static_cast<uint32_t>(v);
-        B(static_cast<uint8_t>(u & 0xFFu),
-          static_cast<uint8_t>((u >> 8) & 0xFFu),
-          static_cast<uint8_t>((u >> 16) & 0xFFu),
-          static_cast<uint8_t>((u >> 24) & 0xFFu));
-    }
-
-    void U64(uint64_t u) {
-        I32(static_cast<int32_t>(u & 0xFFFFFFFFu));
-        I32(static_cast<int32_t>(u >> 32));
-    }
-
-    void GuardJccBoundary(size_t insn_len) {
-        if (!pad_jcc_erratum) return;
-        const size_t pos = code.size();
-        const size_t end = pos + insn_len;
-        if ((end & 31u) == 0u || ((pos >> 5) != ((end - 1u) >> 5))) {
-            size_t pad = 32u - (pos & 31u);
-            while (pad > 0u) {
-                B(0x90u);
-                --pad;
-            }
-        }
-    }
-
-    void EmitJmp(uint32_t lbl) {
-        GuardJccBoundary(5u);
-        B(0xE9u);
-        fixups.push_back({code.size(), lbl});
-        I32(0);
-    }
-
-    void EmitJcc(uint8_t cc2, uint32_t lbl) {
-        GuardJccBoundary(6u);
-        B(0x0Fu, cc2);
-        fixups.push_back({code.size(), lbl});
-        I32(0);
-    }
-
-    bool ResolveFixups() {
-        if (failed) return false;
-        for (const Fixup& fx : fixups) {
-            if (fx.label_id >= labels.size() || labels[fx.label_id] == kUnbound) {
-                failed = true;
-                return false;
-            }
-            const intptr_t rel = static_cast<intptr_t>(labels[fx.label_id]) -
-                                 static_cast<intptr_t>(fx.disp32_off + 4u);
-            if (rel < -2147483647LL || rel > 2147483647LL) {
-                failed = true;
-                return false;
-            }
-            const int32_t r32 = static_cast<int32_t>(rel);
-            std::memcpy(code.data() + fx.disp32_off, &r32, 4u);
-        }
-        return true;
-    }
-
-    // Emits REX (if needed) + op + ModRM + disp for base in {RAX,RCX,RDX,RBX,RSI,RDI,R8} (never RSP/RBP)
-    void EmitRmDisp(bool rex_w, uint8_t op, uint8_t reg_field, uint8_t base, int32_t disp) {
-        const uint8_t rex = static_cast<uint8_t>(
-            (rex_w ? 0x48u : 0x40u) | ((reg_field >> 3) << 2) | (base >> 3));
-        if (rex != 0x40u) B(rex);
-        B(op);
-        const uint8_t r3 = static_cast<uint8_t>((reg_field & 7u) << 3);
-        const uint8_t b3 = static_cast<uint8_t>(base & 7u);
-        if (disp == 0) {
-            B(static_cast<uint8_t>(0x00u | r3 | b3));
-        } else if (disp >= -128 && disp <= 127) {
-            B(static_cast<uint8_t>(0x40u | r3 | b3), static_cast<uint8_t>(static_cast<int8_t>(disp)));
-        } else {
-            B(static_cast<uint8_t>(0x80u | r3 | b3));
-            I32(disp);
-        }
-    }
-
-    void MovR64Imm64(uint8_t dst, uint64_t imm) {
-        const uint8_t rex = static_cast<uint8_t>(0x48u | (dst >> 3));
-        B(rex, static_cast<uint8_t>(0xB8u + (dst & 7u)));
-        U64(imm);
-    }
-
-    void MovR64Mem(uint8_t dst, uint8_t base, int32_t disp) {
-        EmitRmDisp(true, 0x8Bu, dst, base, disp);
-    }
-
-    void MovR32Mem(uint8_t dst, uint8_t base, int32_t disp) {
-        EmitRmDisp(false, 0x8Bu, dst, base, disp);
-    }
-
-    void CmpMem32Imm32(uint8_t base, int32_t disp, int32_t imm) {
-        if (imm >= -128 && imm <= 127) {
-            EmitRmDisp(false, 0x83u, 7u, base, disp);
-            B(static_cast<uint8_t>(static_cast<int8_t>(imm)));
-        } else {
-            EmitRmDisp(false, 0x81u, 7u, base, disp);
-            I32(imm);
-        }
-    }
-
-    void CmpMem64Zero(uint8_t base, int32_t disp) {
-        EmitRmDisp(true, 0x83u, 7u, base, disp);
-        B(0x00u);
-    }
-
-    void CmpMem8Imm8(uint8_t base, int32_t disp, uint8_t imm) {
-        EmitRmDisp(false, 0x80u, 7u, base, disp);
-        B(imm);
-    }
-
-    void EmitPrologue() {
-        B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // endbr64 (4)
-        B(0x53u);                      // push rbx (5)
-        B(0x56u);                      // push rsi (6)
-        B(0x57u);                      // push rdi (7)
-        B(0x48u, 0x83u, 0xECu, 0x20u); // sub rsp, 0x20 (11)
-        B(0x48u, 0x89u, 0xD3u);        // mov rbx, rdx (scope)
-        B(0x31u, 0xF6u);               // xor esi, esi (CCountry* = nullptr)
-        B(0x31u, 0xFFu);               // xor edi, edi (CGameState* = nullptr)
-    }
-
-    void EmitEpilogue() {
-        B(0x48u, 0x83u, 0xC4u, 0x20u); // add rsp, 0x20
-        B(0x5Fu);                      // pop rdi
-        B(0x5Eu);                      // pop rsi
-        B(0x5Bu);                      // pop rbx
-        B(0xC3u);                      // ret
-    }
-};
-
-// Inspects tiny vtable stub bytes to verify exact behavior without hardcoding extra RVAs.
 bool IsRetFalseStub(uintptr_t fn) noexcept {
     if (fn == 0u) return false;
     if (g_addr_trig_ret_false != 0u && fn == g_addr_trig_ret_false) return true;
@@ -698,7 +331,6 @@ bool HasStaticTagTargetLayout170(uintptr_t v23_fn) noexcept {
     return false;
 }
 
-// Resolves immutable static country tag ID at leaf + 0x170 during JIT compilation.
 // Does NOT bake tag_to_idx[tag] — country index resolution always happens at runtime.
 bool TryResolveStaticTagTarget(const uint8_t* leaf,
                                uintptr_t v23_fn,
@@ -747,7 +379,6 @@ struct L2CompileCtx {
         return lbl;
     }
 
-    // Pre-scan to see if any flattened leaf will use hoisted CCountry* in rsi / CGameState* in rdi.
     bool ScanNeedsCountry(const uint8_t* node, uint32_t depth, uint32_t& budget) const noexcept {
         if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000ULL || depth > kMaxDepth || budget == 0u) {
             return false;
@@ -811,7 +442,6 @@ struct L2CompileCtx {
         a.EmitJcc(L2Asm::CC_LE, cold_lbl);
     }
 
-    // Attempts to inline one of the 8 verified pure read-only leaf triggers.
     bool TryEmitInlinedLeaf(const uint8_t* leaf,
                             uintptr_t vt,
                             uintptr_t v3,
@@ -823,7 +453,6 @@ struct L2CompileCtx {
         }
         const uintptr_t leaf_u = reinterpret_cast<uintptr_t>(leaf);
 
-        // 1. CIsMajorTrigger (0x03FA290): country->+0x145A == *(uint8_t*)(leaf + 0x58)
         if (v22 == g_addr_is_major_eval) {
             const uint8_t expected = *reinterpret_cast<const uint8_t*>(leaf + 0x58);
             const uint32_t cold_lbl = AddColdV3(leaf_u, v3, true_lbl, false_lbl);
@@ -836,7 +465,6 @@ struct L2CompileCtx {
             return true;
         }
 
-        // 2. CHasTechTrigger (0x03F7720): tech = *(leaf+0x68), [tech+0x40]!=0, entry = [tm+0x88][id-1], [entry+0x170]==4
         if (v22 == g_addr_has_tech_eval) {
             const uint8_t* const tech = *reinterpret_cast<const uint8_t* const*>(leaf + 0x68);
             if (reinterpret_cast<uintptr_t>(tech) < 0x10000ULL) return false;
@@ -866,7 +494,6 @@ struct L2CompileCtx {
             return true;
         }
 
-        // 3. CHasGovernmentTrigger (0x03F4C20): static ideology = *(leaf+0x58) -> [pol+0xD0]->+0x18->+0x08 == [ideo+0x08]
         if (v22 == g_addr_has_gov_eval) {
             const uint8_t* const ideo = *reinterpret_cast<const uint8_t* const*>(leaf + 0x58);
             if (reinterpret_cast<uintptr_t>(ideo) < 0x10000ULL) return false;
@@ -891,7 +518,6 @@ struct L2CompileCtx {
             return true;
         }
 
-        // 4. CIsNeighborOfTrigger (0x03FA2C0): [country+0x107C]>target_idx && byte [[country+0x1070]+target_idx] != 0
         if (v22 == g_addr_is_neighbor_eval) {
             const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
             uint32_t target_tag = 0u;
@@ -914,7 +540,6 @@ struct L2CompileCtx {
             return true;
         }
 
-        // 5. CHasWarWithTrigger (0x03F82B0): rel=[[country+0xF88]+8][target_idx]; w=[rel+0x2E8]; w && [w+0x49]==0
         if (v22 == g_addr_has_war_with_eval) {
             const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
             uint32_t target_tag = 0u;
@@ -946,7 +571,6 @@ struct L2CompileCtx {
             return true;
         }
 
-        // 6. COriginalTagTrigger (0x03FB750): IsSameCountry(orig(src_country), orig(tgt_country))
         if (v22 == g_addr_orig_tag_eval) {
             const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
             uint32_t target_tag = 0u;
@@ -974,7 +598,6 @@ struct L2CompileCtx {
             a.MovR32Mem(L2Asm::RAX, L2Asm::RSI, 0x08);
             a.Bind(have_src_l);
 
-            // Fast equality check
             a.B(0x39u, 0xC8u); // cmp eax, ecx
             a.EmitJcc(L2Asm::CC_E, true_lbl);
             a.B(0x85u, 0xC0u); // test eax, eax
@@ -1002,7 +625,6 @@ struct L2CompileCtx {
             return true;
         }
 
-        // 7. CTagTrigger (0x03FCCB0): plain country scope (scope+0x60==0 && scope+0x50==0 && scope+0x08>0)
         if (v22 == g_addr_tag_eval) {
             const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
             uint32_t target_tag = 0u;
@@ -1034,7 +656,6 @@ struct L2CompileCtx {
             return true;
         }
 
-        // 8. Static CHasIdeaTrigger (0x03F4CD0): non-char static idea (byte[+0x198]==1, idea->+0x38!=0)
         if (v22 == g_addr_has_idea_eval && g_fn_idea_is_char_token != nullptr) {
             const uint8_t* const gs = *g_gamestate_slot;
             if (!gs) return false;
@@ -1083,7 +704,6 @@ struct L2CompileCtx {
         const uintptr_t v22 = *reinterpret_cast<const uintptr_t*>(vt + 0xB0u);
         if (!IsValidHostCodePtr(v3) || !IsValidHostCodePtr(v2)) return false;
 
-        // Check if this node is a flattenable boolean composite (AND / NOR / OR)
         bool is_bool = is_root_bool;
         uint8_t bmode = root_mode;
         if (!is_bool && depth < kMaxDepth && v3 == g_addr_trigger_is_valid && IsReqZeroStub(v14) &&
@@ -1207,7 +827,6 @@ struct L2CompileCtx {
             }
         }
 
-        // Try inlining one of the 8 verified pure read-only leaf triggers
         ++nodes_emitted;
         if (TryEmitInlinedLeaf(node, vt, v3, v22, true_lbl, false_lbl)) {
             return true;
@@ -1313,7 +932,6 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root, uint8_t mode, uint32_t&
     ctx.a.Bind(epi_lbl);
     ctx.a.EmitEpilogue();
 
-    // Emit out-of-line cold fallback stubs after the epilogue
     for (const ColdFallbackStub& st : ctx.cold_stubs) {
         ctx.a.Bind(st.entry_lbl);
         ctx.a.MovR64Imm64(L2Asm::RCX, st.child_ptr);
@@ -1451,119 +1069,14 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
     return EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
 }
 
-// ============================================================================
-// C2. K-SWI FlagContainerIndex on CFlagContainer::Find (0x00D21700)
-// ============================================================================
-
-struct FlagHashEntry {
-    uint32_t flag_id;
-    int32_t  index; // -1 = empty
-};
-
-struct FlagContainerSlot {
-    uintptr_t                  container_ptr = 0u;
-    const uint8_t*             data_ptr      = nullptr;
-    int32_t                    count         = 0;
-    uint64_t                   epoch         = 0u;
-    uint32_t                   mask          = 0u;
-    eng::algo::Bitset256       bloom{};
-    std::vector<FlagHashEntry> table;
-};
-
-struct FlagContainerTlsCache {
-    static constexpr uint32_t kNumSlots = 16u;
-    FlagContainerSlot slots[kNumSlots]{};
-    uint32_t          next_victim = 0u;
-    uint64_t          local_hits  = 0u;
-    uint64_t          local_misses = 0u;
-};
+using eng::algo::FlagHashEntry;
+using eng::algo::FlagContainerSlot;
+using FlagContainerTlsCache = eng::algo::FlagContainerTlsCache<16u>;
+using eng::algo::FlagLinearScan;
+using eng::algo::RebuildFlagSlot;
+using eng::algo::ProbeFlagSlot;
 
 thread_local FlagContainerTlsCache t_flag_cache{};
-
-__forceinline uint64_t MixFlagId64(uint32_t id) noexcept {
-    uint64_t x = static_cast<uint64_t>(id) * 0x9E3779B97F4A7C15ULL;
-    x ^= (x >> 30);
-    x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= (x >> 27);
-    return x;
-}
-
-__forceinline const uint8_t* FlagLinearScan(const uint8_t* data, int32_t count, uint32_t flag_id) noexcept {
-    const uint8_t* p = data + 0x08;
-    for (int32_t i = 0; i < count; ++i) {
-        if (*reinterpret_cast<const uint32_t*>(p) == flag_id) {
-            return data + static_cast<size_t>(i) * 0x30u;
-        }
-        p += 0x30u;
-    }
-    return nullptr;
-}
-
-void RebuildFlagSlot(FlagContainerSlot& slot,
-                     uintptr_t container_ptr,
-                     const uint8_t* data,
-                     int32_t count,
-                     uint64_t epoch) {
-    uint32_t cap = 64u;
-    const uint32_t min_cap = static_cast<uint32_t>(count) * 2u + 1u;
-    while (cap < min_cap && cap < 65536u) {
-        cap <<= 1u;
-    }
-    slot.table.assign(cap, FlagHashEntry{0u, -1});
-    slot.bloom.Clear();
-    slot.mask          = cap - 1u;
-    slot.container_ptr = container_ptr;
-    slot.data_ptr      = data;
-    slot.count         = count;
-    slot.epoch         = epoch;
-
-    const uint32_t mask = slot.mask;
-    FlagHashEntry* const tbl = slot.table.data();
-    const uint8_t* p = data + 0x08;
-    for (int32_t i = 0; i < count; ++i) {
-        const uint32_t fid = *reinterpret_cast<const uint32_t*>(p);
-        p += 0x30u;
-        const uint64_t h = MixFlagId64(fid);
-        slot.bloom.BloomInsert(h);
-        uint32_t pos = static_cast<uint32_t>(h) & mask;
-        while (tbl[pos].index >= 0) {
-            if (tbl[pos].flag_id == fid) {
-                goto next_flag; // Preserve first-match semantics on duplicate flag IDs
-            }
-            pos = (pos + 1u) & mask;
-        }
-        tbl[pos].flag_id = fid;
-        tbl[pos].index   = i;
-    next_flag:;
-    }
-}
-
-__forceinline const uint8_t* ProbeFlagSlot(const FlagContainerSlot& slot,
-                                           const uint8_t* data,
-                                           int32_t count,
-                                           uint32_t flag_id) noexcept {
-    const uint64_t h = MixFlagId64(flag_id);
-    if (!slot.bloom.BloomMayContain(h)) {
-        return nullptr;
-    }
-    const uint32_t mask = slot.mask;
-    const FlagHashEntry* const tbl = slot.table.data();
-    uint32_t pos = static_cast<uint32_t>(h) & mask;
-    while (tbl[pos].index >= 0) {
-        if (tbl[pos].flag_id == flag_id) {
-            const int32_t idx = tbl[pos].index;
-            if (idx >= 0 && idx < count) {
-                const uint8_t* const entry = data + static_cast<size_t>(idx) * 0x30u;
-                if (*reinterpret_cast<const uint32_t*>(entry + 0x08) == flag_id) {
-                    return entry;
-                }
-            }
-            return FlagLinearScan(data, count, flag_id);
-        }
-        pos = (pos + 1u) & mask;
-    }
-    return nullptr;
-}
 
 const uint8_t* __fastcall DetourFlagContainerFind(const uint8_t* container, uint32_t flag_id) noexcept {
     if (!container) return nullptr;
@@ -1625,10 +1138,6 @@ void __fastcall DetourFlagContainerRem(uint8_t* arr, int32_t idx) noexcept {
     g_flag_epoch.fetch_add(1u, std::memory_order_release);
 }
 
-// ============================================================================
-// C3. CHasIdeaTrigger::v[22] (0x003F4CD0) SSE2 Static-Idea Fast-Path
-// ============================================================================
-
 struct IdeaClassEntry {
     uintptr_t   trig_ptr    = 0u;
     const void* idea_db     = nullptr;
@@ -1682,7 +1191,6 @@ uint8_t __fastcall DetourHasIdeaTriggerEval(const uint8_t* self, void* scope) no
         } else {
             kind = 2u;
         }
-        // Only cache non-stack trigger instances
         if (!IsPointerOnCurrentStack(tp)) {
             slot.trig_ptr    = tp;
             slot.idea_db     = idea_db;
@@ -1714,10 +1222,6 @@ uint8_t __fastcall DetourHasIdeaTriggerEval(const uint8_t* self, void* scope) no
     const void* const* const arr = *reinterpret_cast<const void* const* const*>(politics + 0x50);
     return ScanPtrArraySse2U8(arr, count, idea_ptr);
 }
-
-// ============================================================================
-// C4. S-FOLD Offsite Building Trade Coalescer (UpdateCountryTrade 0x00F8B180)
-// ============================================================================
 
 struct TradeCoalesceTls {
     static constexpr uint32_t kCap = 64u;
@@ -1825,10 +1329,6 @@ void __fastcall DetourUpdateCountryTrade(void* country) {
 
 } // namespace
 
-// ============================================================================
-// Public API Implementations
-// ============================================================================
-
 void InstallKswiJitHooks(uintptr_t base,
                          const hoi4_sigs::ResolvedSigs& sigs,
                          uint32_t& hooks_installed,
@@ -1869,7 +1369,6 @@ void InstallKswiJitHooks(uintptr_t base,
 
     ResolveAddOffsiteBuildingEffectRtti(base);
 
-    // C2: K-SWI FlagContainer hooks (install mutators first so zero stale hits are ever possible)
     g_flag_mutators_hooked = false;
     if (sigs.rva_flag_container_find && sigs.rva_flag_container_add && sigs.rva_flag_container_rem) {
         const bool ok_add = InstallOneHook(base, "HOI4_FlagContainerAdd",
@@ -1892,7 +1391,6 @@ void InstallKswiJitHooks(uintptr_t base,
         }
     }
 
-    // C3: CHasIdeaTrigger::v[22] SSE2 static-idea fast-path
     if (sigs.rva_has_idea_trig_eval && sigs.rva_idea_is_char_token &&
         sigs.rva_tag_get_country && sigs.rva_gamestate_ptr) {
         InstallOneHook(base, "HOI4_HasIdeaTriggerEval",
@@ -1902,7 +1400,6 @@ void InstallKswiJitHooks(uintptr_t base,
                        hooks_installed, hooks_failed);
     }
 
-    // C4: S-FOLD Offsite Building Trade Coalescer
     g_trade_coalesce_active = false;
     if (sigs.rva_update_country_trade && (sigs.rva_on_actions_fire || sigs.rva_foreach_scope_eff_exec)) {
         const bool ok_trade = InstallOneHook(base, "HOI4_UpdateCountryTrade",
@@ -1930,7 +1427,6 @@ void InstallKswiJitHooks(uintptr_t base,
         }
     }
 
-    // C5: CMetaTrigger / CMetaEffect transient-AST scope guards (prevents ABA/UAF in pointer-keyed JIT/Idea/Formula caches)
     if (sigs.rva_meta_trig_eval && sigs.near_meta_trig_eval >= 5u) {
         InstallOneHook(base, "HOI4_MetaTriggerEval",
                        sigs.rva_meta_trig_eval, sigs.near_meta_trig_eval,
@@ -1969,14 +1465,12 @@ void InstallKswiJitHooks(uintptr_t base,
 }
 
 void OnKswiJitSessionReset() {
-    // Discard/flush any pending coalesced trades safely
     if (t_trade_coal.depth > 0u) {
         FlushDeferredCountryTradesImpl(&t_trade_coal);
     } else {
         t_trade_coal.count = 0u;
     }
 
-    // Bump global epochs to invalidate L2 JIT slots, Flag K-SWI TLS caches, and Idea TLS caches
     g_flag_epoch.fetch_add(1u, std::memory_order_release);
 
     AcquireSRWLockExclusive(&g_l2_table_lock);
@@ -2034,8 +1528,6 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         return orig_fn ? orig_fn(self, scope) : 0u;
     }
 
-    // Never read or populate pointer-keyed L2 JIT cache inside CMetaTrigger / CMetaEffect:
-    // transient heap-allocated child triggers are destroyed immediately after evaluation and
     // LIFO allocators (mimalloc) immediately recycle their addresses on the next while_loop step.
     if (t_meta_eval_depth != 0u) {
         g_stat_meta_scope_bypasses.fetch_add(1u, std::memory_order_relaxed);
@@ -2062,7 +1554,6 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
                        : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
     }
 
-    // Fall back to original whenever profiler or trigger debug logging is active
     if ((g_prof_enabled_slot && *g_prof_enabled_slot != 0u) ||
         (g_trig_log_slot && *g_trig_log_slot != 0u)) {
         return orig_fn ? orig_fn(self, scope)
@@ -2177,28 +1668,8 @@ void ShutdownKswiJit(bool process_terminating) noexcept {
     }
     ReleaseSRWLockExclusive(&g_l2_table_lock);
 
-    std::vector<L2JitSlab*> slabs;
-    AcquireSRWLockExclusive(&g_l2_slab_lock);
-    slabs.swap(g_l2_all_slabs);
-    g_l2_cur_slab = nullptr;
-    ReleaseSRWLockExclusive(&g_l2_slab_lock);
-
-    for (L2JitSlab* slab : slabs) {
-        if (!slab) continue;
-        if (slab->grow_tbl && g_l2_rtl_del_gft) {
-            g_l2_rtl_del_gft(slab->grow_tbl);
-            slab->grow_tbl = nullptr;
-        }
-        delete[] slab->rf_arr;
-        slab->rf_arr = nullptr;
-        eng::mem::FreeWxDualMap(slab->mem);
-        delete slab;
-    }
+    g_l2_slab_pool.ReleaseAll();
 }
-
-// ============================================================================
-// Offline Deterministic Unit Tests
-// ============================================================================
 
 namespace {
 
@@ -2238,7 +1709,6 @@ alignas(16) const uint8_t kMockV23AddRcx170[16] = {
 } // namespace
 
 bool RunKswiJitUnitTests() {
-    // 1. Test SSE2 pointer array scan (lengths 0..19, hits at every lane & misses)
     {
         void* arr[20]{};
         for (int i = 0; i < 20; ++i) {
@@ -2252,7 +1722,6 @@ bool RunKswiJitUnitTests() {
         }
     }
 
-    // 2. Test K-SWI FlagContainerFind (small <16 & large >=16, epoch invalidation, first-match)
     {
         struct alignas(8) MockFlagEntry { uint8_t raw[0x30]; };
         std::vector<MockFlagEntry> entries(32);
@@ -2278,7 +1747,6 @@ bool RunKswiJitUnitTests() {
             g_flag_mutators_hooked = prev_mut;
             return false;
         }
-        // Mutate + bump epoch and verify zero stale hits
         const uint32_t new_fid = 888u;
         std::memcpy(entries[25].raw + 0x08, &new_fid, 4u);
         BumpFlagContainerEpoch();
@@ -2290,7 +1758,6 @@ bool RunKswiJitUnitTests() {
         g_flag_mutators_hooked = prev_mut;
     }
 
-    // 3. Test S-FOLD Trade Coalescer strict offsite-effect scoping, FIFO order & deduplication
     {
         const auto prev_orig = g_orig_update_country_trade;
         const bool prev_act  = g_trade_coalesce_active;
@@ -2309,7 +1776,6 @@ bool RunKswiJitUnitTests() {
         bool scope_ok = (g_test_trade_order.size() == 1u && g_test_trade_order[0] == cD);
         g_test_trade_order.clear();
 
-        // Inside CAddOffsiteBuildingEffect scope: defer & deduplicate in FIFO order
         {
             ScopedOffsiteBuildingEffect offsite_scope(true);
             DetourUpdateCountryTrade(cA);
@@ -2319,7 +1785,6 @@ bool RunKswiJitUnitTests() {
             DetourUpdateCountryTrade(cB); // deduped
             scope_ok = scope_ok && g_test_trade_order.empty();
         }
-        // Non-offsite call while pending items exist: must flush pending FIFO first, then run cD
         DetourUpdateCountryTrade(cD);
         --t_trade_coal.depth;
         FlushDeferredCountryTrades();
@@ -2366,7 +1831,6 @@ bool RunKswiJitUnitTests() {
         g_host_lo = 0u;
         g_host_hi = 0u;
 
-        // Warm up past threshold and run JITted AND (mode=0): leaf0=0 short-circuits before leaf1!
         uint8_t and_res = 1u;
         for (int iter = 0; iter < 12; ++iter) {
             eval_cnt_0 = 0;
@@ -2379,7 +1843,6 @@ bool RunKswiJitUnitTests() {
                 return false;
             }
         }
-        // Flip leaf0=1: now evaluates both leaf0 and leaf1 -> AND=1, OR=1, NOR=0
         leaf0->result = 1u;
         eval_cnt_0 = 0;
         eval_cnt_1 = 0;
@@ -2388,15 +1851,7 @@ bool RunKswiJitUnitTests() {
         const uint8_t nor_false = EvalBoolTriggerL2Jit(root, nullptr, 1u, nullptr);
 
         // Verify W^X RX protection on allocated slab
-        bool wx_ok = true;
-        AcquireSRWLockShared(&g_l2_slab_lock);
-        if (g_l2_cur_slab && g_l2_cur_slab->rx_base) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQuery(g_l2_cur_slab->rx_base, &mbi, sizeof(mbi))) {
-                wx_ok = (mbi.Protect == PAGE_EXECUTE_READ);
-            }
-        }
-        ReleaseSRWLockShared(&g_l2_slab_lock);
+        const bool wx_ok = g_l2_slab_pool.VerifyCurrentSlabRxProtection();
 
         OnKswiJitSessionReset();
         g_host_lo = prev_lo;
@@ -2411,7 +1866,6 @@ bool RunKswiJitUnitTests() {
         }
     }
 
-    // 5. Test runtime tag_to_idx mutation across all 4 static tag leaves + CHasTechTrigger null guards
     {
         const uintptr_t prev_lo = g_host_lo;
         const uintptr_t prev_hi = g_host_hi;
@@ -2547,7 +2001,6 @@ bool RunKswiJitUnitTests() {
         bool dyn_ok = (fn_nbr && fn_war && fn_orig && fn_tag && fn_tech &&
                        inl_nbr == 1u && inl_war == 1u && inl_orig == 1u && inl_tag == 1u && inl_tech == 1u);
         if (dyn_ok) {
-            // Initial state: tag_to_idx[5] == 2 (ctry_tgt_a), tag_to_idx[6] == 3 (ctry_tgt_b)
             dyn_ok = dyn_ok && (fn_nbr(nullptr, scope_src) == 1u);
             dyn_ok = dyn_ok && (fn_war(nullptr, scope_src) == 1u);
             dyn_ok = dyn_ok && (fn_tag(nullptr, scope_tgt_b) == 0u);
@@ -2560,13 +2013,11 @@ bool RunKswiJitUnitTests() {
             dyn_ok = dyn_ok && (fn_tag(nullptr, scope_tgt_b) == 1u);
             dyn_ok = dyn_ok && (fn_orig(nullptr, scope_tgt_b) == 1u);
 
-            // Update neighbor/war arrays for new index 3 -> JIT reflects immediately
             nbr_bytes[3] = 1u;
             rel_arr[3]   = war_rel;
             dyn_ok = dyn_ok && (fn_nbr(nullptr, scope_src) == 1u);
             dyn_ok = dyn_ok && (fn_war(nullptr, scope_src) == 1u);
 
-            // Verify CHasTechTrigger normal hit + null entries_ptr (false) + null country_tech (cold fallback)
             g_mock_v3_calls = 0;
             dyn_ok = dyn_ok && (fn_tech(nullptr, scope_src) == 1u) && (g_mock_v3_calls == 0);
             *reinterpret_cast<uint8_t***>(tech_mgr + g_off_ctech_entries_ptr) = nullptr;
@@ -2598,9 +2049,7 @@ bool RunKswiJitUnitTests() {
         }
     }
 
-    // 7. Meta-trigger / Meta-effect transient heap AST ABA-reuse guard test
     // Reproduces Expert AI 5.0's while_loop_effect + meta_trigger pattern where mimalloc LIFO
-    // recycles the exact same heap address for self & child array across iterations.
     {
         OnKswiJitSessionReset();
         const uintptr_t prev_lo = g_host_lo;
@@ -2630,7 +2079,6 @@ bool RunKswiJitUnitTests() {
         *reinterpret_cast<uint8_t***>(heap_nor + 0x08) = heap_arr;
         *reinterpret_cast<int32_t*>(heap_nor + 0x14)   = 1;
 
-        // Pre-heat the exact L2 set so any unguarded call compiles immediately
         const size_t hot_set = HashL2Set(reinterpret_cast<uintptr_t>(heap_nor), 1u);
         g_l2_set_hits[hot_set].store(kL2HotThreshold + 4u, std::memory_order_relaxed);
 
@@ -2641,7 +2089,6 @@ bool RunKswiJitUnitTests() {
             ScopedMetaEval meta_guard;
             if (!IsInMetaEvalScope()) meta_ok = false;
             const uint8_t r1 = EvalBoolTriggerL2Jit(heap_nor, nullptr, 1u, nullptr);
-            // Simulate mimalloc LIFO recycling heap_nor + heap_arr with new child_b
             heap_arr[0] = reinterpret_cast<uint8_t*>(child_b);
             const uint8_t r2 = EvalBoolTriggerL2Jit(heap_nor, nullptr, 1u, nullptr);
             if (r1 != 1u || r2 != 0u) meta_ok = false;
@@ -2653,7 +2100,6 @@ bool RunKswiJitUnitTests() {
             meta_ok = false;
         }
 
-        // Outside ScopedMetaEval, normal permanent heap trigger still compiles & hits L2 JIT
         const uint8_t r3 = EvalBoolTriggerL2Jit(heap_nor, nullptr, 1u, nullptr);
         const uint64_t comp_after_normal = g_stat_l2_jit_compiled.load(std::memory_order_relaxed);
         if (r3 != 0u || comp_after_normal != comp_before + 1u) {

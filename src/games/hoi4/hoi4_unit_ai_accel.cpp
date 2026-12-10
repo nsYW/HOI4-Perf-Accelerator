@@ -18,9 +18,6 @@
 namespace hoi4_accel {
 namespace {
 
-// =============================================================================
-// Lock-Free Per-Thread Telemetry Shards (Zero Cross-Core Cache-Line Bouncing)
-// =============================================================================
 constexpr uint32_t kMdStatShards = 128u;
 
 struct alignas(64) MdStatShard {
@@ -66,9 +63,6 @@ __forceinline void IncStat(std::atomic<uint64_t>& counter) noexcept {
     counter.store(counter.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
 }
 
-// =============================================================================
-// Shared Low-Level Helpers (Hook Installation, Safe Decode, Exact Fixed Math)
-// =============================================================================
 __forceinline bool InstallOneInlineHook(uintptr_t base,
                                         const char* name,
                                         uint32_t rva,
@@ -134,9 +128,6 @@ __forceinline bool EquipPoolDataAllZeroSse2(const uint8_t* data, int32_t n) noex
     return true;
 }
 
-// =============================================================================
-// 1. AI Role/Template Scorer Lazy Loop-Invariant Hoist (0x01393C80)
-// =============================================================================
 using FnAiRoleTemplateScore = void*(__fastcall*)(uint8_t* self,
                                                  uint8_t* role,
                                                  double* out_best_score,
@@ -179,7 +170,6 @@ struct AiRoleScoringCallbacks {
     uint8_t (*is_tmpl_usable)(void* validator, void* tmpl, void* ctx) noexcept = nullptr;
 };
 
-// Core lazy-cached AI role template scoring kernel (shared by detour and unit tests).
 void* ScoreAiRoleTemplatesLazy(uint8_t* const* templates,
                                int32_t template_cnt,
                                const int32_t* role_tags,
@@ -494,9 +484,6 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     return true;
 }
 
-// =============================================================================
-// 2. Scripted Diplomatic Actions Empty-Trigger Fast-Return (v34 / v39 / v60)
-// =============================================================================
 using FnScriptedDiploV34 = uint8_t(__fastcall*)(const uint8_t* action);
 using FnScriptedDiploV39 = uint8_t(__fastcall*)(const uint8_t* action, void* tooltip, void* a3, void* a4);
 using FnScriptedDiploV60 = uint8_t(__fastcall*)(const uint8_t* action);
@@ -631,7 +618,6 @@ bool ExtractDiploV60Layout(uintptr_t base, uint32_t fn_rva) noexcept {
         return false;
     }
 
-    // Verify CScriptedValue::Evaluate fast constant path:
     // cmp byte ptr [rcx+9], r14b (44 38 71 09) or cmp byte ptr [rcx+9], 0 (80 79 09 00)
     // and mov rax, [rcx+0x40] (48 8B 41 40).
     uint8_t sv_code[0x80]{};
@@ -669,7 +655,6 @@ bool ExtractDiploV60Layout(uintptr_t base, uint32_t fn_rva) noexcept {
         }
     }
     if ((!saw_const_flag9 || !saw_const_val40) && (has_abs14_hook || has_near5_hook)) {
-        // Prologue already patched with an inline hook: scan raw pattern after hook bytes.
         const size_t scan_start = has_abs14_hook ? 0x0Eu : 0x05u;
         for (size_t i = scan_start; i + 4u <= sv_len; ++i) {
             const uint8_t* q = sv_code + i;
@@ -693,9 +678,6 @@ bool ExtractDiploV60Layout(uintptr_t base, uint32_t fn_rva) noexcept {
     return true;
 }
 
-// =============================================================================
-// 3. Serial CReinforcementHandler::HourlyUpdate Fused (0x015ACD90 + 0x015A5380)
-// =============================================================================
 using FnReinfHourlyUpd    = void(__fastcall*)(uint8_t* self);
 using FnReinfCanUpdate    = uint8_t(__fastcall*)(void* owner);
 using FnReinfGetCountry   = void*(__fastcall*)(const void* tag_ptr);
@@ -797,7 +779,6 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
 
     uint8_t delivered_any = 0u;
 
-    // Block A: Equipment reinforcement requests (inlined CReinforcementHandler::UpdateEquipmentRequests)
     if (req_cnt != 0) {
         uint8_t* const arr_hdr = rdi + 0x28;
         int32_t n = *reinterpret_cast<int32_t*>(arr_hdr + 0x0C);
@@ -933,13 +914,11 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
         }
     }
 
-    // Block B: Manpower reinforcement update (skip when verified zero deficit)
     const uint8_t* const mp_unit = *reinterpret_cast<const uint8_t* const*>(rdi + 0x20);
     if (!g_reinf_mp_skip_verified || !HasZeroManpowerDeficit(mp_unit)) {
         g_fn_reinf_mid_update(rdi);
     }
 
-    // Block C: Upgrade / manpower reinforcement items
     uint8_t upg_delivered = 0u;
     const int32_t cur_upg_cnt = *reinterpret_cast<const int32_t*>(self + 0xC4);
     if (cur_upg_cnt != 0) {
@@ -1146,7 +1125,6 @@ bool ExtractReinforceHelpers(uintptr_t base,
         return false;
     }
 
-    // Decode CReinforcementHandler::UpdateEquipmentRequests (0x015A5380)
     uint8_t eq_code[0x340]{};
     if (!eng::patch::SafeReadBytes(base + upd_equip_rva, eq_code, sizeof(eq_code))) {
         return false;
@@ -1195,7 +1173,6 @@ bool ExtractReinforceHelpers(uintptr_t base,
             }
             prev_ins_tag = 0u;
         } else {
-            // Tag instruction right before each target call
             if (ins.len == 5u && p[0] == 0x48u && p[1] == 0x8Du && p[2] == 0x54u && p[3] == 0x24u && p[4] == 0x30u) {
                 prev_ins_tag = 1u;
             } else if (ins.len == 4u && p[0] == 0x48u && p[1] == 0x8Du && p[2] == 0x56u && p[3] == 0x38u) {
@@ -1242,9 +1219,6 @@ bool ExtractReinforceHelpers(uintptr_t base,
     return true;
 }
 
-// =============================================================================
-// 4. Serial CArmy::ApplyAttrition Fused (0x00CCE040 + 0x00CCCB90 + 0x00CD1D30 + 0x00D3B060 + 0x0229CA80)
-// =============================================================================
 using FnArmyApplyAttrition  = void(__fastcall*)(uint8_t* army);
 using FnAttrTagCheck        = uint8_t(__fastcall*)(const void* tag_ptr);
 using FnAttrTagGetIndex     = int32_t(__fastcall*)(const void* tag_ptr);
@@ -1356,7 +1330,6 @@ __forceinline int64_t EvalCounterPrng100000(uint32_t seed, uint32_t count) noexc
     return static_cast<int64_t>(r8d % 100000u);
 }
 
-// Exact fused attrition loss calculation matching 0x00CD1D30 + 0x00CCCB90.
 // Always increments `rand_cnt` by 1 for `count >= 1`, skips PRNG hash when `frac <= 0`.
 __forceinline int32_t ComputeExactAttritionLostCount(int64_t base,
                                                      int64_t rel,
@@ -1477,8 +1450,7 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
     if (army == nullptr) {
         return;
     }
-    // Cross-function prefetch: warm CReinforcementHandler cache lines before HourlyUpdate (0x015ACD90)
-    // is invoked later in the same army tick (0x00CE6D10).
+    // Prefetch CReinforcementHandler ahead of HourlyUpdate in the same army tick.
     const uint8_t* const rh = *reinterpret_cast<const uint8_t* const*>(army + 0x478);
     if (rh != nullptr) {
         _mm_prefetch(reinterpret_cast<const char*>(rh), _MM_HINT_T0);
@@ -1564,11 +1536,9 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
     uint32_t rand_cnt = *g_attr_rand_count_ptr;
     const int64_t base = MulDiv100000(MulDiv100000(attr, attr_mult), loss_coeff);
 
-    // Hoist eq_vec load out of the inner loop (reloaded only after rare g_fn_attr_remove_equip).
     const uint8_t* eq_vec = *reinterpret_cast<const uint8_t* const*>(army + 0x368);
 
     // Zero-base fast path: every active slot (amt_fp >= 100000) yields lost_count == 0
-    // and consumes exactly 1 PRNG step without dereferencing any equip_type.
     if (base == 0LL) {
         uint32_t active_slots = 0u;
         for (int32_t i = 0; i < equip_cnt; ++i) {
@@ -1651,7 +1621,6 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
             loss_type_computed = true;
         }
 
-        // Flush PRNG counter BEFORE calling any rare loss helper.
         *g_attr_rand_count_ptr = rand_cnt;
 
         const int64_t lost_fp = static_cast<int64_t>(lost_count) * 100000LL;
@@ -1709,7 +1678,6 @@ bool VerifyInlineTagHelpers(uintptr_t base,
                             uint32_t tag_idx_rva) noexcept {
     if (!gs_rva || !tag_check_rva || !tag_idx_rva) return false;
 
-    // 1. Verify TagGetIndex (0x00C0A4E0): gs -> [gs + off_tag_map][raw_tag]
     uint8_t idx_code[0xE0]{};
     if (!eng::patch::SafeReadBytes(base + tag_idx_rva, idx_code, sizeof(idx_code))) {
         return false;
@@ -1745,7 +1713,6 @@ bool VerifyInlineTagHelpers(uintptr_t base,
         return false;
     }
 
-    // 2. Verify IsPlayerCountry (0x00D414C0): gs -> player_cnt, players_ptr, +off_tag, stride, TagEquals
     uint8_t chk_code[0x180]{};
     if (!eng::patch::SafeReadBytes(base + tag_check_rva, chk_code, sizeof(chk_code))) {
         return false;
@@ -1785,7 +1752,6 @@ bool VerifyInlineTagHelpers(uintptr_t base,
                 p[0] == 0x48u && p[1] == 0x83u && p[2] == 0xC1u && p[3] > 0u) {
                 off_player_tag = static_cast<uint32_t>(p[3]);
             }
-            // call TagEquals
             if (off_player_tag && !tag_eq_rva && ins.is_direct_call_rel32) {
                 sig_x64::ExtractCallRel32Target(p, ins.len, tag_check_rva + static_cast<uint32_t>(coff), tag_eq_rva);
             }
@@ -1806,7 +1772,6 @@ bool VerifyInlineTagHelpers(uintptr_t base,
         return false;
     }
 
-    // 3. Verify TagEquals (0x00C0A340) uses the exact same gs and off_tag_map
     uint8_t eq_code[0x150]{};
     if (!eng::patch::SafeReadBytes(base + tag_eq_rva, eq_code, sizeof(eq_code))) {
         return false;
@@ -1932,7 +1897,6 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         return false;
     }
 
-    // Verify in_combat helper matches `cmp dword ptr [rcx+0x1b4], 0; setg al; ret`
     uint8_t ic_bytes[11]{};
     static constexpr uint8_t kInCombatPat[11] = {
         0x83, 0xB9, 0xB4, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x9F, 0xC0, 0xC3
@@ -2073,9 +2037,7 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     return true;
 }
 
-// =============================================================================
 // 5. CNavalMission::HourlyUpdate Dead Spotting Skip (W^X Near-Stubs)
-// =============================================================================
 bool ExtractOosLogFlagsFromCall(uintptr_t base,
                                 uint32_t oos_fn_rva,
                                 uintptr_t& out_assert_addr,
@@ -2138,7 +2100,6 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
         return false;
     }
 
-    // Verify exact 7-byte patch site at rva_naval_spot_start:
     //   48 8B 5E 08  mov rbx, qword ptr [rsi + 8]
     //   45 33 C0     xor r8d, r8d
     static constexpr uint8_t kExpStart[7] = {0x48, 0x8B, 0x5E, 0x08, 0x45, 0x33, 0xC0};
@@ -2186,7 +2147,6 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
         return false;
     }
 
-    // Verify rva_naval_spot_end starts with `movzx ebx, byte ptr [rsi + 0x30]` (0F B6 5E 30)
     static constexpr uint8_t kExpEnd[4] = {0x0F, 0xB6, 0x5E, 0x30};
     uint8_t end_bytes[4]{};
     if (!eng::patch::SafeReadBytes(base + end_rva, end_bytes, sizeof(end_bytes)) ||
@@ -2212,20 +2172,10 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
         return false;
     }
 
-    // Emit near-stub:
-    //   1. If any OOS/assert flag != 0 -> no_skip
-    //   2. If [rsi+0x30] == 0 -> do_skip
-    //   3. eax = [rsi+0x14]; if eax == 1 -> no_skip; if eax != 3 -> do_skip
-    //   4. rax = [rsi+8]; if [rax+0x1B4] <= 0 -> no_skip
-    //   do_skip:
-    //     inc qword ptr [&g_naval_spot_skips_raw]
     //     movabs r13, 0x29F16B11C6D1E109
     //     xor edi, edi
     //     xor edx, edx
-    //     jmp skip_dst
-    //   no_skip:
     //     <original 7 bytes: mov rbx, [rsi+8]; xor r8d, r8d>
-    //     jmp back
     uint8_t* p = stub;
     auto emit_bytes = [&](const uint8_t* b, size_t n) {
         std::memcpy(p, b, n);
@@ -2237,7 +2187,6 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
         p += 10u;
     };
 
-    // Placeholders for short rel8 branches to no_skip / do_skip
     uint8_t* jcc_noskip[5]{};
     size_t jcc_noskip_n = 0u;
     uint8_t* jcc_doskip[2]{};
@@ -2283,7 +2232,6 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
     jcc_noskip[jcc_noskip_n++] = p;
     p += 2u;
 
-    // do_skip:
     uint8_t* const lbl_doskip = p;
     emit_mov_rax_imm64(reinterpret_cast<uintptr_t>(&g_naval_spot_skips_raw));
     // inc qword ptr [rax]
@@ -2306,7 +2254,6 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
     std::memcpy(p + 1, &rs32, 4u);
     p += 5u;
 
-    // no_skip:
     uint8_t* const lbl_noskip = p;
     emit_bytes(kExpStart, sizeof(kExpStart));
     const int64_t rel_back = static_cast<int64_t>(back) -
@@ -2427,9 +2374,6 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
     return true;
 }
 
-// =============================================================================
-// 6. Zero-Alloc CTaskForceComposition + CTaskForce::GetModifierValue Weather Skip
-// =============================================================================
 struct CompEntry {
     int32_t f0;    // +0x00
     int32_t f4;    // +0x04
@@ -2440,7 +2384,6 @@ static_assert(sizeof(CompEntry) == 16u);
 
 constexpr int32_t kCompStackCap = 64;
 
-// Exact subtraction loop matching 0x01A21CD0 lines 0x01A21D26..0x01A21DB8.
 __forceinline void CompSubtractInPlace(CompEntry* scratch,
                                        int32_t lhs_n,
                                        const CompEntry* rhs_data,
@@ -2463,7 +2406,6 @@ __forceinline void CompSubtractInPlace(CompEntry* scratch,
 }
 
 // Zero-alloc predicate: returns true iff CTaskForceComposition::Subtract(lhs, rhs)
-// would contain at least one entry with count > 0.
 __forceinline bool HasAnySubtractRemainingStack(const CompEntry* lhs_data,
                                                 int32_t lhs_n,
                                                 const CompEntry* rhs_data,
@@ -2483,7 +2425,6 @@ __forceinline bool HasAnySubtractRemainingStack(const CompEntry* lhs_data,
 }
 
 // Zero-alloc predicate matching (!IsEmpty(Overlap(dst_desired - dst_current, avail))).
-// Exact parity with 0x01A22C30 + 0x01A225B0.
 __forceinline bool HasMissingOverlapStack(const CompEntry* desired_data,
                                           int32_t desired_n,
                                           const CompEntry* current_data,
@@ -2891,7 +2832,6 @@ bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
                     } else if (!get_orders_rva) {
                         get_orders_rva = tgt;
                     } else if (tgt == get_comp_rva && !overlap_rva) {
-                        // confirmed repeat of get_comp_rva
                     } else if (!overlap_rva) {
                         overlap_rva = tgt;
                     } else if (!is_empty_rva) {
@@ -2935,15 +2875,11 @@ bool InstallTfModWeatherSkipStub(uintptr_t base,
         return false;
     }
 
-    // Locate:
-    //   E8 <rel32>                call CModifier::GetValue
     //   48 8B D8                  mov  rbx, rax             <-- patch site (8 bytes total)
     //   48 8D 54 24 78            lea  rdx, [rsp + 0x78]
     //   48 8B CD                  mov  rcx, rbp
-    //   E8 <rel32>                call GetWeatherPenaltyFactor
     //   48 8B 0B                  mov  rcx, [rbx]
     //   48 0F AF 08               imul rcx, [rax]
-    //   ...
     //   48 01 16                  add  [rsi], rdx           <-- skip_dst = next insn
     static constexpr uint8_t kExpSite[8] = {0x48, 0x8B, 0xD8, 0x48, 0x8D, 0x54, 0x24, 0x78};
     static constexpr uint8_t kFollow[4]  = {0x48, 0x8B, 0xCD, 0xE8};
@@ -3019,7 +2955,6 @@ bool InstallTfModWeatherSkipStub(uintptr_t base,
     std::memcpy(p + 1, &rs32, 4u);
     p += 5u;
 
-    // no_skip: original 8 bytes + jmp back
     uint8_t* const lbl_noskip = p;
     std::memcpy(p, kExpSite, sizeof(kExpSite)); p += sizeof(kExpSite);
     const int64_t rel_back = static_cast<int64_t>(back) -
@@ -3056,9 +2991,7 @@ bool InstallTfModWeatherSkipStub(uintptr_t base,
     return true;
 }
 
-// =============================================================================
 // 7. CCountry::HourlyUpdateUnits Army-Array Reallocation UAF Shield (W^X Stub)
-// =============================================================================
 // Vanilla CCountry::HourlyUpdateUnits caches `rsi = country->_armies.data` and
 // `r14 = rsi + size*8` across `CUnit::v[18]()` (HourlyUpdate). When a scripted
 // on_action/load_oob inside `v[18]()` appends a unit and reallocates `_armies`,
@@ -3130,12 +3063,10 @@ bool InstallArmyLoopUafShieldStub(uintptr_t base,
         return false;
     }
 
-    // Verify exact prologue:
     //   0x00: 48 8B B3 <off_data:4>   mov rsi, [rbx + off_data]
     //   0x07: 48 63 83 <off_size:4>   movsxd rax, [rbx + off_size]
     //   0x0E: 4C 8D 34 C6             lea r14, [rsi + rax*8]
     //   0x12: 49 3B F6                cmp rsi, r14
-    //   0x15: 74 <rel8>               je  resume_dst
     if (code[0] != 0x48u || code[1] != 0x8Bu || code[2] != 0xB3u ||
         code[7] != 0x48u || code[8] != 0x63u || code[9] != 0x83u ||
         code[14] != 0x4Cu || code[15] != 0x8Du || code[16] != 0x34u || code[17] != 0xC6u ||
@@ -3201,7 +3132,6 @@ bool InstallArmyLoopUafShieldStub(uintptr_t base,
         return false;
     }
 
-    // Publish dynamically extracted offsets & helper pointer before patching the live site.
     g_army_loop_off_data       = static_cast<uint32_t>(off_data_s);
     g_army_loop_off_size       = static_cast<uint32_t>(off_size_s);
     g_army_loop_off_v18        = off_v18;
@@ -3211,8 +3141,6 @@ bool InstallArmyLoopUafShieldStub(uintptr_t base,
     // Emit 20-byte W^X near-stub (zero RSP drift; caller already holds 16B-aligned frame + 0x20 shadow space):
     //   48 89 D9                  mov rcx, rbx
     //   48 B8 <imm64>             mov rax, &SafeCountryArmyHourlyLoop
-    //   FF D0                     call rax
-    //   E9 <rel32>                jmp resume_dst
     uint8_t* p = stub;
     p[0] = 0x48u; p[1] = 0x89u; p[2] = 0xD9u; p += 3u;
     const uintptr_t helper_va = reinterpret_cast<uintptr_t>(&SafeCountryArmyHourlyLoop);
@@ -3248,11 +3176,7 @@ bool InstallArmyLoopUafShieldStub(uintptr_t base,
     return true;
 }
 
-// =============================================================================
-// Offline Unit Test Reference Implementations
-// =============================================================================
 int64_t RefCounterPrng100000Magic(uint32_t seed, uint32_t count) noexcept {
-    // Exact instruction-by-instruction mirror of 0x0229CAFC..0x0229CB72
     const uint32_t mul1 = count * 0x4AD685B3u;
     uint32_t ecx = seed - mul1;
     uint32_t edx = (ecx >> 8u) ^ ecx;
@@ -3262,7 +3186,6 @@ int64_t RefCounterPrng100000Magic(uint32_t seed, uint32_t count) noexcept {
     eax = (ecx >> 8u) ^ ecx;
     ecx = eax * 0x92D68CA2u;
     uint32_t r8d = ((ecx >> 8u) ^ ecx) & 0x7FFFFFFFu;
-    // Exact magic unsigned div by 100000 (0x4F8B588F)
     const uint32_t hi = static_cast<uint32_t>((static_cast<uint64_t>(r8d) * 0x4F8B588FULL) >> 32u);
     uint32_t q = (((r8d - hi) >> 1u) + hi) >> 16u;
     uint32_t rem = r8d - q * 100000u;
@@ -3381,7 +3304,6 @@ bool RefHasMissingOverlap(const std::vector<CompEntry>& desired,
 }
 
 bool TestCounterPrngAndAttrition() noexcept {
-    // 1. 1000 seeds/counts exact bit-for-bit parity against magic-mul reference
     uint32_t state = 0x13579BDFu;
     for (int i = 0; i < 1000; ++i) {
         state = state * 1664525u + 1013904223u;
@@ -3394,7 +3316,6 @@ bool TestCounterPrngAndAttrition() noexcept {
         }
     }
 
-    // 2. Attrition loss_fp / frac > rng_fp / clamp / PRNG counter parity across edge cases
     struct AttrCase {
         int64_t attr;
         int64_t mult;
@@ -3436,8 +3357,6 @@ bool TestCounterPrngAndAttrition() noexcept {
         }
     }
 
-    // 3. Randomized 1,024-case parity sweep across base == 0, loss_fp < 100000, loss_fp >= 100000,
-    //    rate * count fast-path and fallback boundaries
     uint32_t rng = 0xA5A5F00Du;
     auto next_u32 = [&]() noexcept -> uint32_t {
         rng = rng * 1664525u + 1013904223u;
@@ -3478,7 +3397,6 @@ bool TestCounterPrngAndAttrition() noexcept {
         }
     }
 
-    // 4. Verify amt_fp < 100000 (0, positive fractional, negative) always yields count < 1 (no PRNG step)
     static constexpr int64_t kSubOneAmts[] = {-1000000LL, -100000LL, -1LL, 0LL, 1LL, 50000LL, 99999LL};
     for (int64_t amt_fp : kSubOneAmts) {
         if (!(amt_fp < 100000LL)) return false;
@@ -3502,39 +3420,31 @@ bool TestHasZeroManpowerDeficit() noexcept {
         *reinterpret_cast<int32_t*>(mp_pool + 0x3C) = max_cnt;
     };
 
-    // Null unit -> conservative false
     if (HasZeroManpowerDeficit(nullptr)) return false;
 
-    // Empty max_arr -> always zero deficit (true)
     set_pool(nullptr, 0, nullptr, 0);
     if (!HasZeroManpowerDeficit(unit_buf)) return false;
 
-    // 1-tag full (cur == max) -> true
     const ManpowerEntry max_10k[1] = {{7, 10000}};
     const ManpowerEntry cur_10k[1] = {{7, 10000}};
     set_pool(cur_10k, 1, max_10k, 1);
     if (!HasZeroManpowerDeficit(unit_buf)) return false;
 
-    // 1-tag overfull (cur > max) -> true
     const ManpowerEntry cur_12k[1] = {{7, 12000}};
     set_pool(cur_12k, 1, max_10k, 1);
     if (!HasZeroManpowerDeficit(unit_buf)) return false;
 
-    // 1-tag overfull with cur_cnt == 2 where entry 0 matches tag -> true (0x00CC7C40 returns on index 0)
     const ManpowerEntry cur_two[2] = {{7, 10000}, {9, 500}};
     set_pool(cur_two, 2, max_10k, 1);
     if (!HasZeroManpowerDeficit(unit_buf)) return false;
 
-    // 1-tag deficit (cur < max) -> false
     const ManpowerEntry cur_9999[1] = {{7, 9999}};
     set_pool(cur_9999, 1, max_10k, 1);
     if (HasZeroManpowerDeficit(unit_buf)) return false;
 
-    // 1-tag deficit with empty cur_arr and max > 0 -> false
     set_pool(nullptr, 0, max_10k, 1);
     if (HasZeroManpowerDeficit(unit_buf)) return false;
 
-    // 1-tag zero max with empty cur_arr -> true
     const ManpowerEntry max_zero[1] = {{7, 0}};
     set_pool(nullptr, 0, max_zero, 1);
     if (!HasZeroManpowerDeficit(unit_buf)) return false;
@@ -3544,7 +3454,6 @@ bool TestHasZeroManpowerDeficit() noexcept {
     set_pool(cur_other, 1, max_10k, 1);
     if (HasZeroManpowerDeficit(unit_buf)) return false;
 
-    // 2-tag cases (full and deficit) -> conservative false (delegates to 0x015AD060)
     const ManpowerEntry max_two[2] = {{7, 6000}, {9, 4000}};
     const ManpowerEntry cur_two_full[2] = {{7, 6000}, {9, 4000}};
     const ManpowerEntry cur_two_def[2]  = {{7, 6000}, {9, 3500}};
@@ -3557,7 +3466,6 @@ bool TestHasZeroManpowerDeficit() noexcept {
 }
 
 bool TestCompSubtractAndOverlap() noexcept {
-    // 1. Edge cases: empty LHS, empty RHS, wildcard f4==0, f8!=-1 override, negative/zero counts
     const std::vector<std::pair<std::vector<CompEntry>, std::vector<CompEntry>>> sub_cases = {
         {{}, {{1, 0, -1, 5}}},
         {{{1, 2, -1, 3}}, {}},
@@ -3595,7 +3503,6 @@ bool TestCompSubtractAndOverlap() noexcept {
         }
     }
 
-    // 2. Randomized sorted overlap tests (desired, current, avail) including wildcards & zero counts
     uint32_t rng = 0x517CC1B7u;
     auto next_u32 = [&]() noexcept -> uint32_t {
         rng = rng * 1664525u + 1013904223u;
@@ -3654,7 +3561,6 @@ bool TestRoleEntryCacheLazyHoist() noexcept {
     struct MockCtx {
         int32_t eval_calls = 0;
         int64_t score_for(int32_t eid, int32_t tid) const noexcept {
-            // Template 0 matches role_tag but yields 0 (forces bl=0 -> bl=1 retry!)
             if (tid == 0) return 0LL;
             return static_cast<int64_t>(((eid * 37 + tid * 53) % 1000) + 1) * 100LL;
         }
@@ -3722,7 +3628,6 @@ bool TestRoleEntryCacheLazyHoist() noexcept {
             nullptr, nullptr, 100000.0f, 0u,
             &got_best, &got_tscore, cb, &cache_hits);
 
-        // Uncached reference double-pass
         double ref_best = -1.0;
         double ref_tscore = -1.0;
         void* ref_ptr = nullptr;
@@ -3764,7 +3669,6 @@ bool TestRoleEntryCacheLazyHoist() noexcept {
         return true;
     };
 
-    // Test both stack_cache (<= 256) and thread_local vector fallback (> 256)
     return run_case(16) && run_case(300);
 }
 
@@ -3787,7 +3691,6 @@ bool TestEquipPoolIsAllZeroSse2() noexcept {
             return false;
         }
         for (int32_t pos = 0; pos < sz; ++pos) {
-            // Test both low-32 and high-32 non-zero bits
             items[static_cast<size_t>(pos)].amount = 1LL;
             if (EquipPoolDataAllZeroSse2(ptr, sz)) return false;
             items[static_cast<size_t>(pos)].amount = (1LL << 40);
@@ -3900,14 +3803,10 @@ bool TestArmyLoopUafShield() noexcept {
 
 } // namespace
 
-// =============================================================================
-// Public API
-// =============================================================================
 void InstallUnitAiAccelHooks(uintptr_t base,
                             const hoi4_sigs::ResolvedSigs& sigs,
                             uint32_t& hooks_installed,
                             uint32_t& hooks_failed) noexcept {
-    // 1. AI Role/Template Scorer Lazy Loop-Invariant Hoist
     if (sigs.rva_ai_role_template_score != 0u && sigs.near_ai_role_template_score >= 5u) {
         if (ExtractAiRoleScorerHelpers(base, sigs.rva_ai_role_template_score)) {
             InstallOneInlineHook(
@@ -3919,7 +3818,6 @@ void InstallUnitAiAccelHooks(uintptr_t base,
         }
     }
 
-    // 2. Scripted Diplomatic Actions Empty-Trigger Fast-Return (v34 / v39 / v60)
     if (sigs.rva_scripted_diplo_v34 != 0u && sigs.near_scripted_diplo_v34 >= 5u) {
         if (ExtractDiploDefAndCnt(base, sigs.rva_scripted_diplo_v34, 0xA0u,
                                   g_diplo_v34_off_def, g_diplo_v34_off_cnt)) {
@@ -3953,7 +3851,6 @@ void InstallUnitAiAccelHooks(uintptr_t base,
         }
     }
 
-    // 3. Serial CReinforcementHandler::HourlyUpdate Fused
     if (sigs.rva_reinforce_hourly_upd != 0u && sigs.near_reinforce_hourly_upd >= 5u) {
         if (ExtractReinforceHelpers(base, sigs)) {
             InstallOneInlineHook(
@@ -3965,7 +3862,6 @@ void InstallUnitAiAccelHooks(uintptr_t base,
         }
     }
 
-    // 4. Serial CArmy::ApplyAttrition Fused
     if (sigs.rva_army_apply_attrition != 0u && sigs.near_army_apply_attrition >= 5u) {
         if (ExtractAttritionHelpers(base, sigs.rva_army_apply_attrition)) {
             InstallOneInlineHook(
@@ -3980,7 +3876,6 @@ void InstallUnitAiAccelHooks(uintptr_t base,
     // 5. CNavalMission::HourlyUpdate Dead Spotting Skip (W^X Near-Stubs)
     InstallNavalSpotSkipStubs(base, sigs, hooks_installed, hooks_failed);
 
-    // 6. Zero-Alloc CTaskForceComposition + CTaskForce::GetModifierValue Weather Skip
     if (sigs.rva_tf_comp_subtract != 0u && sigs.near_tf_comp_subtract >= 5u) {
         if (ExtractTfCompSubtractHelpers(base, sigs.rva_tf_comp_subtract)) {
             InstallOneInlineHook(

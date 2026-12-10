@@ -110,7 +110,6 @@ void InitPlugin(HMODULE hMod) {
                 g_pe_summary, eng::os::GetTopologyInfo().summary);
     LogLine(msg);
 
-    // Resolve all RVAs & offsets via 100% 0-RVA semantic anchors (+ disk cache)
     if (!hoi4_sigs::ResolveHoi4Sigs(hoi4_base, true, wdir, hoi4_sigs::g_sigs)) {
         LogLine("[ERR ] 0-RVA semantic resolution failed for hoi4.exe; plugin staying inactive.");
         eng::log::FlushAll();
@@ -137,7 +136,6 @@ void InitPlugin(HMODULE hMod) {
                 s.rva_state_res_output, s.rva_has_active_res);
     LogLine(msg);
 
-    // Pin main thread to P-Cores early + prevent Win11 background window boost/quantum throttling
     const bool pin_hybrid = GetPrivateProfileIntA("threadpool", "pin_hybrid_cores", 1, ini) != 0;
     if (pin_hybrid && eng::os::IsAsymmetricTopology()) {
         eng::os::SteerSimThreadToPerfCores(true);
@@ -147,7 +145,6 @@ void InitPlugin(HMODULE hMod) {
         eng::os::DisableBackgroundTimerThrottleAndBoostPriority();
     }
 
-    // Zero-lock mimalloc v2.1.9 IAT + ntdll RtlHeap shield
     bool slab_ok = false;
     if (GetPrivateProfileIntA("memory", "mimalloc_slab", 1, ini) != 0 &&
         s.rva_crt_heap_ptr && s.iat_heap_alloc && s.iat_heap_free && s.iat_heap_realloc && s.iat_heap_size) {
@@ -163,7 +160,6 @@ void InitPlugin(HMODULE hMod) {
         slab_ok = eng::slab::InitSlabAllocator(bind, log_path);
     }
 
-    // Phase-0 Startup Loading Accelerator (PhysfsVfsCache GetFileAttributesExW IAT + CreateFileW SeqScan hint)
     // Auto-reclaimed to 0 MB RAM on the very first CHourlyTick!
     bool vfs_ok = false;
     bool seq_ok = false;
@@ -193,7 +189,6 @@ void InitPlugin(HMODULE hMod) {
     eng::patch::InitNearPool(hoi4_base);
     eng::patch::BeginHookBatch();
 
-    // Next-gen Startup Accel: DX11 Shader Disk Cache + RW Shader Cache + Texture NegCache + Adaptive PHYSFS + Parallel Prefetch
     char host_exe_dir[MAX_PATH]{};
     strncpy_s(host_exe_dir, sizeof(host_exe_dir), host_path, _TRUNCATE);
     if (char* sl = strrchr(host_exe_dir, '\\')) *(sl + 1) = '\0';
@@ -317,7 +312,6 @@ void InitPlugin(HMODULE hMod) {
         zng_hooks = ckit::zng::InstallZlibNgBridgeHooks(za, zcfg);
     }
 
-    // CHourlyTick QPC Bench + NotifySimActive + auto_exit_hours + Phase-0 VFS reclaim
     hoi4_bench::BenchConfig b_cfg{};
     b_cfg.log_bench       = GetPrivateProfileIntA("general", "log_bench", 1, ini) != 0;
     b_cfg.auto_exit_hours = static_cast<uint32_t>(GetPrivateProfileIntA("general", "auto_exit_hours", 0, ini));

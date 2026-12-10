@@ -30,8 +30,6 @@ struct MpAccelStats {
     uint64_t steam_packets_sent    = 0;
 };
 
-// Pure, game-state-free adaptive window controller for HOI4's pipelined 16 KB CSendFileTransfer
-// (exposed here so offline unit tests can exhaustively verify AIMD, backpressure, and stall recovery).
 class TransferWindowController {
 public:
     static constexpr size_t   kMaxSlots            = 64u;
@@ -56,7 +54,6 @@ public:
     void     OnDestroyed(uintptr_t key) noexcept;
     uint32_t GetTargetWindow(uintptr_t key, int32_t total_chunks, double now_sec) noexcept;
 
-    // Returns updated target window; sets out_completed if acked_total >= total_chunks.
     uint32_t OnAckProgress(uintptr_t key,
                            int32_t acked_total,
                            int32_t total_chunks,
@@ -66,7 +63,6 @@ public:
     // Called when Steam P2P SendPacket returns failure during chunk dispatch.
     uint32_t OnBackpressure(uintptr_t key, double now_sec) noexcept;
 
-    // Returns > 0 (max chunks to re-queue) if transfer has stalled past retransmit_timeout_sec.
     uint32_t CheckStallRetransmit(uintptr_t key,
                                   int32_t pending_count,
                                   int32_t in_flight,

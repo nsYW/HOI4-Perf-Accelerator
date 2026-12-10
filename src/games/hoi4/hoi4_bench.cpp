@@ -49,7 +49,6 @@ std::atomic<uint64_t> g_total_hours{0};
 double   g_total_tick_work_ms = 0.0;
 double   g_max_hour_ms        = 0.0;
 
-// 24-hour daily aggregation
 int      g_day_hour_cnt    = 0;
 double   g_day_work_ms     = 0.0;
 double   g_day_start_ms    = 0.0;

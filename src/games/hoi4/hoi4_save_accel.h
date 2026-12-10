@@ -20,20 +20,16 @@ struct SaveAccelStats {
     uint64_t last_disk_commit_us = 0u;
 };
 
-// Pure helper exposed for offline unit testing.
 // Matches safe relative save paths under "save games/" ending in ".hoi4" or ".tmp".
 bool IsLocalHoi4SavePath(const char* fname) noexcept;
 
-// Fast O(1) check used by PHYSFS_setBuffer detour (zero overhead when no save is open).
 bool IsSpoolHandle(const void* file) noexcept;
 
 // Call inside BeginHookBatch()..EndHookBatch() (safe under DllMain Loader Lock; spawns zero threads).
 bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg);
 
-// Blocks until all queued/in-flight asynchronous save commits have finished and reached disk.
 void FlushSaveSpoolBarrier() noexcept;
 
-// Flushes pending commits and shuts down the background spool worker cleanly.
 void ShutdownSaveAccel(bool process_terminating) noexcept;
 
 SaveAccelStats GetSaveAccelStats() noexcept;

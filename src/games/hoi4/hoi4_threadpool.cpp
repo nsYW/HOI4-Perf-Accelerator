@@ -154,7 +154,6 @@ __forceinline void IncFastPopHits() noexcept {
 
 // Checks lane->slots[0..count-1] (stride 0xA0, state byte at +0x98) for any worker in state == 1 (SLEEPING).
 // Used before invoking WorkerWake(lane, 0) so we never trigger its fallback wake-all SRWLock storm when
-// all workers in the lane are already awake/spinning.
 inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     const int32_t count = *reinterpret_cast<const volatile int32_t*>(lane + 0x18);
     if (count <= 0 || count > 256) return false;
@@ -169,16 +168,7 @@ inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     return false;
 }
 
-// P-WCH v2.0: Zero-Lock Fast-Pop + Activity-Driven WAITPKG UMWAIT Spin-Hold + Post-Scout Backoff.
-// 1) Fast-Pop: When all 3 queue helpers (LocalQ::TryPop, GlobalQ::TryPop, WorkerWake) are resolved,
-//    peek local_q and global_q in MESI-Shared state and pop directly without executing `lock inc/xadd [lane+0x80]`.
-//    When more work remains on a multi-worker lane, wake a peer if any slot is sleeping (state == 1)
-//    OR if no peer is currently holding/scouting (closes the transition-to-sleep lost-wakeup race).
-// 2) Activity-Driven Spin-Hold: When queues appear empty while g_in_hourly_tick != 0 or within ~2ms of
-//    recent pool activity, hold in bounded C0.2 WAITPKG UMWAIT (or brief PAUSE fallback) before entering
-//    vanilla g_orig_try_pop / SleepConditionVariableSRW (0% idle burn, 100% deadlock-free).
-// 3) Post-Scout Backoff: When vanilla returns keep=1 & *out_task==nullptr while active_run > 0, wait
-//    read-only with C0.1 WAITPKG / PAUSE and re-attempt Fast-Pop before returning to WorkerLoop.
+// Zero-lock Fast-Pop + bounded C0.2 WAITPKG UMWAIT spin-hold before SleepConditionVariableSRW.
 uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
     if (!worker_ctx || !out_task) {
         return g_orig_try_pop(worker_ctx, out_task);
@@ -359,8 +349,6 @@ void __fastcall DetourTaskWait(const void* task) {
 
 // Bounded per-call WAITPKG barrier wait for CGameState::DoAIHourlyUpdates yield site (RBX = CTask*).
 // Bounded to ~400us (WAITPKG) / ~64us (PAUSE) before yielding so the host loop can still pump UI
-// on very long AI ticks while eliminating thousands of SwitchToThread kernel transitions and giving
-// clean DLL .pdata unwind frames.
 void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
     IncWaitCalls();
     if (!task) {
@@ -412,9 +400,7 @@ void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
     SwitchToThread();
 }
 
-// Replaces `call SwitchToThread` at WaitForParallelHourlyTick yield site with `call <near_stub>`
-// -> `mov rcx, rbx; mov rax, &SafeHourlyWaitV2; jmp rax` (W^X sealed, preserves exact Win64 CALL
-// unwind frame). Falls back to SpinPauseYieldStub if the call site bytes do not match E8 -> thunk.
+// Near-stub: `mov rcx, rbx; mov rax, &SafeHourlyWaitV2; jmp rax` (W^X sealed, preserves Win64 unwind frame).
 bool InstallHourlyWaitSpinStub(uintptr_t host_base,
                                uint32_t rva_yield_call,
                                uint32_t rva_switch_thunk,
@@ -569,7 +555,6 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
     g_perf_normal_slots = static_cast<uint32_t>(
         std::max<int32_t>(eng::os::ComputeSafeNormalWorkerCap(eng::os::GetTopologyInfo()), 2));
 
-    // 1. CTask::Wait P-WCH v2.0 WAITPKG backoff hook + DoAIHourlyUpdates V2 yield stub
     if (cfg.task_wait_backoff && s.rva_task_wait && s.near_task_wait >= 5 &&
         s.off_task_impl != 0 && s.off_task_state != 0) {
         g_off_task_impl  = s.off_task_impl;
@@ -593,7 +578,6 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
         }
     }
 
-    // 2. CTaskManager::Init worker count cap hook
     if ((cfg.normal_worker_cap >= 0 || cfg.low_worker_cap >= 0) &&
         s.rva_task_init && s.near_task_init >= 5) {
         const uintptr_t addr = host_base + s.rva_task_init;
@@ -610,7 +594,6 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
         }
     }
 
-    // 3. CTaskManager::WorkerEntry P-Core / E-Core steering hook
     if (cfg.pin_hybrid_cores && s.rva_worker_entry && s.near_worker_entry >= 5 &&
         s.off_worker_priority != 0) {
         g_off_worker_prio = s.off_worker_priority;
@@ -628,7 +611,6 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
         }
     }
 
-    // 4. CTaskManager::TryPopOrSleep P-WCH v2.0 Zero-Lock Fast-Pop + WAITPKG Spin-Hold + scout backoff
     if (cfg.worker_scout_yield && s.rva_worker_try_pop && s.near_worker_try_pop >= 5 &&
         s.off_worker_priority != 0) {
         g_off_worker_prio = s.off_worker_priority;
@@ -655,11 +637,9 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
                 ? (g_tsc_per_us * static_cast<uint64_t>(std::min<uint32_t>(perf_us / 4u, 200u)))
                 : 0ULL;
         } else if (g_has_waitpkg) {
-            // WAITPKG C0.2 puts idle workers into low-power wait without downclocking P-cores
             g_spin_hold_perf_tsc = g_tsc_per_us * 350ULL;
             g_spin_hold_eff_tsc  = g_tsc_per_us * 80ULL;
         } else {
-            // Non-WAITPKG CPUs: brief P-core active-only hold to catch back-to-back barriers without burn
             g_spin_hold_perf_tsc = g_tsc_per_us * 32ULL;
             g_spin_hold_eff_tsc  = 0ULL;
         }

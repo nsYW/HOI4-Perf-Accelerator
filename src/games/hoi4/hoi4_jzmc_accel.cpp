@@ -22,9 +22,6 @@
 namespace hoi4_accel {
 namespace {
 
-// =============================================================================
-// Lock-Free Per-Thread Telemetry Shards (Zero Cross-Core Cache-Line Bouncing)
-// =============================================================================
 constexpr uint32_t kStatShards = 128u;
 
 struct alignas(64) JzmcStatShard {
@@ -89,9 +86,6 @@ __forceinline void FlushLocalShadowBatches() noexcept {
     }
 }
 
-// =============================================================================
-// Global Epochs & Shared Binary Types
-// =============================================================================
 alignas(64) std::atomic<uint32_t> g_session_epoch{1u};
 
 struct ModEntry {
@@ -162,9 +156,6 @@ __forceinline bool InstallOneInlineHook(uintptr_t base,
     return true;
 }
 
-// =============================================================================
-// D1: J-ZMC 512B Modifier Shadow + Range-Reject + SSE2 Small Scan + AddToModifier
-// =============================================================================
 using FnGetDlcMask       = uint32_t(__fastcall*)();
 using FnCountryCalcMod   = void(__fastcall*)(uint8_t* ctry);
 using FnModAddSingle     = void(__fastcall*)(uint8_t* mod, const ModEntry* pair, int64_t scale);
@@ -197,7 +188,6 @@ FnModClear            g_orig_mod_clear     = nullptr;
 FnModDtor             g_orig_mod_dtor      = nullptr;
 FnDynModAddTo         g_orig_dyn_mod_add_to = nullptr;
 
-// Dynamically verified helper pointers for CDynamicModifierContainer::AddToModifier
 FnScopeCtor           g_fn_scope_ctor      = nullptr;
 FnScopeDtor           g_fn_scope_dtor      = nullptr;
 FnScopeSetCountry     g_fn_scope_set_ctry  = nullptr;
@@ -216,7 +206,6 @@ alignas(64) std::atomic_flag  g_mod_flags_reset_lock = ATOMIC_FLAG_INIT;
 std::atomic<const uint8_t*>   g_cached_db_ptr{nullptr};
 std::atomic<uint32_t>         g_cached_dlc_mask{0xFFFFFFFFu};
 
-// Separate L1-resident 8 KB tag array so non-country modifiers reject in 1 L1 cache line.
 alignas(64) std::atomic<uintptr_t> g_shadow_keys[kShadowSlots]{};
 alignas(64) std::atomic_flag       g_shadow_write_lock = ATOMIC_FLAG_INIT;
 std::atomic<uint32_t>              g_shadow_active_hint{0u};
@@ -263,7 +252,6 @@ __declspec(noinline) bool PopulateAndApplyModFlagSlow(
     const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
     const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
 
-    // Refresh flag cache cleanly if g_ModDefDB pointer or DLC mask changed.
     const uint8_t* const prev_db = g_cached_db_ptr.load(std::memory_order_acquire);
     const uint32_t prev_dlc = g_cached_dlc_mask.load(std::memory_order_relaxed);
     if (prev_db != db || prev_dlc != cur_dlc) {
@@ -424,7 +412,6 @@ void InvalidateShadowInternal(const void* mod) noexcept {
     const uintptr_t key = reinterpret_cast<uintptr_t>(mod);
     const uint32_t s0 = HashPtrU32(key, kShadowMask);
 
-    // Lock-free 1-cache-line fast reject for temporary / non-country modifiers.
     bool found_any = false;
     for (uint32_t p = 0u; p < kShadowProbe; ++p) {
         if (g_shadow_keys[(s0 + p) & kShadowMask].load(std::memory_order_acquire) == key) {
@@ -484,7 +471,6 @@ void __fastcall DetourModifierDtor(uint8_t* mod) noexcept {
     g_orig_mod_dtor(mod);
 }
 
-// Helper for CDynamicModifierContainer::AddToModifier scope target binding
 __forceinline void BindContainerScopeTarget(void* scope, const uint8_t* container) noexcept {
     const uint8_t* const p08 = *reinterpret_cast<const uint8_t* const*>(container + 0x08);
     if (p08 != nullptr) {
@@ -545,7 +531,6 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
         if (need_breakdown && n_vals > 0) {
             // Breakdown mode (dst_wrapper+0xBC > 0) with dynamic scripted values:
             // delegate only this single entry to vanilla before evaluating trig->v[3]
-            // or g_fn_eval_sv to avoid double evaluation while preserving tooltips.
             alignas(16) uint8_t single_c[0x48]{};
             std::memcpy(single_c, container, 0x28u);
             *reinterpret_cast<uint8_t**>(single_c + 0x28) = entry;
@@ -615,7 +600,6 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
     g_fn_scope_dtor(scope_root);
 }
 
-// Dynamically extract and cross-verify CDynamicModifierContainer::AddToModifier helper calls.
 bool ExtractDynModAddToHelpers(uintptr_t base, const hoi4_sigs::ResolvedSigs& sigs) noexcept {
     if (!sigs.rva_dyn_mod_add_to || !sigs.rva_scope_set_ctry || !sigs.rva_scope_dtor ||
         !sigs.rva_weather_mod_add || !sigs.rva_script_val_eval || !sigs.rva_mod_add_single) {
@@ -687,9 +671,6 @@ bool ExtractDynModAddToHelpers(uintptr_t base, const hoi4_sigs::ResolvedSigs& si
     return true;
 }
 
-// =============================================================================
-// D2: Zero-Alloc ScriptVar + Extended ScriptValEval + 16K Immutable Pre-Hash
-// =============================================================================
 using FnGetTempVarMap     = const uint8_t*(__fastcall*)();
 using FnResolveVarMap     = uint8_t*(__fastcall*)(
     const uint8_t* sv, void* scope_ctx, int32_t* out_a, int32_t* out_b,
@@ -804,7 +785,6 @@ __forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
     return -1;
 }
 
-// 16K-entry lock-free write-once-per-session immutable CScriptedValue FNV-1a pre-hash + dyn_map negative bitmask.
 constexpr uint32_t kSvPrehashSlots  = 16384u;
 constexpr uint32_t kSvPrehashMask   = kSvPrehashSlots - 1u;
 constexpr uint64_t kSvPrehashMaxKey = 32ULL;
@@ -871,7 +851,6 @@ __forceinline SvPrehashSlot* LookupOrPublishSvPrehash(
     return nullptr;
 }
 
-// Shared zero-alloc stack variable name builder (returns false if len >= 240 or dynamic prefix unsupported).
 __forceinline bool BuildVarNameOnStack(const uint8_t* sv,
                                        void* scope_ctx,
                                        const uint8_t* idx_sv_arg,
@@ -1041,9 +1020,6 @@ void ExtractSpecialTokenConverter(uintptr_t base, const hoi4_sigs::ResolvedSigs&
     }
 }
 
-// =============================================================================
-// D3: CPdxStringHashMap::Find 64-Entry Direct-Mapped TLS Hash61 Cache
-// =============================================================================
 constexpr uint32_t kStrHashCacheSlots  = 64u;
 constexpr uint32_t kStrHashCacheMask   = kStrHashCacheSlots - 1u;
 constexpr size_t   kStrHashCacheMaxKey = 48u;
@@ -1075,9 +1051,6 @@ __forceinline uint32_t Hash61Exact(const char* s) noexcept {
     return h;
 }
 
-// =============================================================================
-// D4: TradeEligibleScan Canonical Per-Country Cache + L1D-First Partner Filter
-// =============================================================================
 using FnArr24Resize = void(__fastcall*)(uint8_t* arr, int32_t new_size);
 
 const uint8_t* const* g_gamestate_slot    = nullptr;
@@ -1132,15 +1105,12 @@ __forceinline bool IsTradeCountryCanonical(int32_t c_idx,
     }
 
     // One-time per-(country, rels_ptr, rel_cnt, session_epoch) canonical structural verification:
-    // 1) dip+0x2D0->+8 maps to c_idx.
     const uint8_t* const dip_ctry = *reinterpret_cast<const uint8_t* const*>(dip + 0x2D0);
     if (!dip_ctry) return false;
     const uint32_t dip_raw = *reinterpret_cast<const uint32_t*>(dip_ctry + 8);
     const int32_t  dip_idx = (dip_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[dip_raw]);
     if (dip_idx != c_idx) return false;
 
-    // 2) Every rels[k] is non-null, its partner tag (rel+0x50) maps to index k,
-    //    and its owning diplomacy manager (rel+0x1F0) is dip.
     for (int32_t k = 0; k < rel_cnt; ++k) {
         const uint8_t* const rel = rels[k];
         if (!rel) return false;
@@ -1212,10 +1182,6 @@ __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
 }
 
 } // namespace
-
-// =============================================================================
-// Public API Implementations
-// =============================================================================
 
 void PublishJzmcModifierShadow(const void* mod) noexcept {
     PublishShadowInternal(reinterpret_cast<const CModifierView*>(mod));
@@ -1294,7 +1260,6 @@ bool TryJzmcModifierGetValue(const void* mod_raw, uint32_t mod_id, int64_t* out_
         return true;
     }
 
-    // Tier 1: Lock-free J-ZMC 512B bitmask + O(1) SWAR-rank shadow lookup (CCountry+0x5B8)
     if (g_shadow_active_hint.load(std::memory_order_relaxed) != 0u) {
         const uintptr_t key = reinterpret_cast<uintptr_t>(mod);
         const uint32_t s0 = HashPtrU32(key, kShadowMask);
@@ -1356,14 +1321,12 @@ bool TryJzmcModifierGetValue(const void* mod_raw, uint32_t mod_id, int64_t* out_
         }
     }
 
-    // Tier 2: Universal sorted range-reject for ALL CModifier instances
     if (mod_id < data[0].id || mod_id > data[sz - 1].id) {
         *out_val = 0LL;
         IncStat(LocalStats().mod_range_rejects);
         return true;
     }
 
-    // Tier 3: Universal baseline SSE2 4-wide linear scan for small CModifiers (size <= 8)
     if (sz <= 8) {
         const __m128i v_id = _mm_set1_epi32(static_cast<int32_t>(mod_id));
         int32_t i = 0;
@@ -1458,7 +1421,6 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
         return false;
     }
 
-    // 16K immutable CScriptedValue FNV-1a pre-hash + dyn_map negative bitmask slot
     uint32_t base_hash = 0u;
     uint32_t pre_ep_tag = 0u;
     SvPrehashSlot* const pre_slot = LookupOrPublishSvPrehash(sv, base_ptr, base_len, base_hash, pre_ep_tag);
@@ -1470,7 +1432,6 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
         has_hash = true;
     }
 
-    // Step 1: Temp variable map check (when temp-only or scope chain empty)
     if (check_temp) {
         const uint8_t* const tmap = GetTempVarMapFast();
         if (tmap == nullptr) {
@@ -1500,7 +1461,6 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
         return false;
     }
 
-    // Step 2: Resolve scope CVariableMap + check immutable dyn_map negative bitmask
     int32_t out_a = 0, out_b = 0;
     uint64_t p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0;
     const uint8_t* const vm = g_fn_resolve_varmap(
@@ -1536,7 +1496,6 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
         }
     }
 
-    // Step 3: Special token resolution (`a5 != 0`, runs for both vm == nullptr and dyn_map miss)
     if (a5 != 0u) {
         void* const tok = g_fn_sv_special_token(sv, a3);
         if (tok != nullptr) {
@@ -1549,7 +1508,6 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
         }
     }
 
-    // Step 4: Scope variable map direct Robin-Hood probe (always live, immune to unhooked mutators)
     if (vm != nullptr && *reinterpret_cast<const int32_t*>(vm + 0x20) > 0) {
         if (!has_hash) {
             hash_val = algo::Fnv1a32(nptr, static_cast<size_t>(nlen));
@@ -1564,7 +1522,6 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
         }
     }
 
-    // Step 5: Miss -> return constant `?default` (`*(sv + 0x48)`) or 0
     if (def_sv != nullptr) {
         *out = *reinterpret_cast<const int64_t*>(def_sv + 0x40);
         IncStat(LocalStats().sv_eval_ext_hits);
@@ -1725,7 +1682,6 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
             const bool canonical = IsTradeCountryCanonical(
                 c_idx, c_raw, dip, rels, rel_cnt, tag_to_idx, cur_epoch);
 
-            // Prime 1-stage route prefetch
             const int32_t p4_lim = (rcnt < 4) ? rcnt : 4;
             for (int32_t p = 0; p < p4_lim; ++p) {
                 if (uint8_t* const rp = routes[p]) {
@@ -1869,7 +1825,6 @@ void InstallJzmcAccelHooks(uintptr_t base,
                            const hoi4_sigs::ResolvedSigs& sigs,
                            uint32_t& hooks_installed,
                            uint32_t& hooks_failed) noexcept {
-    // Bind read-only runtime pointers from ResolvedSigs
     g_mod_def_db_slot    = sigs.rva_mod_def_db_ptr  ? reinterpret_cast<const uint8_t* const*>(base + sigs.rva_mod_def_db_ptr)  : nullptr;
     g_dlc_mask_fn_slot   = sigs.rva_dlc_mask_fn_ptr ? reinterpret_cast<FnGetDlcMask const*>(base + sigs.rva_dlc_mask_fn_ptr)   : nullptr;
     g_hoi4_tls_index_slot = sigs.rva_hoi4_tls_index ? reinterpret_cast<const uint32_t*>(base + sigs.rva_hoi4_tls_index)        : nullptr;
@@ -1888,7 +1843,6 @@ void InstallJzmcAccelHooks(uintptr_t base,
 
     ExtractSpecialTokenConverter(base, sigs);
 
-    // D1: J-ZMC Modifier Shadow lifecycle hooks (require all 4 hooks for strict coherency!)
     if (sigs.rva_ctry_calc_modifier && sigs.near_ctry_calc_modifier >= 5u &&
         sigs.rva_mod_add_single && sigs.near_mod_add_single >= 5u &&
         sigs.rva_mod_clear && sigs.near_mod_clear >= 5u &&
@@ -1918,7 +1872,6 @@ void InstallJzmcAccelHooks(uintptr_t base,
         }
     }
 
-    // D1: Non-Tooltip CDynamicModifierContainer::AddToModifier (only hook if all helpers verified!)
     if (sigs.rva_dyn_mod_add_to && sigs.near_dyn_mod_add_to >= 5u &&
         ExtractDynModAddToHelpers(base, sigs)) {
         InstallOneInlineHook(
@@ -1928,7 +1881,6 @@ void InstallJzmcAccelHooks(uintptr_t base,
             hooks_installed, hooks_failed);
     }
 
-    // D2: Zero-Alloc Stack CScriptedValue::GetOrCreateVariable & ClearVariable
     if (sigs.rva_sv_get_or_create_var && sigs.near_sv_get_or_create_var >= 5u &&
         g_fn_varmap_get_or_ins != nullptr) {
         InstallOneInlineHook(
@@ -1948,7 +1900,6 @@ void InstallJzmcAccelHooks(uintptr_t base,
 }
 
 void OnJzmcSessionReset() noexcept {
-    // 1. Invalidate all J-ZMC modifier shadows under writer lock + seqlock
     LockShadowWriter();
     for (uint32_t i = 0u; i < kShadowSlots; ++i) {
         JzmcShadowSlot& slot = g_shadow_slots[i];
@@ -1965,7 +1916,6 @@ void OnJzmcSessionReset() noexcept {
     g_shadow_active_hint.store(0u, std::memory_order_release);
     UnlockShadowWriter();
 
-    // 2. Clear modifier definition flags cache (thread-safe under reset lock)
     while (g_mod_flags_reset_lock.test_and_set(std::memory_order_acquire)) {
         _mm_pause();
     }
@@ -1976,7 +1926,6 @@ void OnJzmcSessionReset() noexcept {
     g_cached_dlc_mask.store(0xFFFFFFFFu, std::memory_order_release);
     g_mod_flags_reset_lock.clear(std::memory_order_release);
 
-    // 3. Clear registered dyn_map descriptors
     while (g_dyn_map_lock.test_and_set(std::memory_order_acquire)) {
         _mm_pause();
     }
@@ -1987,7 +1936,6 @@ void OnJzmcSessionReset() noexcept {
     }
     g_dyn_map_lock.clear(std::memory_order_release);
 
-    // 4. Clear per-country canonical trade cache & O(1) invalidate 16K SvPrehash table
     for (uint32_t i = 0u; i < kTradeCanonSlots; ++i) {
         g_trade_canon[i].epoch_and_cnt.store(0ULL, std::memory_order_relaxed);
     }
@@ -2012,25 +1960,16 @@ void GetJzmcAccelStats(JzmcAccelStats& out) noexcept {
     }
 }
 
-// =============================================================================
-// Offline Bit-Exact Verification Suite (D1 + D2 + D3 + D4)
-// =============================================================================
 bool RunJzmcAccelUnitTests() noexcept {
-    // Save & restore any bound globals so offline test is strictly isolated.
     const auto saved_db_slot   = g_mod_def_db_slot;
     const auto saved_dlc_slot  = g_dlc_mask_fn_slot;
 
-    // --- Test 1: D1 J-ZMC 512B shadow + range-reject + SSE2 small scan + clamp/DLC parity ---
     {
         static uint32_t s_fake_dlc = 0x05u;
         static const FnGetDlcMask s_fake_dlc_fn = +[]() noexcept -> uint32_t { return s_fake_dlc; };
         std::vector<uint8_t> fake_db(1024u * 0x78u, 0u);
-        // ID 10: normal (no DLC, no clamp)
-        // ID 20: clamped [0, 100000] (bit 4 in flags+0x60)
         *reinterpret_cast<uint32_t*>(fake_db.data() + 20u * 0x78u + 0x60u) = (1u << 4u);
-        // ID 30: requires DLC bit 0x02 (not owned -> must return 0!)
         *reinterpret_cast<uint32_t*>(fake_db.data() + 30u * 0x78u + 0x68u) = 0x02u;
-        // ID 400: requires DLC bit 0x04 (owned) + clamped
         *reinterpret_cast<uint32_t*>(fake_db.data() + 400u * 0x78u + 0x60u) = (1u << 4u);
         *reinterpret_cast<uint32_t*>(fake_db.data() + 400u * 0x78u + 0x68u) = 0x04u;
 
@@ -2039,7 +1978,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         g_dlc_mask_fn_slot = &s_fake_dlc_fn;
         OnJzmcSessionReset();
 
-        // 1a. Large modifier with J-ZMC shadow published
         ModEntry large_entries[12]{
             { 10u, 0u, -50000LL },
             { 20u, 0u, 250000LL },  // clamps to 100000
@@ -2064,17 +2002,14 @@ bool RunJzmcAccelUnitTests() noexcept {
         if (!TryJzmcModifierGetValue(&mv_large, 200u, &v) || v != 5000000000LL) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 400u, &v) || v != 0LL) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 900u, &v) || v != 999LL) return false;
-        // Misses inside and outside range
         if (!TryJzmcModifierGetValue(&mv_large, 5u, &v) || v != 0LL) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 999u, &v) || v != 0LL) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 129u, &v) || v != 0LL) return false;
 
-        // Mutation invalidation check
         InvalidateJzmcModifierShadow(&mv_large);
         if (TryJzmcModifierGetValue(&mv_large, 200u, &v)) return false; // sz=12 > 8, no shadow -> must fall back!
         if (!TryJzmcModifierGetValue(&mv_large, 5u, &v) || v != 0LL) return false; // universal range reject still hits!
 
-        // 1b. Small modifier (size <= 8) baseline SSE2 4-wide scan without J-ZMC shadow
         for (int32_t sz = 1; sz <= 8; ++sz) {
             CModifierView mv_small{ large_entries, 16, sz };
             for (int32_t k = 0; k < sz; ++k) {
@@ -2089,9 +2024,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             if (!TryJzmcModifierGetValue(&mv_small, 15u, &miss_v) || miss_v != 0LL) return false;
         }
 
-        // 1c. Mixed modifier with BOTH id < 8192 and id >= 8192:
-        //     id < 8192 MUST hit jzmc_shadow_hits (uniq_sorted preserved!),
-        //     absent id < 8192 MUST hit jzmc_zero_rejects, and id >= 8192 MUST fall back cleanly!
+        // Mixed modifier: id < 8192 uses shadow; id >= 8192 falls back cleanly.
         std::vector<uint8_t> big_db(10000u * 0x78u, 0u);
         *reinterpret_cast<uint32_t*>(big_db.data() + 5000u * 0x78u + 0x60u) = (1u << 4u); // clamped [0, 100000]
         const uint8_t* big_db_ptr = big_db.data();
@@ -2135,7 +2068,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         g_mod_def_db_slot = &db_ptr;
     }
 
-    // --- Test 2: D3 CPdxStringHashMap::Find 64-entry TLS Hash61 cache + live bucket mutation safety ---
     {
         alignas(8) uint8_t val1[0x40]{};
         alignas(8) uint8_t val2[0x40]{};
@@ -2177,7 +2109,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         init_sso(k_miss, "GFX_missing");
 
         void* res = nullptr;
-        // Miss + TLS Hash61 populate + TLS Hash61 hit
         if (!TryFastStrHashMapFind(fake_map, k_ok, &res) || res != val1) return false;
         if (!TryFastStrHashMapFind(fake_map, k_ok, &res) || res != val1) return false;
         if (!TryFastStrHashMapFind(fake_map, k_no, &res) || res != val2) return false;
@@ -2201,7 +2132,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         if (!TryFastStrHashMapFind(fake_map, k_no, &res) || res != nullptr) return false;
     }
 
-    // --- Test 3: D2 SvPrehashSlot SSO key-content change (ABA) & non-constant ?default bail ---
     {
         alignas(16) uint8_t fake_sv[0xB0]{};
         char* const sso_buf = reinterpret_cast<char*>(fake_sv + 0x70);
@@ -2211,7 +2141,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         SvPrehashSlot* const s1 = LookupOrPublishSvPrehash(fake_sv, sso_buf, 9ULL, h1, ep1);
         if (!s1 || h1 != algo::Fnv1a32("alpha_var", 9u)) return false;
 
-        // Same key -> hits cached slot and returns exact hash
         uint32_t h1_again = 0u, ep1_again = 0u;
         SvPrehashSlot* const s1_again = LookupOrPublishSvPrehash(fake_sv, sso_buf, 9ULL, h1_again, ep1_again);
         if (s1_again != s1 || h1_again != h1 || ep1_again != ep1) return false;
@@ -2223,7 +2152,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         const uint32_t exp_h2 = algo::Fnv1a32("omega_var", 9u);
         if (s2 != nullptr || h2 != exp_h2 || h2 == h1) return false;
 
-        // Long key (> 32 bytes) -> bypasses cache cleanly and computes exact FNV-1a
         const char* const long_key = "this_scripted_variable_name_exceeds_thirty_two_bytes";
         uint32_t h_long = 0u, ep_long = 0u;
         SvPrehashSlot* const s_long = LookupOrPublishSvPrehash(
@@ -2241,7 +2169,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         if (TryFastScriptValEvalExt(eval_sv, &eval_out, nullptr, nullptr, 0u)) return false;
     }
 
-    // --- Test 4: D4 Canonical L1D-first TradeEligibleScan (asymmetric trade influence + non-canonical fallback) ---
     {
         const auto saved_gs_slot    = g_gamestate_slot;
         const auto saved_off_tag    = g_off_gs_tag_to_idx;
@@ -2263,7 +2190,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             a->size = new_sz;
         };
 
-        // 3 countries: idx 0 (dummy), idx 1 (self, raw=1), idx 2 (partner A, raw=2), idx 3 (partner B, raw=3)
         uint32_t tag_to_idx[8]{ 0u, 1u, 2u, 3u, 0u, 0u, 0u, 0u };
         alignas(16) uint8_t ctry0[0x1210]{};
         alignas(16) uint8_t ctry1[0x1210]{};
@@ -2273,10 +2199,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         *reinterpret_cast<uint32_t*>(ctry2 + 8) = 2u;
         *reinterpret_cast<uint32_t*>(ctry3 + 8) = 3u;
 
-        // Deliberately asymmetric trade influence:
         // ctry1 has c_ti_cnt == 0 (proving we must check partner's ti_arr[c_idx], NOT self's!)
-        // ctry2 has ti_arr[1] = 500 > 0 (eligible!)
-        // ctry3 has ti_arr[1] = 0 (filtered out in L1D without touching rel3!)
         int64_t ti2[4]{ 0LL, 500LL, 0LL, 0LL };
         int64_t ti3[4]{ 0LL, 0LL,   0LL, 0LL };
         *reinterpret_cast<int32_t*>(ctry1 + 0xFC) = 0;
@@ -2345,18 +2268,15 @@ bool RunJzmcAccelUnitTests() noexcept {
         } ctx{ &src_hdr, &out_arr, &r13_obj, &spin };
         const int32_t rng[2]{ 0, 1 };
 
-        // Pass 1 (verifies & caches canonical) + Pass 2 (hits TradeCanonSlot cache)
         if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
         if (total_atom.load() != 1 || out_arr.size != 1 || s_out_vec[0].route != route_to_2) return false;
         if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
         if (total_atom.load() != 2 || out_arr.size != 2 || s_out_vec[1].route != route_to_2) return false;
 
-        // Block rel2 via +0x260 -> must reject cleanly
         *reinterpret_cast<uint64_t*>(rel2 + 0x260) = 1ULL;
         if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
         if (total_atom.load() != 2 || out_arr.size != 2) return false;
 
-        // Non-canonical fallback (null slot in rels1[3] + session reset) -> exact parity
         *reinterpret_cast<uint64_t*>(rel2 + 0x260) = 0ULL;
         rels1[3] = nullptr;
         OnJzmcSessionReset();
