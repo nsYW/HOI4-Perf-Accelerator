@@ -1252,6 +1252,8 @@ uint32_t*             g_attr_rand_count_ptr          = nullptr;
 const uint32_t*       g_attr_rand_seed_ptr           = nullptr;
 
 // Dynamically verified offsets for inlined IsPlayerCountry (0x00D414C0) & TagGetIndex (0x00C0A4E0).
+uint32_t              g_off_attr_equip_rel           = 0x308u; // 0x308 (1.20.1) / 0x310 (1.20.2+)
+uint32_t              g_off_attr_sub138_rel          = 0x2B0u; // 0x2B0 (1.20.1) / 0x2B8 (1.20.2+)
 bool                  g_attr_inline_tag_ok           = false;
 uint32_t              g_attr_off_tag_map             = 0x340u;
 uint32_t              g_attr_off_player_cnt          = 0x104u;
@@ -1569,7 +1571,7 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
             if (*reinterpret_cast<const int64_t*>(pf_slot + 8) >= 100000LL) {
                 const uint8_t* const pf_et = *reinterpret_cast<const uint8_t* const*>(pf_slot);
                 if (pf_et != nullptr) {
-                    _mm_prefetch(reinterpret_cast<const char*>(pf_et + 0x308), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(pf_et + g_off_attr_equip_rel), _MM_HINT_T0);
                 }
             }
         }
@@ -1587,13 +1589,13 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
         if (!has_rel_bonus) {
             const uint8_t* const sub138 = *reinterpret_cast<const uint8_t* const*>(army + 0x138);
             if (sub138 != nullptr) {
-                rel_bonus = *reinterpret_cast<const int64_t*>(sub138 + 0x2B0) + 100000LL;
+                rel_bonus = *reinterpret_cast<const int64_t*>(sub138 + g_off_attr_sub138_rel) + 100000LL;
             }
             has_rel_bonus = true;
         }
 
         uint8_t* const equip_type = *reinterpret_cast<uint8_t* const*>(slot_ptr);
-        int64_t eq_rel = *reinterpret_cast<const int64_t*>(equip_type + 0x308);
+        int64_t eq_rel = *reinterpret_cast<const int64_t*>(equip_type + g_off_attr_equip_rel);
         if (eq_rel > 100000LL) {
             eq_rel = 100000LL;
         }
@@ -1913,10 +1915,25 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     }
     uint32_t lam_calls[10]{};
     uint32_t lam_n = 0u;
+    uint32_t eq_rel_off = 0u;
+    uint32_t sub138_rel_off = 0u;
     size_t loff = 0u;
     while (loff < sizeof(lam_code)) {
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(lam_code + loff, sizeof(lam_code) - loff);
         if (ins.len == 0u || loff + ins.len > sizeof(lam_code)) break;
+        const uint8_t* lp = lam_code + loff;
+        // mov rax, qword ptr [r14 + disp32] -> 49 8B 86 <disp32> (CEquipmentType::reliability)
+        if (!eq_rel_off && ins.len == 7u && lp[0] == 0x49u && lp[1] == 0x8Bu && lp[2] == 0x86u) {
+            uint32_t d = 0u;
+            std::memcpy(&d, lp + 3u, 4u);
+            if (d >= 0x240u && d <= 0x480u) eq_rel_off = d;
+        }
+        // mov rax, qword ptr [rcx + disp32] -> 48 8B 81 <disp32> (sub138 reliability bonus)
+        if (eq_rel_off && !sub138_rel_off && ins.len == 7u && lp[0] == 0x48u && lp[1] == 0x8Bu && lp[2] == 0x81u) {
+            uint32_t d = 0u;
+            std::memcpy(&d, lp + 3u, 4u);
+            if (d >= 0x200u && d <= 0x400u) sub138_rel_off = d;
+        }
         if (ins.is_direct_call_rel32 && lam_n < 10u) {
             uint32_t tgt = 0u;
             if (sig_x64::ExtractCallRel32Target(lam_code + loff, ins.len, lambda_rva + static_cast<uint32_t>(loff), tgt)) {
@@ -1925,9 +1942,11 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         }
         loff += ins.len;
     }
-    if (lam_n < 7u) {
+    if (lam_n < 7u || !eq_rel_off || !sub138_rel_off) {
         return false;
     }
+    g_off_attr_equip_rel  = eq_rel_off;
+    g_off_attr_sub138_rel = sub138_rel_off;
     const uint32_t prng_rva = lam_calls[0];
     const uint32_t calc_loss_rva = lam_calls[1];
 

@@ -4148,6 +4148,7 @@ FnAirWingCheck         g_air_wing_check3     = nullptr; // 0x01008470
 FnAirWingStat          g_air_wing_stat       = nullptr; // 0x00FE73D0
 const int64_t* const*  g_air_table_slot      = nullptr; // 0x033ED5B0
 const int64_t*         g_air_mult_ptr        = nullptr; // 0x033EB4C8
+uint32_t               g_off_airwing_supply  = 0x5B8u;  // 0x5B8 (1.20.1) / 0x5C0 (1.20.2+)
 
 void __fastcall DetourAirBaseUpdate(uint8_t* airbase, const uint8_t* arg2, int64_t cap_arg) noexcept {
     *reinterpret_cast<int64_t*>(airbase + 0xE0) = 0;
@@ -4211,7 +4212,7 @@ void __fastcall DetourAirBaseUpdate(uint8_t* airbase, const uint8_t* arg2, int64
             sum_e0 += (t1 * tbl_val) / 100000LL;
 
             const int64_t w7c = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(w + 0x7C));
-            const int64_t w5b = *reinterpret_cast<const int64_t*>(w + 0x5B8);
+            const int64_t w5b = *reinterpret_cast<const int64_t*>(w + g_off_airwing_supply);
             sum_e8 += ((w7c * w5b) * 100000LL) / 100000LL;
         }
     }
@@ -6478,6 +6479,7 @@ using FnAirWingFlagSum   = int32_t(__fastcall*)(const uint8_t* ctry, uint64_t fl
 using FnAirGetBasesList  = const uint8_t*(__fastcall*)(const uint8_t* ctry);
 FnAirWingFlagSum  g_orig_air_wing_flag_sum = nullptr;
 FnAirGetBasesList g_air_get_bases_list     = nullptr;
+uint32_t          g_off_airwing_def_flags  = 0x5A8u; // 0x5A8 (1.20.1) / 0x5B0 (1.20.2+)
 
 int32_t __fastcall DetourAirWingFlagSum(const uint8_t* ctry, uint64_t flag_mask) noexcept {
     const uint8_t* const list = g_air_get_bases_list(ctry);
@@ -6503,7 +6505,7 @@ int32_t __fastcall DetourAirWingFlagSum(const uint8_t* ctry, uint64_t flag_mask)
         for (; wcur != wend; ++wcur) {
             const uint8_t* const w   = *wcur;
             const uint8_t* const def = *reinterpret_cast<const uint8_t* const*>(w + 0x20);
-            if ((*reinterpret_cast<const uint64_t*>(def + 0x5A8) & flag_mask) == 0ULL) continue;
+            if ((*reinterpret_cast<const uint64_t*>(def + g_off_airwing_def_flags) & flag_mask) == 0ULL) continue;
             // Inlined 0x00FE3F70: sum dword [squad + 0x7C]
             const uint8_t* const* scur = *reinterpret_cast<const uint8_t* const* const*>(w + 0x28);
             const uint8_t* const* const send = scur + *reinterpret_cast<const int32_t*>(w + 0x34);
@@ -8186,6 +8188,10 @@ uint8_t __fastcall DetourTriggerIsValid(const uint8_t* trig, void* scope) noexce
 }
 
 // SortedEquipRatio16 (0x01099840) & SortedEquipRatio24 (0x01099740)
+uint32_t g_off_equip_ratio_key = 0x478u; // 0x478 (1.20.1) / 0x480 (1.20.2+)
+uint32_t g_off_subunit_arch    = 0x538u; // 0x538 (1.20.1) / 0x540 (1.20.2+)
+uint32_t g_off_arch_parent     = 0x548u; // 0x548 (1.20.1) / 0x550 (1.20.2+)
+
 template <size_t OtherStride, size_t OtherValOff>
 int64_t* __fastcall DetourSortedEquipRatio(
     const uint8_t* self, int64_t* out, const uint8_t* other) noexcept {
@@ -8206,18 +8212,19 @@ int64_t* __fastcall DetourSortedEquipRatio(
 
     int64_t sum_num = 0LL;
     int64_t sum_den = 0LL;
+    const uint32_t key_off = g_off_equip_ratio_key;
 
     for (int32_t i = 0; i < n_other; ++i) {
         const uint8_t* const o_obj = *reinterpret_cast<const uint8_t* const*>(cur_o);
         sum_den += *reinterpret_cast<const int64_t*>(cur_o + OtherValOff);
-        const int32_t key = *reinterpret_cast<const int32_t*>(o_obj + 0x478);
+        const int32_t key = *reinterpret_cast<const int32_t*>(o_obj + key_off);
         int32_t lo = 0;
         int32_t hi = n_self;
         while (lo < hi) {
             const int32_t mid = lo + ((hi - lo) >> 1);
             const uint8_t* const s_obj = *reinterpret_cast<const uint8_t* const*>(
                 self_data + static_cast<int64_t>(mid) * 0x18LL);
-            if (*reinterpret_cast<const int32_t*>(s_obj + 0x478) < key) {
+            if (*reinterpret_cast<const int32_t*>(s_obj + key_off) < key) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -8226,7 +8233,7 @@ int64_t* __fastcall DetourSortedEquipRatio(
         if (lo < n_self) {
             const uint8_t* const entry = self_data + static_cast<int64_t>(lo) * 0x18LL;
             const uint8_t* const s_obj = *reinterpret_cast<const uint8_t* const*>(entry);
-            if (*reinterpret_cast<const int32_t*>(s_obj + 0x478) == key) {
+            if (*reinterpret_cast<const int32_t*>(s_obj + key_off) == key) {
                 sum_num += *reinterpret_cast<const int64_t*>(entry + 0x10);
             }
         }
@@ -8352,10 +8359,10 @@ uint8_t __fastcall DetourSubUnitMatchesList(const uint8_t* sub_unit, const uint8
     }
     const int32_t* const data = *reinterpret_cast<const int32_t* const*>(list);
     const int32_t id0 = *reinterpret_cast<const int32_t*>(sub_unit + 8);
-    const uint8_t* const arch = *reinterpret_cast<const uint8_t* const*>(sub_unit + 0x538);
-    const int32_t id1 = *reinterpret_cast<const int32_t*>(arch + 8);
-    const uint8_t* const parent = *reinterpret_cast<const uint8_t* const*>(arch + 0x548);
-    const int32_t id2 = *reinterpret_cast<const int32_t*>(parent + 8);
+    const uint8_t* const arch = *reinterpret_cast<const uint8_t* const*>(sub_unit + g_off_subunit_arch);
+    const int32_t id1 = arch ? *reinterpret_cast<const int32_t*>(arch + 8) : id0;
+    const uint8_t* const parent = arch ? *reinterpret_cast<const uint8_t* const*>(arch + g_off_arch_parent) : nullptr;
+    const int32_t id2 = parent ? *reinterpret_cast<const int32_t*>(parent + 8) : id1;
 
     if (algo::SimdAnyOf3Int32_SSE2(data, n, id0, id1, id2)) {
         return 1u;
@@ -9742,10 +9749,46 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         g_air_wing_stat   = reinterpret_cast<FnAirWingStat>(host_base + s.rva_air_wing_stat);
         g_air_table_slot  = reinterpret_cast<const int64_t* const*>(host_base + s.rva_air_table_ptr);
         g_air_mult_ptr    = reinterpret_cast<const int64_t*>(host_base + s.rva_air_mult_ptr);
+        // Dynamically decode CAirWing supply offset (0x5B8 on 1.20.1 / 0x5C0 on 1.20.2+) from AirBaseUpdate's 2nd wing callee.
+        bool air_off_ok = false;
+        uint8_t ab_code[0x1C0]{};
+        if (eng::patch::SafeReadBytes(host_base + s.rva_airbase_update, ab_code, sizeof(ab_code))) {
+            // Find `add qword ptr [rdi + 0xE8], rax` (48 01 87 E8 00 00 00) and the E8 call immediately preceding it.
+            for (size_t k = 16u; k + 7u <= sizeof(ab_code); ++k) {
+                if (ab_code[k] == 0x48u && ab_code[k + 1] == 0x01u && ab_code[k + 2] == 0x87u &&
+                    ab_code[k + 3] == 0xE8u && ab_code[k + 4] == 0x00u && ab_code[k + 5] == 0x00u && ab_code[k + 6] == 0x00u) {
+                    for (size_t b = 5u; b <= 18u && k >= b; ++b) {
+                        if (ab_code[k - b] == 0xE8u) {
+                            int32_t rel = 0;
+                            std::memcpy(&rel, ab_code + (k - b) + 1u, 4u);
+                            const uintptr_t hlp = host_base + s.rva_airbase_update + (k - b) + 5u + rel;
+                            uint8_t h_code[0xE0]{};
+                            if (eng::patch::SafeReadBytes(hlp, h_code, sizeof(h_code))) {
+                                for (size_t j = 0u; j + 8u <= sizeof(h_code); ++j) {
+                                    // imul rax, qword ptr [rbx + disp32] -> 48 0F AF 83 <disp32>
+                                    if (h_code[j] == 0x48u && h_code[j + 1] == 0x0Fu &&
+                                        h_code[j + 2] == 0xAFu && h_code[j + 3] == 0x83u) {
+                                        uint32_t disp = 0u;
+                                        std::memcpy(&disp, h_code + j + 4u, 4u);
+                                        if (disp >= 0x400u && disp <= 0x800u) {
+                                            g_off_airwing_supply = disp;
+                                            air_off_ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         const uintptr_t addr = host_base + s.rva_airbase_update;
         const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
         void* orig = nullptr;
-        if (eng::patch::InstallInlineAuto("HOI4_AirBaseUpdate",
+        if (air_off_ok && eng::patch::InstallInlineAuto("HOI4_AirBaseUpdate",
                                           addr,
                                           s.near_airbase_update,
                                           abs_len ? abs_len : 14,
@@ -10396,11 +10439,31 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                      reinterpret_cast<void**>(&g_orig_sup_prov_collect));
         }
 
-        if (g_gamestate_slot && s.off_gs_tag_to_idx && s.rva_air_get_bases_list) {
-            g_air_get_bases_list = reinterpret_cast<FnAirGetBasesList>(host_base + s.rva_air_get_bases_list);
-            hook_w18("HOI4_AirWingFlagSum", s.rva_air_wing_flag_sum, s.near_air_wing_flag_sum,
-                     reinterpret_cast<void*>(&DetourAirWingFlagSum),
-                     reinterpret_cast<void**>(&g_orig_air_wing_flag_sum));
+        if (g_gamestate_slot && s.off_gs_tag_to_idx && s.rva_air_get_bases_list && s.rva_air_wing_flag_sum) {
+            bool aw_off_ok = false;
+            uint8_t aw_code[0x120]{};
+            if (eng::patch::SafeReadBytes(host_base + s.rva_air_wing_flag_sum, aw_code, sizeof(aw_code))) {
+                for (size_t k = 0u; k + 14u <= sizeof(aw_code); ++k) {
+                    if (aw_code[k] == 0x48u && aw_code[k + 1] == 0x8Bu && aw_code[k + 2] == 0x0Bu &&
+                        aw_code[k + 3] == 0x48u && aw_code[k + 4] == 0x8Bu && aw_code[k + 5] == 0x41u &&
+                        aw_code[k + 6] == 0x20u && aw_code[k + 7] == 0x48u && aw_code[k + 8] == 0x85u &&
+                        aw_code[k + 9] == 0xA8u) {
+                        uint32_t disp = 0u;
+                        std::memcpy(&disp, aw_code + k + 10u, 4u);
+                        if (disp >= 0x400u && disp <= 0x800u) {
+                            g_off_airwing_def_flags = disp;
+                            aw_off_ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (aw_off_ok) {
+                g_air_get_bases_list = reinterpret_cast<FnAirGetBasesList>(host_base + s.rva_air_get_bases_list);
+                hook_w18("HOI4_AirWingFlagSum", s.rva_air_wing_flag_sum, s.near_air_wing_flag_sum,
+                         reinterpret_cast<void*>(&DetourAirWingFlagSum),
+                         reinterpret_cast<void**>(&g_orig_air_wing_flag_sum));
+            }
         }
 
         if (g_gamestate_slot && s.off_gs_tag_to_idx &&
@@ -10585,10 +10648,32 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                      reinterpret_cast<void**>(&g_orig_trigger_is_valid));
         }
 
-        hook_w25("HOI4_SortedEquipRatio16", s.rva_sorted_equip_ratio16, s.near_sorted_equip_ratio16,
-                 reinterpret_cast<void*>(&DetourSortedEquipRatio<0x10u, 0x08u>), nullptr);
-        hook_w25("HOI4_SortedEquipRatio24", s.rva_sorted_equip_ratio24, s.near_sorted_equip_ratio24,
-                 reinterpret_cast<void*>(&DetourSortedEquipRatio<0x18u, 0x10u>), nullptr);
+        {
+            uint32_t eq_key16 = 0u, eq_key24 = 0u;
+            uint8_t rcode[0x60]{};
+            if (s.rva_sorted_equip_ratio16 &&
+                eng::patch::SafeReadBytes(host_base + s.rva_sorted_equip_ratio16, rcode, sizeof(rcode)) &&
+                rcode[0x47] == 0x8Bu && rcode[0x48] == 0x99u) {
+                std::memcpy(&eq_key16, rcode + 0x49, 4u);
+            }
+            if (s.rva_sorted_equip_ratio24 &&
+                eng::patch::SafeReadBytes(host_base + s.rva_sorted_equip_ratio24, rcode, sizeof(rcode)) &&
+                rcode[0x47] == 0x8Bu && rcode[0x48] == 0x99u) {
+                std::memcpy(&eq_key24, rcode + 0x49, 4u);
+            }
+            const uint32_t eq_key = eq_key16 ? eq_key16 : eq_key24;
+            if (eq_key >= 0x380u && eq_key <= 0x700u) {
+                g_off_equip_ratio_key = eq_key;
+                if (eq_key16 == eq_key) {
+                    hook_w25("HOI4_SortedEquipRatio16", s.rva_sorted_equip_ratio16, s.near_sorted_equip_ratio16,
+                             reinterpret_cast<void*>(&DetourSortedEquipRatio<0x10u, 0x08u>), nullptr);
+                }
+                if (eq_key24 == eq_key) {
+                    hook_w25("HOI4_SortedEquipRatio24", s.rva_sorted_equip_ratio24, s.near_sorted_equip_ratio24,
+                             reinterpret_cast<void*>(&DetourSortedEquipRatio<0x18u, 0x10u>), nullptr);
+                }
+            }
+        }
 
         if (s.rva_decision_nochecks && s.rva_prof_enabled_flag &&
             s.rva_scope_ctor && s.rva_scope_set_ctry && s.rva_scope_dtor) {
@@ -10624,10 +10709,37 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
 
         if (s.rva_cat_id_to_mask && s.rva_subunit_cat_mask) {
-            g_fn_cat_id_to_mask   = reinterpret_cast<FnCatIdToMask>(host_base + s.rva_cat_id_to_mask);
-            g_fn_subunit_cat_mask = reinterpret_cast<FnSubUnitCatMask>(host_base + s.rva_subunit_cat_mask);
-            hook_w26("HOI4_SubUnitMatchesList", s.rva_subunit_matches_list, s.near_subunit_matches_list,
-                     reinterpret_cast<void*>(&DetourSubUnitMatchesList), nullptr);
+            bool sub_off_ok = false;
+            uint8_t su_code[0x100]{};
+            if (s.rva_subunit_matches_list &&
+                eng::patch::SafeReadBytes(host_base + s.rva_subunit_matches_list, su_code, sizeof(su_code))) {
+                uint32_t arch_off = 0u, parent_off = 0u;
+                for (size_t k = 0u; k + 7u <= sizeof(su_code); ++k) {
+                    // mov rax, qword ptr [rbp + disp32] -> 48 8B 85 <disp32>
+                    if (!arch_off && su_code[k] == 0x48u && su_code[k + 1] == 0x8Bu && su_code[k + 2] == 0x85u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, su_code + k + 3u, 4u);
+                        if (d >= 0x400u && d <= 0x800u) arch_off = d;
+                    }
+                    // mov rax, qword ptr [rax + disp32] -> 48 8B 80 <disp32>
+                    if (arch_off && !parent_off && su_code[k] == 0x48u && su_code[k + 1] == 0x8Bu && su_code[k + 2] == 0x80u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, su_code + k + 3u, 4u);
+                        if (d >= 0x400u && d <= 0x800u) parent_off = d;
+                    }
+                }
+                if (arch_off && parent_off) {
+                    g_off_subunit_arch = arch_off;
+                    g_off_arch_parent  = parent_off;
+                    sub_off_ok = true;
+                }
+            }
+            if (sub_off_ok) {
+                g_fn_cat_id_to_mask   = reinterpret_cast<FnCatIdToMask>(host_base + s.rva_cat_id_to_mask);
+                g_fn_subunit_cat_mask = reinterpret_cast<FnSubUnitCatMask>(host_base + s.rva_subunit_cat_mask);
+                hook_w26("HOI4_SubUnitMatchesList", s.rva_subunit_matches_list, s.near_subunit_matches_list,
+                         reinterpret_cast<void*>(&DetourSubUnitMatchesList), nullptr);
+            }
         }
 
         if (s.rva_hoi4_tls_index) {

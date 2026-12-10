@@ -3606,9 +3606,12 @@ void ResolveWave18And19Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
         });
 
         static constexpr uint8_t kPatAwSum[] = {
-            0x48, 0x8B, 0x0B, 0x48, 0x8B, 0x41, 0x20, 0x48, 0x85, 0xA8, 0xA8, 0x05, 0x00, 0x00
+            0x48, 0x8B, 0x0B, 0x48, 0x8B, 0x41, 0x20, 0x48, 0x85, 0xA8, 0x00, 0x00, 0x00, 0x00
         };
-        ForEachRawTextMatch(pe, kPatAwSum, nullptr, sizeof(kPatAwSum), [&](uint32_t i) {
+        static constexpr uint8_t kMaskAwSum[] = {
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1
+        };
+        ForEachRawTextMatch(pe, kPatAwSum, kMaskAwSum, sizeof(kPatAwSum), [&](uint32_t i) {
             if (out.rva_air_wing_flag_sum) return false;
             const uint32_t fn = ResolveRootFunctionRva(pe, pe.text.va + i);
             if (fn) {
@@ -4322,7 +4325,11 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
             };
             ForEachRawTextMatch(pe, kPat, nullptr, sizeof(kPat), [&](uint32_t i) {
                 if (i + 0x200u > tsz) return true;
-                if (t[i + 0x47u] != 0x8Bu || t[i + 0x48u] != 0x99u || t[i + 0x49u] != 0x78u || t[i + 0x4Au] != 0x04u) return true;
+                if (t[i + 0x47u] != 0x8Bu || t[i + 0x48u] != 0x99u ||
+                    t[i + 0x4Bu] != 0x00u || t[i + 0x4Cu] != 0x00u) return true;
+                uint32_t eq_key_off = 0u;
+                std::memcpy(&eq_key_off, t + i + 0x49u, 4u);
+                if (eq_key_off < 0x380u || eq_key_off > 0x700u) return true;
                 const uint32_t r = pe.text.va + i;
                 if (t[i + 0x43u] == 0x4Cu && t[i + 0x44u] == 0x03u && t[i + 0x45u] == 0x4Fu && t[i + 0x46u] == 0x08u &&
                     t[i + 0x88u] == 0x48u && t[i + 0x89u] == 0x83u && t[i + 0x8Au] == 0xC7u && t[i + 0x8Bu] == 0x10u) {
@@ -6351,13 +6358,19 @@ void ResolveMpTransferTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
     if (!done_p || std::memcmp(done_p, kIsDoneBytes, sizeof(kIsDoneBytes)) != 0) return;
 
     uint32_t rb = 0, re = 0;
-    if (!pe.LookupFunction(rx_fn, rb, re) || re <= rb || (re - rb) < 0x40u) return;
-    const uint8_t* rp = pe.RvaToPtr(rb, 0x40u);
+    if (!pe.LookupFunction(rx_fn, rb, re) || re <= rb || (re - rb) < 0x60u) return;
+    const uint8_t* rp = pe.RvaToPtr(rb, 0x60u);
     if (!rp) return;
     static constexpr uint8_t kRxIncAck[] = { 0xFF, 0x81, 0x88, 0x00, 0x00, 0x00 };
     static constexpr uint8_t kRxDecFlt[] = { 0xFF, 0x89, 0x80, 0x00, 0x00, 0x00 };
-    if (find_seq(rp, 0x40u, kRxIncAck, sizeof(kRxIncAck)) < 0 ||
-        find_seq(rp, 0x40u, kRxDecFlt, sizeof(kRxDecFlt)) < 0) {
+    static constexpr uint8_t kRxDecFltClamped[] = {
+        0x8B, 0x81, 0x80, 0x00, 0x00, 0x00,
+        0x85, 0xC0, 0x7E, 0x08, 0xFF, 0xC8,
+        0x89, 0x81, 0x80, 0x00, 0x00, 0x00
+    };
+    if (find_seq(rp, 0x60u, kRxIncAck, sizeof(kRxIncAck)) < 0 ||
+        (find_seq(rp, 0x60u, kRxDecFlt, sizeof(kRxDecFlt)) < 0 &&
+         find_seq(rp, 0x60u, kRxDecFltClamped, sizeof(kRxDecFltClamped)) < 0)) {
         return;
     }
 
@@ -6527,13 +6540,30 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
     out.rva_equip_is_all_zero = find_unique_seq(kPatEqZero, sizeof(kPatEqZero));
 
     static constexpr uint8_t kPatEqAmt[] = {
-        0x4D, 0x8B, 0x88, 0x38, 0x05, 0x00, 0x00,
+        0x4D, 0x8B, 0x88, 0x00, 0x00, 0x00, 0x00,
         0x41, 0x80, 0x79, 0x10, 0x00, 0x74, 0x2B,
         0x48, 0x63, 0x41, 0x14, 0x45, 0x33, 0xC0, 0x85, 0xC0, 0x7E, 0x20,
         0x4C, 0x8B, 0x59, 0x08, 0x4C, 0x8B, 0xD0, 0x49, 0x8B, 0xC3, 0x33, 0xC9,
         0x4C, 0x39, 0x08, 0x74, 0x1A
     };
-    out.rva_equip_get_amount = find_unique_seq(kPatEqAmt, sizeof(kPatEqAmt));
+    static constexpr uint8_t kMaskEqAmt[] = {
+        1, 1, 1, 0, 0, 1, 1,
+        1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1
+    };
+    {
+        uint32_t m_eq = 0u;
+        bool d_eq = false;
+        ForEachRawTextMatch(pe, kPatEqAmt, kMaskEqAmt, sizeof(kPatEqAmt), [&](uint32_t i) {
+            const uint32_t r = pe.text.va + i;
+            if (m_eq && m_eq != r) d_eq = true;
+            else m_eq = r;
+            return true;
+        });
+        if (m_eq && !d_eq) out.rva_equip_get_amount = m_eq;
+    }
 
     static constexpr uint8_t kPatTagFromStr[] = {
         0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x30,
@@ -6601,9 +6631,17 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x10,
         0x4C, 0x63, 0xBC, 0x24, 0x80, 0x00, 0x00, 0x00
     };
-    if (const uint32_t acc = find_unique_seq(kPatAccumStats, sizeof(kPatAccumStats))) {
+    static constexpr uint8_t kPatAccumStats1202[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x18,
+        0x48, 0x89, 0x74, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x10,
+        0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x10,
+        0x4C, 0x63, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00
+    };
+    uint32_t acc = find_unique_seq(kPatAccumStats, sizeof(kPatAccumStats));
+    if (!acc) acc = find_unique_seq(kPatAccumStats1202, sizeof(kPatAccumStats1202));
+    if (acc) {
         uint32_t ab = 0, ae = 0;
-        if (pe.LookupFunction(acc, ab, ae) && ab == acc && (ae - ab) >= 0x300u) {
+        if (pe.LookupFunction(acc, ab, ae) && ab == acc && (ae - ab) >= 0x1E0u) {
             static constexpr uint8_t kSeq100k[] = { 0xA0, 0x86, 0x01, 0x00 }; // fixed-point 100000
             if (find_seq_in(pe.RvaToPtr(ab, ae - ab), ae - ab, kSeq100k, sizeof(kSeq100k)) >= 0) {
                 out.rva_accum_subunit_stats = acc;

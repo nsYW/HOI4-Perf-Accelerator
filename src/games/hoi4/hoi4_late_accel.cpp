@@ -71,6 +71,8 @@ struct TechSharingOffsets {
 };
 TechSharingOffsets      g_ts_off{};
 
+uint32_t                g_off_equip_arch        = 0x538u;
+int32_t                 g_accum_stat_count      = 0x4E;
 uint32_t                g_hooks_installed       = 0u;
 uint32_t                g_erms_patches          = 0u;
 std::atomic<uint64_t>   g_cgui_null_rescued{0u};
@@ -354,8 +356,8 @@ uint8_t __fastcall DetourEquipPoolIsAllZero(const uint8_t* arr) noexcept {
 
 int64_t* __fastcall DetourEquipPoolGetAmount(
     const uint8_t* arr, int64_t* out, const uint8_t* equip_type) noexcept {
-    const uint8_t* const arch = *reinterpret_cast<const uint8_t* const*>(equip_type + 0x538);
-    if (arch[0x10] != 0u) {
+    const uint8_t* const arch = *reinterpret_cast<const uint8_t* const*>(equip_type + g_off_equip_arch);
+    if (arch && arch[0x10] != 0u) {
         const int32_t n = *reinterpret_cast<const int32_t*>(arr + 0x14);
         if (n > 0) {
             const uint8_t* const data = *reinterpret_cast<const uint8_t* const*>(arr + 8);
@@ -433,28 +435,39 @@ void __fastcall DetourAccumSubUnitStats(
     const int64_t* const mod_stats = mod_base + 12; // +0x60
     const int64_t stat45_mult = dst_base[2];        // +0x10
 
+    const int32_t n_stats = g_accum_stat_count;
+    const bool    v1202   = (n_stats == 0x4F);
+    const int32_t idx_3e  = v1202 ? 0x3F : 0x3E;
+    const int32_t idx_41  = v1202 ? 0x42 : 0x41;
+    const int32_t idx_45  = v1202 ? 0x46 : 0x45;
+
     auto process_one = [&](int32_t i) noexcept {
         const int64_t r9 = src_base[i];
         if (r9 == 0LL) return;
-        if (i == 0x3E && allow_stat3e == 0u) return;
+        if (i == idx_3e && allow_stat3e == 0u) return;
         if (i == 3 && skip_stat3 != 0u) return;
 
         int64_t v = FixedDiv100k((mod_stats[i] + 100000LL) * scale_a);
-        if (i == 0x3E) {
+        if (i == idx_3e) {
             v = FixedDiv100k(v * scale_b);
-        } else if (i == 0x45) {
-            v = FixedDiv100k(v * stat45_mult);
-        } else if (i == 0x10) {
-            // Stat 0x10 intentionally omits scale_b multiplication (exact parity with 0x14CB12A).
-        } else if (i == 0x41) {
-            const int64_t den = static_cast<int64_t>(div_count) * 100000LL;
-            if (den != 0LL && (static_cast<uint64_t>(v) + 0x7FFFFFFFFFFFFFFEULL) <= 0xFFFFFFFFFFFFFFFCULL) {
-                v = static_cast<int64_t>(static_cast<uint64_t>(v) * 100000ULL) / den;
-            } else {
-                v = 0xFFFFFFFFLL;
-            }
         } else {
-            v = FixedDiv100k(v * scale_b);
+            if (v1202 && i == 0x3D) {
+                v = FixedDiv100k((mod_stats[0x3E] + 100000LL) * v);
+            }
+            if (i == idx_45) {
+                v = FixedDiv100k(v * stat45_mult);
+            } else if (i == 0x10) {
+                // Stat 0x10 intentionally omits scale_b multiplication.
+            } else if (i == idx_41) {
+                const int64_t den = static_cast<int64_t>(div_count) * 100000LL;
+                if (den != 0LL && (static_cast<uint64_t>(v) + 0x7FFFFFFFFFFFFFFEULL) <= 0xFFFFFFFFFFFFFFFCULL) {
+                    v = static_cast<int64_t>(static_cast<uint64_t>(v) * 100000ULL) / den;
+                } else {
+                    v = 0xFFFFFFFFLL;
+                }
+            } else {
+                v = FixedDiv100k(v * scale_b);
+            }
         }
 
         const int64_t d = FixedDiv100k(v * r9);
@@ -468,14 +481,14 @@ void __fastcall DetourAccumSubUnitStats(
     };
 
     int32_t i = 0;
-    for (; i + 4 <= 0x4E; i += 4) {
+    for (; i + 4 <= n_stats; i += 4) {
         if (!algo::SimdAnyNonZero4Int64_SSE2(src_base + i)) continue;
         process_one(i);
         process_one(i + 1);
         process_one(i + 2);
         process_one(i + 3);
     }
-    for (; i < 0x4E; ++i) {
+    for (; i < n_stats; ++i) {
         process_one(i);
     }
 }
@@ -1030,8 +1043,17 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void*>(&DetourEquipPoolIsAllZero), nullptr);
     }
     if (s.rva_equip_get_amount && s.near_equip_get_amount >= 5u) {
-        hook_late("HOI4_EquipPoolGetAmount", s.rva_equip_get_amount, s.near_equip_get_amount,
-                  reinterpret_cast<void*>(&DetourEquipPoolGetAmount), nullptr);
+        uint8_t eq_hdr[16]{};
+        if (eng::patch::SafeReadBytes(host_base + s.rva_equip_get_amount, eq_hdr, sizeof(eq_hdr)) &&
+            eq_hdr[0] == 0x4Du && eq_hdr[1] == 0x8Bu && eq_hdr[2] == 0x88u) {
+            uint32_t off_arch = 0u;
+            std::memcpy(&off_arch, eq_hdr + 3, 4u);
+            if (off_arch >= 0x400u && off_arch <= 0x800u) {
+                g_off_equip_arch = off_arch;
+                hook_late("HOI4_EquipPoolGetAmount", s.rva_equip_get_amount, s.near_equip_get_amount,
+                          reinterpret_cast<void*>(&DetourEquipPoolGetAmount), nullptr);
+            }
+        }
     }
 
     if (s.rva_cgui_cleanup && s.near_cgui_cleanup >= 5u && s.rva_cgui_post_cleanup) {
@@ -1063,8 +1085,31 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
     }
 
     if (s.rva_accum_subunit_stats && s.near_accum_subunit_stats >= 5u) {
-        hook_late("HOI4_AccumSubUnitStats", s.rva_accum_subunit_stats, s.near_accum_subunit_stats,
-                  reinterpret_cast<void*>(&DetourAccumSubUnitStats), nullptr);
+        uint8_t acc_code[0x240]{};
+        if (eng::patch::SafeReadBytes(host_base + s.rva_accum_subunit_stats, acc_code, sizeof(acc_code))) {
+            bool has_4e = false, has_4f = false, has_3d_250 = false;
+            for (size_t k = 0u; k + 3u <= sizeof(acc_code); ++k) {
+                if (acc_code[k] == 0x83u && acc_code[k + 1] == 0xFBu) {
+                    if (acc_code[k + 2] == 0x4Eu) has_4e = true;
+                    else if (acc_code[k + 2] == 0x4Fu) has_4f = true;
+                }
+                if (k + 12u <= sizeof(acc_code) &&
+                    acc_code[k] == 0x83u && acc_code[k + 1] == 0xFBu && acc_code[k + 2] == 0x3Du &&
+                    acc_code[k + 5] == 0x49u && acc_code[k + 6] == 0x8Bu && acc_code[k + 7] == 0x90u &&
+                    acc_code[k + 8] == 0x50u && acc_code[k + 9] == 0x02u && acc_code[k + 10] == 0x00u && acc_code[k + 11] == 0x00u) {
+                    has_3d_250 = true;
+                }
+            }
+            if (has_4f && has_3d_250 && !has_4e) {
+                g_accum_stat_count = 0x4F;
+                hook_late("HOI4_AccumSubUnitStats", s.rva_accum_subunit_stats, s.near_accum_subunit_stats,
+                          reinterpret_cast<void*>(&DetourAccumSubUnitStats), nullptr);
+            } else if (has_4e && !has_4f) {
+                g_accum_stat_count = 0x4E;
+                hook_late("HOI4_AccumSubUnitStats", s.rva_accum_subunit_stats, s.near_accum_subunit_stats,
+                          reinterpret_cast<void*>(&DetourAccumSubUnitStats), nullptr);
+            }
+        }
     }
 
     if (s.rva_land_astar_zero_loop) {
