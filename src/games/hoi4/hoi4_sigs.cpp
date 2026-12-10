@@ -101,6 +101,31 @@ unsigned CalcScanWorkers(const sig_engine::PeView& pe, size_t work_items) noexce
 }
 
 template <typename Fn>
+void ForEachDecodedDirectCall(const sig_engine::PeView& pe,
+                              uint32_t base_rva,
+                              const uint8_t* p,
+                              uint32_t limit,
+                              uint32_t min_off,
+                              uint32_t min_target_len,
+                              Fn&& cb) {
+    if (!p || limit < 5u) return;
+    for (uint32_t off = 0u, step = 0u; off < limit; off += step) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p + off, limit - off);
+        if (ins.len == 0u) break;
+        step = ins.len;
+        if (off >= min_off && ins.is_direct_call_rel32 && ins.len == 5u) {
+            const int64_t dst = static_cast<int64_t>(base_rva + off + ins.len) + ins.rel32;
+            if (dst > 0 && dst < static_cast<int64_t>(pe.size_of_image)) {
+                const uint32_t target = static_cast<uint32_t>(dst);
+                if (min_target_len == 0u || pe.IsTextRva(target, min_target_len)) {
+                    if (!cb(off, target)) break;
+                }
+            }
+        }
+    }
+}
+
+template <typename Fn>
 void ForEachCallTo(const sig_engine::PeView& pe, uint32_t target_rva, Fn&& cb) {
     if (!target_rva || !pe.text.ptr) return;
     if (pe.code_index) {
@@ -112,22 +137,22 @@ void ForEachCallTo(const sig_engine::PeView& pe, uint32_t target_rva, Fn&& cb) {
         }
         return;
     }
-    const uint8_t* text = pe.text.ptr;
-    const uint32_t tv   = pe.text.va;
-    const uint32_t ts   = pe.text.SpanSize();
-    const uint8_t* cur  = text;
-    const uint8_t* const end = (ts >= 5u) ? (text + ts - 4u) : text;
-    while (cur < end) {
-        const auto* hit = static_cast<const uint8_t*>(
-            std::memchr(cur, 0xE8, static_cast<size_t>(end - cur)));
-        if (!hit) break;
-        const uint32_t off = static_cast<uint32_t>(hit - text);
-        int32_t rel = 0;
-        std::memcpy(&rel, hit + 1u, 4u);
-        if (static_cast<uint32_t>(static_cast<int64_t>(tv + off) + 5 + rel) == target_rva) {
-            if (!cb(tv + off)) break;
+    for (const auto& fn : pe.pdata_fns) {
+        if (fn.end_rva <= fn.begin_rva || !pe.IsTextRva(fn.begin_rva, fn.end_rva - fn.begin_rva)) continue;
+        const uint32_t sz = fn.end_rva - fn.begin_rva;
+        const uint8_t* p = pe.RvaToPtr(fn.begin_rva, sz);
+        if (!p) continue;
+        bool stop = false;
+        for (uint32_t off = 0u, step = 0u; off < sz; off += step) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p + off, sz - off);
+            if (ins.len == 0u) break;
+            step = ins.len;
+            if (ins.is_direct_call_rel32 &&
+                static_cast<int64_t>(fn.begin_rva + off + ins.len) + ins.rel32 == static_cast<int64_t>(target_rva)) {
+                if (!cb(fn.begin_rva + off)) { stop = true; break; }
+            }
         }
-        cur = hit + 1u;
+        if (stop) break;
     }
 }
 
@@ -144,16 +169,22 @@ void ForEachCallOrJmpTo(const sig_engine::PeView& pe, uint32_t target_rva, Fn&& 
         }
         return;
     }
-    const uint8_t* text = pe.text.ptr;
-    const uint32_t tv   = pe.text.va;
-    const uint32_t ts   = pe.text.SpanSize();
-    for (uint32_t i = 0u; i + 5u <= ts; ++i) {
-        if (text[i] != 0xE8u && text[i] != 0xE9u) continue;
-        int32_t rel = 0;
-        std::memcpy(&rel, text + i + 1u, 4u);
-        if (static_cast<int64_t>(tv + i + 5u) + rel == static_cast<int64_t>(target_rva)) {
-            if (!cb(tv + i)) break;
+    for (const auto& fn : pe.pdata_fns) {
+        if (fn.end_rva <= fn.begin_rva || !pe.IsTextRva(fn.begin_rva, fn.end_rva - fn.begin_rva)) continue;
+        const uint32_t sz = fn.end_rva - fn.begin_rva;
+        const uint8_t* p = pe.RvaToPtr(fn.begin_rva, sz);
+        if (!p) continue;
+        bool stop = false;
+        for (uint32_t off = 0u, step = 0u; off < sz; off += step) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p + off, sz - off);
+            if (ins.len == 0u) break;
+            step = ins.len;
+            if ((ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32) &&
+                static_cast<int64_t>(fn.begin_rva + off + ins.len) + ins.rel32 == static_cast<int64_t>(target_rva)) {
+                if (!cb(fn.begin_rva + off)) { stop = true; break; }
+            }
         }
+        if (stop) break;
     }
 }
 
@@ -962,17 +993,13 @@ uint32_t ResolveVarMapFind(const sig_engine::PeView& pe) {
         const uint8_t* p = pe.RvaToPtr(fn_b, fn_e - fn_b);
         if (!p) return;
         const uint32_t sz = fn_e - fn_b;
-        for (uint32_t i = 0; i + 5 <= sz; ++i) {
-            if (p[i] != 0xE8) continue;
-            int32_t rel = 0;
-            std::memcpy(&rel, p + i + 1, 4);
-            const int64_t dst = static_cast<int64_t>(fn_b + i) + 5 + rel;
-            if (dst <= 0 || !pe.IsTextRva(static_cast<uint32_t>(dst), 16)) continue;
+        ForEachDecodedDirectCall(pe, fn_b, p, sz, 0u, 16u, [&](uint32_t, uint32_t dst) {
             uint32_t cb = 0, ce = 0;
-            if (pe.LookupFunction(static_cast<uint32_t>(dst), cb, ce) && cb == static_cast<uint32_t>(dst)) {
+            if (pe.LookupFunction(dst, cb, ce) && cb == dst) {
                 if (std::find(out.begin(), out.end(), cb) == out.end()) out.push_back(cb);
             }
-        }
+            return true;
+        });
     };
 
     auto fn_has_fnv_and_stride30 = [&](uint32_t fn_b, uint32_t& out_sz) -> bool {
@@ -1079,16 +1106,11 @@ uint32_t ResolveWorkerTryPop(const sig_engine::PeView& pe, uint32_t rva_worker_e
 
     uint32_t worker_loop = 0;
     const uint32_t scan_w = std::min<uint32_t>(we - wb, 0x80u);
-    for (uint32_t i = 0; i + 5 <= scan_w; ++i) {
-        if (wp[i] != 0xE8) continue;
-        int32_t rel = 0;
-        std::memcpy(&rel, wp + i + 1, 4);
-        const int64_t dst = static_cast<int64_t>(wb + i) + 5 + rel;
-        if (dst <= 0 || !pe.IsTextRva(static_cast<uint32_t>(dst), 0x100u)) continue;
+    ForEachDecodedDirectCall(pe, wb, wp, scan_w, 0u, 0x100u, [&](uint32_t, uint32_t dst) {
         uint32_t lb = 0, le = 0;
-        if (!pe.LookupFunction(static_cast<uint32_t>(dst), lb, le) || lb != static_cast<uint32_t>(dst)) continue;
+        if (!pe.LookupFunction(dst, lb, le) || lb != dst) return true;
         const uint8_t* lp = pe.RvaToPtr(lb, le - lb);
-        if (!lp) continue;
+        if (!lp) return true;
         // WorkerLoop calls TryPopOrSleep and checks `[rbx+0x40]` (`lock xadd [rbx+0x40], eax`: F0 0F C1 43 40)
         for (uint32_t k = 0; k + 5 <= (le - lb); ++k) {
             if (lp[k] == 0xF0 && lp[k + 1] == 0x0F && lp[k + 2] == 0xC1 && lp[k + 3] == 0x43 && lp[k + 4] == 0x40) {
@@ -1096,8 +1118,8 @@ uint32_t ResolveWorkerTryPop(const sig_engine::PeView& pe, uint32_t rva_worker_e
                 break;
             }
         }
-        if (worker_loop) break;
-    }
+        return worker_loop == 0;
+    });
     if (!worker_loop) return 0;
 
     uint32_t lb = 0, le = 0;
@@ -1108,16 +1130,12 @@ uint32_t ResolveWorkerTryPop(const sig_engine::PeView& pe, uint32_t rva_worker_e
 
     // Match callee containing `lock inc [rsi+0x80]` and `lock xadd [rsi+0x80], eax`.
     uint32_t matched = 0;
-    for (uint32_t i = 0; i + 5 <= lsz; ++i) {
-        if (lp[i] != 0xE8) continue;
-        int32_t rel = 0;
-        std::memcpy(&rel, lp + i + 1, 4);
-        const int64_t dst = static_cast<int64_t>(lb + i) + 5 + rel;
-        if (dst <= 0 || !pe.IsTextRva(static_cast<uint32_t>(dst), 0x100u)) continue;
+    bool ambig = false;
+    ForEachDecodedDirectCall(pe, lb, lp, lsz, 0u, 0x100u, [&](uint32_t, uint32_t dst) {
         uint32_t tb = 0, te = 0;
-        if (!pe.LookupFunction(static_cast<uint32_t>(dst), tb, te) || tb != static_cast<uint32_t>(dst)) continue;
+        if (!pe.LookupFunction(dst, tb, te) || tb != dst) return true;
         const uint8_t* tp = pe.RvaToPtr(tb, te - tb);
-        if (!tp) continue;
+        if (!tp) return true;
         bool has_inc = false, has_xadd = false;
         for (uint32_t k = 0; k + 8 <= (te - tb); ++k) {
             if (tp[k] == 0xF0 && tp[k + 1] == 0xFF && tp[k + 2] == 0x86 && tp[k + 3] == 0x80 && tp[k + 4] == 0x00) {
@@ -1128,11 +1146,12 @@ uint32_t ResolveWorkerTryPop(const sig_engine::PeView& pe, uint32_t rva_worker_e
             }
         }
         if (has_inc && has_xadd) {
-            if (matched != 0 && matched != tb) return 0;
+            if (matched != 0 && matched != tb) { ambig = true; return false; }
             matched = tb;
         }
-    }
-    return matched;
+        return true;
+    });
+    return ambig ? 0u : matched;
 }
 
 uint32_t ResolveSupplyHeapSiftDown(const sig_engine::PeView& pe) {
@@ -1318,16 +1337,10 @@ uint32_t ResolveSparseRemoveAndTagGetIndex(const sig_engine::PeView& pe,
     const uint8_t* sp = pe.RvaToPtr(sparse_fn, 0x100u);
     if (!sp) return sparse_fn;
     uint32_t tag_fn = 0;
-    for (uint32_t k = 0x30; k + 5 <= 0x60; ++k) {
-        if (sp[k] != 0xE8) continue;
-        int32_t rel = 0;
-        std::memcpy(&rel, sp + k + 1, 4);
-        const int64_t dst = static_cast<int64_t>(sparse_fn + k) + 5 + rel;
-        if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x80u)) {
-            tag_fn = static_cast<uint32_t>(dst);
-            break;
-        }
-    }
+    ForEachDecodedDirectCall(pe, sparse_fn, sp, 0x60u, 0x30u, 0x80u, [&](uint32_t, uint32_t dst) {
+        tag_fn = dst;
+        return false;
+    });
     if (!tag_fn) return sparse_fn;
 
     const uint8_t* tp = pe.RvaToPtr(tag_fn, 0xE0u);
@@ -1460,16 +1473,10 @@ uint32_t ResolveVarMapWritePair(const sig_engine::PeView& pe, uint32_t& out_try_
     // Extract CVariableMap::TryEmplace from the direct `call` inside InsertOrGetValue
     const uint8_t* p = pe.RvaToPtr(get_or_ins, 0x60u);
     if (!p) return get_or_ins;
-    for (uint32_t k = 0x30; k + 5 <= 0x58u; ++k) {
-        if (p[k] != 0xE8) continue;
-        int32_t rel = 0;
-        std::memcpy(&rel, p + k + 1, 4);
-        const int64_t dst = static_cast<int64_t>(get_or_ins + k) + 5 + rel;
-        if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x200u)) {
-            out_try_emplace = static_cast<uint32_t>(dst);
-            break;
-        }
-    }
+    ForEachDecodedDirectCall(pe, get_or_ins, p, 0x58u, 0x30u, 0x200u, [&](uint32_t, uint32_t dst) {
+        out_try_emplace = dst;
+        return false;
+    });
     return get_or_ins;
 }
 
@@ -1690,7 +1697,10 @@ void ResolveSupplyDijkstraHelpers(const sig_engine::PeView& pe, ResolvedSigs& ou
     const uint8_t* fp = pe.RvaToPtr(fb, fsz);
     if (!fp) return;
 
-    for (uint32_t i = 0; i + 5 <= fsz; ++i) {
+    for (uint32_t i = 0, step = 0; i < fsz; i += step) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + i, fsz - i);
+        if (ins.len == 0u) break;
+        step = ins.len;
         if (!out.rva_dijk_sea_dist_ptr && i + 18 <= fsz &&
             fp[i] == 0x41 && fp[i + 1] == 0xC7 && fp[i + 2] == 0x86 &&
             fp[i + 3] == 0x44 && fp[i + 4] == 0x01 && fp[i + 5] == 0x00 && fp[i + 6] == 0x00 &&
@@ -1779,10 +1789,8 @@ void ResolveSupplyDijkstraHelpers(const sig_engine::PeView& pe, ResolvedSigs& ou
             }
         }
 
-        if (fp[i] != 0xE8) continue;
-        int32_t rel = 0;
-        std::memcpy(&rel, fp + i + 1, 4);
-        const int64_t dst = static_cast<int64_t>(fb + i) + 5 + rel;
+        if (!ins.is_direct_call_rel32 || ins.len != 5u) continue;
+        const int64_t dst = static_cast<int64_t>(fb + i + ins.len) + ins.rel32;
         if (dst <= 0 || !pe.IsTextRva(static_cast<uint32_t>(dst), 0x80u)) continue;
         const uint32_t callee = static_cast<uint32_t>(dst);
         const uint8_t* cp = pe.RvaToPtr(callee, 0x80u);
@@ -1935,15 +1943,11 @@ uint32_t ResolveSoundFadeUpdate(const sig_engine::PeView& pe,
     if (set_flag <= 0 || !pe.IsTextRva(static_cast<uint32_t>(set_flag), 0x30)) return 0;
 
     uint32_t get_time = 0, destroy_fn = 0;
-    for (uint32_t k = 42; k + 5 <= 0x58; ++k) {
-        if (t[match_i + k] != 0xE8) continue;
-        int32_t rel = 0;
-        std::memcpy(&rel, t + match_i + k + 1, 4);
-        const int64_t dst = static_cast<int64_t>(tv + match_i + k) + 5 + rel;
-        if (dst <= 0 || !pe.IsTextRva(static_cast<uint32_t>(dst), 0x10)) continue;
-        if (!get_time) get_time = static_cast<uint32_t>(dst);
-        else { destroy_fn = static_cast<uint32_t>(dst); break; }
-    }
+    ForEachDecodedDirectCall(pe, tv + match_i, t + match_i, 0x58u, 42u, 0x10u, [&](uint32_t, uint32_t dst) {
+        if (!get_time) { get_time = dst; return true; }
+        destroy_fn = dst;
+        return false;
+    });
     if (!get_time || !destroy_fn) return 0;
 
     const uint8_t* gp = pe.RvaToPtr(get_time, 0x30);
@@ -2283,47 +2287,38 @@ void ResolveWave7Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
         out.rva_state_res_output = m_sres;
         const uint8_t* sp = pe.RvaToPtr(m_sres, 0x100u);
         if (sp) {
-            for (uint32_t k = 0x70; k + 15 <= 0xD0u; ++k) {
-                if (sp[k] == 0xE8 && sp[k + 5] == 0x48 && sp[k + 6] == 0x8B && sp[k + 7] == 0x48 && sp[k + 8] == 0x60 &&
+            ForEachDecodedDirectCall(pe, m_sres, sp, 0xD0u, 0x70u, 0x20u, [&](uint32_t k, uint32_t fn_get) {
+                if (k + 15u <= 0xD0u &&
+                    sp[k + 5] == 0x48 && sp[k + 6] == 0x8B && sp[k + 7] == 0x48 && sp[k + 8] == 0x60 &&
                     sp[k + 9] == 0x3B && sp[k + 10] == 0xA9 && sp[k + 11] == 0xD8 && sp[k + 12] == 0x00) {
-                    int32_t rel = 0;
-                    std::memcpy(&rel, sp + k + 1, 4);
-                    const int64_t fn_get = static_cast<int64_t>(m_sres + k) + 5 + rel;
-                    if (fn_get > 0 && pe.IsTextRva(static_cast<uint32_t>(fn_get), 0x20u)) {
-                        const uint8_t* gp = pe.RvaToPtr(static_cast<uint32_t>(fn_get), 0x20u);
-                        if (gp) {
-                            for (uint32_t j = 0; j + 7 <= 0x1Cu; ++j) {
-                                if (gp[j] == 0x48 && gp[j + 1] == 0x8B && gp[j + 2] == 0x05) {
-                                    int32_t disp = 0;
-                                    std::memcpy(&disp, gp + j + 3, 4);
-                                    const int64_t g = fn_get + j + 7 + disp;
-                                    if (g > 0 && IsDataVirtualRva(pe, static_cast<uint32_t>(g), 8)) {
-                                        out.rva_game_static_ptr = static_cast<uint32_t>(g);
-                                        break;
-                                    }
+                    const uint8_t* gp = pe.RvaToPtr(fn_get, 0x20u);
+                    if (gp) {
+                        for (uint32_t j = 0; j + 7 <= 0x1Cu; ++j) {
+                            if (gp[j] == 0x48 && gp[j + 1] == 0x8B && gp[j + 2] == 0x05) {
+                                int32_t disp = 0;
+                                std::memcpy(&disp, gp + j + 3, 4);
+                                const int64_t g = static_cast<int64_t>(fn_get) + j + 7 + disp;
+                                if (g > 0 && IsDataVirtualRva(pe, static_cast<uint32_t>(g), 8)) {
+                                    out.rva_game_static_ptr = static_cast<uint32_t>(g);
+                                    break;
                                 }
                             }
                         }
                     }
-                    break;
+                    return false;
                 }
-            }
+                return true;
+            });
         }
     }
     if (m_ctrl) {
         out.rva_state_ctrl_match = m_ctrl;
         const uint8_t* p = pe.RvaToPtr(m_ctrl, 0x90u);
         if (p) {
-            for (uint32_t k = 0x60; k + 5 <= 0x88; ++k) {
-                if (p[k] != 0xE8) continue;
-                int32_t rel = 0;
-                std::memcpy(&rel, p + k + 1, 4);
-                const int64_t dst = static_cast<int64_t>(m_ctrl + k) + 5 + rel;
-                if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x40u)) {
-                    out.rva_tag_is_same = static_cast<uint32_t>(dst);
-                    break;
-                }
-            }
+            ForEachDecodedDirectCall(pe, m_ctrl, p, 0x88u, 0x60u, 0x40u, [&](uint32_t, uint32_t dst) {
+                out.rva_tag_is_same = dst;
+                return false;
+            });
         }
     }
 }
@@ -2565,15 +2560,10 @@ void ResolveWave10Helpers(const sig_engine::PeView& pe, ResolvedSigs& out) {
     if (out.rva_reset_sparse_data) {
         const uint8_t* sp = pe.RvaToPtr(out.rva_reset_sparse_data, 0x70u);
         if (sp) {
-            for (uint32_t i = 0x38; i + 5 <= 0x60u; ++i) {
-                if (sp[i] == 0xE8) {
-                    const int64_t d = dec_rel32(out.rva_reset_sparse_data + i, sp + i + 1, 5);
-                    if (d > 0 && pe.IsTextRva(static_cast<uint32_t>(d), 0x20u)) {
-                        out.rva_sparse_clear_arr = static_cast<uint32_t>(d);
-                        break;
-                    }
-                }
-            }
+            ForEachDecodedDirectCall(pe, out.rva_reset_sparse_data, sp, 0x60u, 0x38u, 0x20u, [&](uint32_t, uint32_t dst) {
+                out.rva_sparse_clear_arr = dst;
+                return false;
+            });
         }
     }
 
@@ -2582,14 +2572,12 @@ void ResolveWave10Helpers(const sig_engine::PeView& pe, ResolvedSigs& out) {
         const uint8_t* rp = pe.RvaToPtr(out.rva_reset_supply_work, 0x90u);
         if (rp) {
             int call_idx = 0;
-            for (uint32_t i = 0x10; i + 5 <= 0x88u; ++i) {
-                if (rp[i] != 0xE8) continue;
-                const int64_t d = dec_rel32(out.rva_reset_supply_work + i, rp + i + 1, 5);
-                if (d <= 0 || !pe.IsTextRva(static_cast<uint32_t>(d), 0x20u)) continue;
+            ForEachDecodedDirectCall(pe, out.rva_reset_supply_work, rp, 0x88u, 0x10u, 0x20u, [&](uint32_t, uint32_t dst) {
                 ++call_idx;
-                if (call_idx == 2) out.rva_supply_clear_b8 = static_cast<uint32_t>(d);
-                else if (call_idx == 3) { out.rva_supply_clear_2a8 = static_cast<uint32_t>(d); break; }
-            }
+                if (call_idx == 2) out.rva_supply_clear_b8 = dst;
+                else if (call_idx == 3) { out.rva_supply_clear_2a8 = dst; return false; }
+                return true;
+            });
         }
     }
 }
@@ -2989,19 +2977,13 @@ void ResolveWave12And13Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
         const uint8_t* p = pe.RvaToPtr(out.rva_sup_par_merge, 0x1A0u);
         if (p) {
             uint32_t call_idx = 0u;
-            for (uint32_t off = 0x50u; off + 5u <= 0x180u; ++off) {
-                if (p[off] == 0xE8u) {
-                    int32_t rel = 0;
-                    std::memcpy(&rel, p + off + 1u, 4);
-                    const int64_t dst = static_cast<int64_t>(out.rva_sup_par_merge + off + 5u) + rel;
-                    if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 16u)) {
-                        ++call_idx;
-                        // Call 1 = get_supply_node (0xF43B80), Call 2 = arr_ins1 (0x3201B0), Call 3 = arr_ins2 (0x18E790)
-                        if (call_idx == 2u) out.rva_sup_arr_ins1 = static_cast<uint32_t>(dst);
-                        else if (call_idx == 3u) { out.rva_sup_arr_ins2 = static_cast<uint32_t>(dst); break; }
-                    }
-                }
-            }
+            ForEachDecodedDirectCall(pe, out.rva_sup_par_merge, p, 0x180u, 0x50u, 16u, [&](uint32_t, uint32_t dst) {
+                ++call_idx;
+                // Call 1 = get_supply_node (0xF43B80), Call 2 = arr_ins1 (0x3201B0), Call 3 = arr_ins2 (0x18E790)
+                if (call_idx == 2u) out.rva_sup_arr_ins1 = dst;
+                else if (call_idx == 3u) { out.rva_sup_arr_ins2 = dst; return false; }
+                return true;
+            });
         }
     }
 }
@@ -3059,20 +3041,14 @@ void ResolveWave15Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
         // CState::ReturnOccupiedProvinces is shrink-wrapped (primary .pdata = 26B), so scan 0x120B directly.
         const uint8_t* p = pe.RvaToPtr(out.rva_state_return_occ, 0x120u);
         if (p) {
-            for (uint32_t off = 0; off + 5u <= 0x120u; ++off) {
-                if (p[off] == 0xE8u) {
-                    int32_t rel = 0;
-                    std::memcpy(&rel, p + off + 1u, 4);
-                    const int64_t dst = static_cast<int64_t>(out.rva_state_return_occ + off + 5u) + rel;
-                    if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 16u)) {
-                        const uint32_t dsz = fn_size(static_cast<uint32_t>(dst));
-                        if (dsz >= 2500u && dsz <= 6000u) {
-                            rva_prov_set_ctrl = static_cast<uint32_t>(dst);
-                            break;
-                        }
-                    }
+            ForEachDecodedDirectCall(pe, out.rva_state_return_occ, p, 0x120u, 0u, 16u, [&](uint32_t, uint32_t dst) {
+                const uint32_t dsz = fn_size(dst);
+                if (dsz >= 2500u && dsz <= 6000u) {
+                    rva_prov_set_ctrl = dst;
+                    return false;
                 }
-            }
+                return true;
+            });
         }
     }
     if (rva_prov_set_ctrl && out.rva_sparse_remove_all) {
@@ -3126,18 +3102,13 @@ void ResolveWave15Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
     if (out.rva_enemies_reg_provs) {
         const uint8_t* rp = pe.RvaToPtr(out.rva_enemies_reg_provs, 0x100u);
         if (rp) {
-            for (uint32_t off = 0x40u; off + 5u <= 0xE0u; ++off) {
-                if (rp[off] == 0xE8u) {
-                    int32_t rel = 0;
-                    std::memcpy(&rel, rp + off + 1u, 4);
-                    const int64_t dst = static_cast<int64_t>(out.rva_enemies_reg_provs + off + 5u) + rel;
-                    if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 16u) &&
-                        static_cast<uint32_t>(dst) != out.rva_tag_get_index) {
-                        out.rva_arr8_push_back = static_cast<uint32_t>(dst);
-                        break;
-                    }
+            ForEachDecodedDirectCall(pe, out.rva_enemies_reg_provs, rp, 0xE0u, 0x40u, 16u, [&](uint32_t, uint32_t dst) {
+                if (dst != out.rva_tag_get_index) {
+                    out.rva_arr8_push_back = dst;
+                    return false;
                 }
-            }
+                return true;
+            });
         }
     }
 
@@ -3181,20 +3152,24 @@ void ResolveWave16And17Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
         const uint32_t sz = fn_size(out.rva_state_get_res_amt);
         const uint8_t* p = pe.RvaToPtr(out.rva_state_get_res_amt, sz);
         if (p && sz >= 0x400u) {
-            for (uint32_t off = 0x200u; off + 20u <= sz; ++off) {
+            for (uint32_t off = 0u, step = 0u; off < sz; off += step) {
+                const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p + off, sz - off);
+                if (ins.len == 0u) break;
+                step = ins.len;
                 // Pattern: 41 B8 <imm32> (mov r8d, imm32) ... E8 <rel32 to rva_modifier_get_value>
-                if (p[off] == 0x41u && p[off + 1u] == 0xB8u && p[off + 4u] == 0x00u && p[off + 5u] == 0x00u) {
+                if (off >= 0x200u && ins.len == 6u && off + 20u <= sz &&
+                    p[off] == 0x41u && p[off + 1u] == 0xB8u && p[off + 4u] == 0x00u && p[off + 5u] == 0x00u) {
                     uint32_t imm = 0u;
                     std::memcpy(&imm, p + off + 2u, 4u);
-                    for (uint32_t k = 6u; k <= 20u && off + k + 5u <= sz; ++k) {
-                        if (p[off + k] == 0xE8u) {
-                            int32_t rel = 0;
-                            std::memcpy(&rel, p + off + k + 1u, 4u);
-                            if (static_cast<int64_t>(out.rva_state_get_res_amt + off + k + 5u) + rel ==
-                                static_cast<int64_t>(out.rva_modifier_get_value)) {
-                                out.mod_local_res_factor_id = imm;
-                                break;
-                            }
+                    for (uint32_t k = 6u, kstep = 0u; k <= 20u && off + k < sz; k += kstep) {
+                        const sig_x64::InsnInfo ins2 = sig_x64::DecodeInsn(p + off + k, sz - (off + k));
+                        if (ins2.len == 0u) break;
+                        kstep = ins2.len;
+                        if (ins2.is_direct_call_rel32 &&
+                            static_cast<int64_t>(out.rva_state_get_res_amt + off + k + ins2.len) + ins2.rel32 ==
+                            static_cast<int64_t>(out.rva_modifier_get_value)) {
+                            out.mod_local_res_factor_id = imm;
+                            break;
                         }
                     }
                     if (out.mod_local_res_factor_id) break;
@@ -3496,14 +3471,14 @@ void ResolveWave18And19Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
                     const uint8_t* p = pe.RvaToPtr(r.target_rva, csz);
                     if (p) {
                         bool calls_find = false, has_cmp_ff = false;
-                        for (uint32_t k = 0; k + 5u <= csz; ++k) {
-                            if (p[k] == 0xE8u) {
-                                int32_t rel = 0;
-                                std::memcpy(&rel, p + k + 1u, 4u);
-                                if (static_cast<int64_t>(r.target_rva + k + 5u) + rel ==
-                                    static_cast<int64_t>(out.rva_var_map_find)) calls_find = true;
-                            }
-                            if (p[k] == 0x80u && p[k + 1u] == 0x79u && p[k + 2u] == 0x04u && p[k + 3u] == 0xFFu)
+                        for (uint32_t k = 0u, step = 0u; k < csz; k += step) {
+                            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p + k, csz - k);
+                            if (ins.len == 0u) break;
+                            step = ins.len;
+                            if (ins.is_direct_call_rel32 &&
+                                static_cast<int64_t>(r.target_rva + k + ins.len) + ins.rel32 ==
+                                static_cast<int64_t>(out.rva_var_map_find)) calls_find = true;
+                            if (ins.len == 4u && p[k] == 0x80u && p[k + 1u] == 0x79u && p[k + 2u] == 0x04u && p[k + 3u] == 0xFFu)
                                 has_cmp_ff = true;
                         }
                         if (calls_find && has_cmp_ff) {
@@ -3516,14 +3491,14 @@ void ResolveWave18And19Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
                     const uint8_t* p = pe.RvaToPtr(r.target_rva, csz);
                     if (p) {
                         bool calls_find = false, has_add28 = false;
-                        for (uint32_t k = 0; k + 5u <= csz; ++k) {
-                            if (p[k] == 0xE8u) {
-                                int32_t rel = 0;
-                                std::memcpy(&rel, p + k + 1u, 4u);
-                                if (static_cast<int64_t>(r.target_rva + k + 5u) + rel ==
-                                    static_cast<int64_t>(out.rva_var_map_find)) calls_find = true;
-                            }
-                            if (p[k] == 0x48u && p[k + 1u] == 0x83u && p[k + 2u] == 0xC0u && p[k + 3u] == 0x28u)
+                        for (uint32_t k = 0u, step = 0u; k < csz; k += step) {
+                            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p + k, csz - k);
+                            if (ins.len == 0u) break;
+                            step = ins.len;
+                            if (ins.is_direct_call_rel32 &&
+                                static_cast<int64_t>(r.target_rva + k + ins.len) + ins.rel32 ==
+                                static_cast<int64_t>(out.rva_var_map_find)) calls_find = true;
+                            if (ins.len == 4u && p[k] == 0x48u && p[k + 1u] == 0x83u && p[k + 2u] == 0xC0u && p[k + 3u] == 0x28u)
                                 has_add28 = true;
                         }
                         if (calls_find && has_add28) {
@@ -3658,13 +3633,10 @@ void ResolveWave18And19Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
                 out.rva_air_wing_flag_sum = fn;
                 const uint8_t* p = pe.RvaToPtr(fn, 0x40u);
                 if (p) {
-                    for (uint32_t k = 0; k + 5u <= 0x40u; ++k) {
-                        if (p[k] == 0xE8u) {
-                            int32_t rel = 0; std::memcpy(&rel, p + k + 1u, 4u);
-                            out.rva_air_get_bases_list = static_cast<uint32_t>(static_cast<int64_t>(fn + k + 5u) + rel);
-                            break;
-                        }
-                    }
+                    ForEachDecodedDirectCall(pe, fn, p, 0x40u, 0u, 1u, [&](uint32_t, uint32_t dst) {
+                        out.rva_air_get_bases_list = dst;
+                        return false;
+                    });
                 }
                 return false;
             }
@@ -3683,15 +3655,12 @@ void ResolveWave18And19Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
                 const uint8_t* p = pe.RvaToPtr(fn, 0x260u);
                 if (p) {
                     std::vector<uint32_t> loop_calls;
-                    for (uint32_t k = 0x1A0u; k + 5u <= 0x260u; ++k) {
-                        if (p[k] == 0xE8u) {
-                            int32_t rel = 0; std::memcpy(&rel, p + k + 1u, 4u);
-                            const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(fn + k + 5u) + rel);
-                            if (pe.IsTextRva(dst, 16u) && dst != out.rva_tag_get_index) {
-                                loop_calls.push_back(dst);
-                            }
+                    ForEachDecodedDirectCall(pe, fn, p, 0x260u, 0x1A0u, 16u, [&](uint32_t, uint32_t dst) {
+                        if (dst != out.rva_tag_get_index) {
+                            loop_calls.push_back(dst);
                         }
-                    }
+                        return true;
+                    });
                     if (loop_calls.size() >= 3u) {
                         out.rva_entity_chk_fn1 = loop_calls[0];
                         out.rva_entity_chk_fn2 = loop_calls[1];
@@ -3821,15 +3790,21 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
             if (fp) {
                 uint32_t found_gmap = 0;
                 uint32_t hits = 0;
-                for (uint32_t i = 0; i + 40u <= flen; ++i) {
+                for (uint32_t i = 0u, step = 0u; i < flen; i += step) {
+                    const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + i, flen - i);
+                    if (ins.len == 0u) break;
+                    step = ins.len;
                     // FF 92 30 01 00 00 (call qword ptr [rdx + 0x130])
-                    if (fp[i] == 0xFFu && fp[i + 1u] == 0x92u &&
+                    if (ins.len == 6u && i + 40u <= flen &&
+                        fp[i] == 0xFFu && fp[i + 1u] == 0x92u &&
                         fp[i + 2u] == 0x30u && fp[i + 3u] == 0x01u &&
                         fp[i + 4u] == 0x00u && fp[i + 5u] == 0x00u) {
-                        for (uint32_t k = 6u; k + 5u <= 38u && i + k + 5u <= flen; ++k) {
-                            if (fp[i + k] == 0xE8u) {
-                                int32_t rel = 0; std::memcpy(&rel, fp + i + k + 1u, 4u);
-                                const int64_t dst = static_cast<int64_t>(fbeg + i + k + 5u) + rel;
+                        for (uint32_t k = 6u, kstep = 0u; k + 5u <= 38u && i + k < flen; k += kstep) {
+                            const sig_x64::InsnInfo ins2 = sig_x64::DecodeInsn(fp + i + k, flen - (i + k));
+                            if (ins2.len == 0u) break;
+                            kstep = ins2.len;
+                            if (ins2.is_direct_call_rel32) {
+                                const int64_t dst = static_cast<int64_t>(fbeg + i + k + ins2.len) + ins2.rel32;
                                 if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x80u)) {
                                     found_gmap = static_cast<uint32_t>(dst);
                                     ++hits;
@@ -3875,16 +3850,21 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
                 const uint8_t* fp = pe.RvaToPtr(fbeg, flen);
                 if (fp) {
                     // Locate `03 D6 E8 <rel32>` or `01 F2 E8 <rel32>` (`add edx, esi; call Arr24Resize`)
-                    for (uint32_t k = 0; k + 7u <= flen; ++k) {
-                        if (((fp[k] == 0x03u && fp[k + 1u] == 0xD6u) ||
-                             (fp[k] == 0x01u && fp[k + 1u] == 0xF2u)) &&
-                            fp[k + 2u] == 0xE8u) {
-                            int32_t rel = 0; std::memcpy(&rel, fp + k + 3u, 4u);
-                            const int64_t dst = static_cast<int64_t>(fbeg + k + 7u) + rel;
-                            if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x20u)) {
-                                out.rva_trade_eligible_scan = matched_fn;
-                                out.rva_arr24_resize        = static_cast<uint32_t>(dst);
-                                break;
+                    for (uint32_t k = 0u, step = 0u; k < flen; k += step) {
+                        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + k, flen - k);
+                        if (ins.len == 0u) break;
+                        step = ins.len;
+                        if (ins.len == 2u && k + 7u <= flen &&
+                            ((fp[k] == 0x03u && fp[k + 1u] == 0xD6u) ||
+                             (fp[k] == 0x01u && fp[k + 1u] == 0xF2u))) {
+                            const sig_x64::InsnInfo ins_call = sig_x64::DecodeInsn(fp + k + 2u, flen - (k + 2u));
+                            if (ins_call.is_direct_call_rel32) {
+                                const int64_t dst = static_cast<int64_t>(fbeg + k + 2u + ins_call.len) + ins_call.rel32;
+                                if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x20u)) {
+                                    out.rva_trade_eligible_scan = matched_fn;
+                                    out.rva_arr24_resize        = static_cast<uint32_t>(dst);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3904,12 +3884,7 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
             if (fp) {
                 uint32_t found_bldg = 0;
                 bool dup = false;
-                for (uint32_t k = 0; k + 5u <= flen; ++k) {
-                    if (fp[k] != 0xE8u) continue;
-                    int32_t rel = 0; std::memcpy(&rel, fp + k + 1u, 4u);
-                    const int64_t dst = static_cast<int64_t>(fbeg + k + 5u) + rel;
-                    if (dst <= 0 || !pe.IsTextRva(static_cast<uint32_t>(dst), 0x30u)) continue;
-                    const uint32_t drva = static_cast<uint32_t>(dst);
+                ForEachDecodedDirectCall(pe, fbeg, fp, flen, 0u, 0x30u, [&](uint32_t, uint32_t drva) {
                     const uint8_t* dp = pe.RvaToPtr(drva, 16u);
                     if (dp &&
                         dp[0] == 0x40u && dp[1] == 0x53u && dp[2] == 0x48u && dp[3] == 0x83u &&
@@ -3918,7 +3893,8 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
                         if (found_bldg && found_bldg != drva) dup = true;
                         found_bldg = drva;
                     }
-                }
+                    return true;
+                });
                 if (found_bldg && !dup) {
                     out.rva_bldg_health_ratio = found_bldg;
                 }
@@ -4091,16 +4067,24 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
     if (out.rva_supply_memo_lookup) {
         const uint8_t* fp = pe.RvaToPtr(out.rva_supply_memo_lookup, 0x340u);
         if (fp) {
-            for (uint32_t k = 0; k + 24u <= 0x340u; ++k) {
-                if (fp[k] == 0x48u && fp[k + 1u] == 0xB8u &&
+            uint32_t last_call_off = 0u, last_call_dst = 0u;
+            for (uint32_t k = 0u, step = 0u; k < 0x340u; k += step) {
+                const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + k, 0x340u - k);
+                if (ins.len == 0u) break;
+                step = ins.len;
+                if (ins.is_direct_call_rel32 && ins.len == 5u) {
+                    const int64_t dst = static_cast<int64_t>(out.rva_supply_memo_lookup + k + ins.len) + ins.rel32;
+                    if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x20u)) {
+                        last_call_off = k;
+                        last_call_dst = static_cast<uint32_t>(dst);
+                    }
+                }
+                if (ins.len == 10u && k + 24u <= 0x340u &&
+                    fp[k] == 0x48u && fp[k + 1u] == 0xB8u &&
                     fp[k + 2u] == 0x09u && fp[k + 3u] == 0xE1u && fp[k + 4u] == 0xD1u && fp[k + 5u] == 0xC6u &&
                     fp[k + 6u] == 0x11u && fp[k + 7u] == 0x6Bu && fp[k + 8u] == 0xF1u && fp[k + 9u] == 0x29u) {
-                    if (!out.rva_prov_get_dist && k >= 8u && fp[k - 8u] == 0xE8u) {
-                        int32_t rel = 0; std::memcpy(&rel, fp + k - 7u, 4u);
-                        const int64_t dst = static_cast<int64_t>(out.rva_supply_memo_lookup + k - 3u) + rel;
-                        if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x20u)) {
-                            out.rva_prov_get_dist = static_cast<uint32_t>(dst);
-                        }
+                    if (!out.rva_prov_get_dist && last_call_dst && last_call_off + 8u == k) {
+                        out.rva_prov_get_dist = last_call_dst;
                     }
                     if (!out.rva_sup_dist_mul_ptr &&
                         fp[k + 10u] == 0x48u && fp[k + 11u] == 0x0Fu && fp[k + 12u] == 0xAFu && fp[k + 13u] == 0x0Du) {
@@ -4123,19 +4107,16 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
             const uint32_t flen = fend - fbeg;
             const uint8_t* fp = pe.RvaToPtr(fbeg, flen);
             if (fp) {
-                for (uint32_t k = 0; k + 10u <= flen; ++k) {
-                    if (fp[k] != 0xE8u) continue;
-                    int32_t rel = 0; std::memcpy(&rel, fp + k + 1u, 4u);
-                    const int64_t dst = static_cast<int64_t>(fbeg + k + 5u) + rel;
-                    if (dst <= 0 || !pe.IsTextRva(static_cast<uint32_t>(dst), 0x20u)) continue;
+                ForEachDecodedDirectCall(pe, fbeg, fp, flen, 0u, 0x20u, [&](uint32_t k, uint32_t dst) {
                     if (!out.rva_get_naval_access && k < 0x60u) {
-                        out.rva_get_naval_access = static_cast<uint32_t>(dst);
+                        out.rva_get_naval_access = dst;
                     }
-                    if (!out.rva_can_pass_naval_reg &&
+                    if (!out.rva_can_pass_naval_reg && k + 9u <= flen &&
                         fp[k + 5u] == 0x83u && fp[k + 6u] == 0xF8u && fp[k + 7u] == 0x01u && fp[k + 8u] == 0x75u) {
-                        out.rva_can_pass_naval_reg = static_cast<uint32_t>(dst);
+                        out.rva_can_pass_naval_reg = dst;
                     }
-                }
+                    return true;
+                });
             }
         }
     }
@@ -4149,26 +4130,32 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
             const uint8_t* fp = pe.RvaToPtr(fbeg, flen);
             uint32_t rva_rail_cap_fn = 0;
             if (fp) {
-                for (uint32_t k = 0; k + 24u <= flen; ++k) {
+                for (uint32_t k = 0u, step = 0u; k < flen; k += step) {
+                    const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + k, flen - k);
+                    if (ins.len == 0u) break;
+                    step = ins.len;
                     // `48 8D 4D 50 E8 <rel32>` -> rva_rail_res_arr_ctor (0x0C40F40)
-                    if (!out.rva_rail_res_arr_ctor &&
-                        fp[k] == 0x48u && fp[k + 1u] == 0x8Du && fp[k + 2u] == 0x4Du && fp[k + 3u] == 0x50u &&
-                        fp[k + 4u] == 0xE8u) {
-                        int32_t rel = 0; std::memcpy(&rel, fp + k + 5u, 4u);
-                        const int64_t dst = static_cast<int64_t>(fbeg + k + 9u) + rel;
-                        if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x30u)) {
-                            out.rva_rail_res_arr_ctor = static_cast<uint32_t>(dst);
+                    if (!out.rva_rail_res_arr_ctor && ins.len == 4u && k + 9u <= flen &&
+                        fp[k] == 0x48u && fp[k + 1u] == 0x8Du && fp[k + 2u] == 0x4Du && fp[k + 3u] == 0x50u) {
+                        const sig_x64::InsnInfo ins_call = sig_x64::DecodeInsn(fp + k + 4u, flen - (k + 4u));
+                        if (ins_call.is_direct_call_rel32) {
+                            const int64_t dst = static_cast<int64_t>(fbeg + k + 4u + ins_call.len) + ins_call.rel32;
+                            if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x30u)) {
+                                out.rva_rail_res_arr_ctor = static_cast<uint32_t>(dst);
+                            }
                         }
                     }
                     // `C7 85 D4 00 00 00 FF FF FF 00` -> next E8 within +0x30 is rva_rail_res_assign (0x1AA23C0)
-                    if (!out.rva_rail_res_assign &&
+                    if (!out.rva_rail_res_assign && ins.len == 10u && k + 15u <= flen &&
                         fp[k] == 0xC7u && fp[k + 1u] == 0x85u && fp[k + 2u] == 0xD4u && fp[k + 3u] == 0x00u &&
                         fp[k + 4u] == 0x00u && fp[k + 5u] == 0x00u && fp[k + 6u] == 0xFFu && fp[k + 7u] == 0xFFu &&
                         fp[k + 8u] == 0xFFu && fp[k + 9u] == 0x00u) {
-                        for (uint32_t m = k + 10u; m + 5u <= k + 0x30u && m + 5u <= flen; ++m) {
-                            if (fp[m] == 0xE8u) {
-                                int32_t rel = 0; std::memcpy(&rel, fp + m + 1u, 4u);
-                                const int64_t dst = static_cast<int64_t>(fbeg + m + 5u) + rel;
+                        for (uint32_t m = k + 10u, mstep = 0u; m + 5u <= k + 0x30u && m < flen; m += mstep) {
+                            const sig_x64::InsnInfo ins2 = sig_x64::DecodeInsn(fp + m, flen - m);
+                            if (ins2.len == 0u) break;
+                            mstep = ins2.len;
+                            if (ins2.is_direct_call_rel32) {
+                                const int64_t dst = static_cast<int64_t>(fbeg + m + ins2.len) + ins2.rel32;
                                 if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x30u)) {
                                     out.rva_rail_res_assign = static_cast<uint32_t>(dst);
                                 }
@@ -4177,7 +4164,7 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
                         }
                     }
                     // `48 8B 15 <rel32>` followed within +0x20 by `48 8B 82 68 02 00 00` -> rva_river_mgr_ptr (0x33EDB80)
-                    if (!out.rva_river_mgr_ptr &&
+                    if (!out.rva_river_mgr_ptr && ins.len == 7u && k + 14u <= flen &&
                         fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x15u) {
                         bool has_268 = false;
                         for (uint32_t m = k + 7u; m + 7u <= k + 0x20u && m + 7u <= flen; ++m) {
@@ -4188,15 +4175,14 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
                             }
                         }
                         if (has_268) {
-                            int32_t rel = 0; std::memcpy(&rel, fp + k + 3u, 4u);
-                            const int64_t dst = static_cast<int64_t>(fbeg + k + 7u) + rel;
+                            const int64_t dst = static_cast<int64_t>(fbeg + k + 7u) + ins.disp32;
                             if (dst > 0 && dst < static_cast<int64_t>(pe.size_of_image)) {
                                 out.rva_river_mgr_ptr = static_cast<uint32_t>(dst);
                             }
                         }
                     }
                     // `41 B8 A0 86 01 00 8B 15 <rel32>` -> rva_river_lvl_ptr (0x33E7C98) + next E8 is RailCapHelper (0x157EE00)
-                    if (!out.rva_river_lvl_ptr &&
+                    if (!out.rva_river_lvl_ptr && ins.len == 6u && k + 17u <= flen &&
                         fp[k] == 0x41u && fp[k + 1u] == 0xB8u && fp[k + 2u] == 0xA0u && fp[k + 3u] == 0x86u &&
                         fp[k + 4u] == 0x01u && fp[k + 5u] == 0x00u && fp[k + 6u] == 0x8Bu && fp[k + 7u] == 0x15u) {
                         int32_t rel_lvl = 0; std::memcpy(&rel_lvl, fp + k + 8u, 4u);
@@ -4204,10 +4190,12 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
                         if (dst_lvl > 0 && dst_lvl < static_cast<int64_t>(pe.size_of_image)) {
                             out.rva_river_lvl_ptr = static_cast<uint32_t>(dst_lvl);
                         }
-                        for (uint32_t m = k + 12u; m + 5u <= k + 0x20u && m + 5u <= flen; ++m) {
-                            if (fp[m] == 0xE8u) {
-                                int32_t rel_fn = 0; std::memcpy(&rel_fn, fp + m + 1u, 4u);
-                                const int64_t dst_fn = static_cast<int64_t>(fbeg + m + 5u) + rel_fn;
+                        for (uint32_t m = k + 12u, mstep = 0u; m + 5u <= k + 0x20u && m < flen; m += mstep) {
+                            const sig_x64::InsnInfo ins2 = sig_x64::DecodeInsn(fp + m, flen - m);
+                            if (ins2.len == 0u) break;
+                            mstep = ins2.len;
+                            if (ins2.is_direct_call_rel32) {
+                                const int64_t dst_fn = static_cast<int64_t>(fbeg + m + ins2.len) + ins2.rel32;
                                 if (dst_fn > 0 && pe.IsTextRva(static_cast<uint32_t>(dst_fn), 0x80u)) {
                                     rva_rail_cap_fn = static_cast<uint32_t>(dst_fn);
                                 }
@@ -6152,23 +6140,31 @@ void ResolveWave27Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
         const uint8_t* fptr = pe.RvaToPtr(del2d, 0x200u);
         if (fptr) {
             uint32_t unreg = 0, rem_ptr = 0;
-            for (uint32_t i = 0; i + 14u <= 0x200u; ++i) {
-                if (i > 0x100u && fptr[i] == 0xCC && fptr[i + 1] == 0xCC) break;
+            for (uint32_t i = 0u, step = 0u; i < 0x200u; i += step) {
+                if (i > 0x100u && i + 1u < 0x200u && fptr[i] == 0xCCu && fptr[i + 1u] == 0xCCu) break;
+                const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fptr + i, 0x200u - i);
+                if (ins.len == 0u) break;
+                step = ins.len;
                 // Find call Unregister2DObject right before swap-and-pop at [rdi+0x110]
-                if (!unreg && fptr[i] == 0x48 && fptr[i + 1] == 0x8B && fptr[i + 2] == 0xCA &&
-                    fptr[i + 3] == 0xE8) {
-                    int32_t rel = 0;
-                    std::memcpy(&rel, fptr + i + 4, 4);
-                    const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(del2d + i + 3) + 5 + rel);
-                    if (pe.IsTextRva(dst, 5)) unreg = dst;
+                if (!unreg && ins.len == 3u && i + 8u <= 0x200u &&
+                    fptr[i] == 0x48u && fptr[i + 1u] == 0x8Bu && fptr[i + 2u] == 0xCAu) {
+                    const sig_x64::InsnInfo ins_call = sig_x64::DecodeInsn(fptr + i + 3u, 0x200u - (i + 3u));
+                    if (ins_call.is_direct_call_rel32) {
+                        const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(del2d + i + 3u + ins_call.len) + ins_call.rel32);
+                        if (pe.IsTextRva(dst, 5)) unreg = dst;
+                    }
                 }
                 // Find `lea rcx, [rdi+0x68]; lea rdx, [rsp+0x48]; call RemovePtrArr`
-                if (!rem_ptr && fptr[i] == 0x48 && fptr[i + 1] == 0x8D && fptr[i + 2] == 0x4F &&
-                    fptr[i + 3] == 0x68 && fptr[i + 9] == 0xE8) {
-                    int32_t rel = 0;
-                    std::memcpy(&rel, fptr + i + 10, 4);
-                    const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(del2d + i + 9) + 5 + rel);
-                    if (pe.IsTextRva(dst, 16)) rem_ptr = dst;
+                if (!rem_ptr && ins.len == 4u && i + 14u <= 0x200u &&
+                    fptr[i] == 0x48u && fptr[i + 1u] == 0x8Du && fptr[i + 2u] == 0x4Fu && fptr[i + 3u] == 0x68u) {
+                    const sig_x64::InsnInfo ins_mid = sig_x64::DecodeInsn(fptr + i + 4u, 0x200u - (i + 4u));
+                    if (ins_mid.len == 5u) {
+                        const sig_x64::InsnInfo ins_call = sig_x64::DecodeInsn(fptr + i + 9u, 0x200u - (i + 9u));
+                        if (ins_call.is_direct_call_rel32) {
+                            const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(del2d + i + 9u + ins_call.len) + ins_call.rel32);
+                            if (pe.IsTextRva(dst, 16)) rem_ptr = dst;
+                        }
+                    }
                 }
             }
             if (unreg && rem_ptr) {
@@ -6214,15 +6210,19 @@ void ResolveWave27Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
         if (p) {
             uint32_t open_tex = 0;
             // Match `lea rcx, [rsp+0x198]; call OpenTextureFile; nop; mov rbx, [rsp+0x198]`
-            for (uint32_t i = 0x30u; i + 16u <= 0x88u; ++i) {
-                if (p[i] == 0x48 && p[i + 1] == 0x8D && p[i + 2] == 0x8C && p[i + 3] == 0x24 &&
-                    p[i + 8] == 0xE8) {
-                    int32_t rel = 0;
-                    std::memcpy(&rel, p + i + 9, 4);
-                    const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(load_tex + i + 8) + 5 + rel);
-                    if (pe.IsTextRva(dst, 0x560u)) {
-                        open_tex = dst;
-                        break;
+            for (uint32_t i = 0u, step = 0u; i < 0x88u; i += step) {
+                const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p + i, 0x88u - i);
+                if (ins.len == 0u) break;
+                step = ins.len;
+                if (i >= 0x30u && ins.len == 8u && i + 13u <= 0x88u &&
+                    p[i] == 0x48u && p[i + 1u] == 0x8Du && p[i + 2u] == 0x8Cu && p[i + 3u] == 0x24u) {
+                    const sig_x64::InsnInfo ins_call = sig_x64::DecodeInsn(p + i + 8u, 0x88u - (i + 8u));
+                    if (ins_call.is_direct_call_rel32) {
+                        const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(load_tex + i + 8u + ins_call.len) + ins_call.rel32);
+                        if (pe.IsTextRva(dst, 0x560u)) {
+                            open_tex = dst;
+                            break;
+                        }
                     }
                 }
             }
@@ -6747,19 +6747,14 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     if (fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x79u) off_mem_ptr = fp[k + 3u];
                     if (fp[k] == 0x48u && fp[k + 1u] == 0x63u && fp[k + 2u] == 0x41u) off_mem_cnt = fp[k + 3u];
                 }
-                // Extract the 4 sequential `E8` callees before `hit`: GetCountryByTag, GetTechnology, FindTechEntry, GetTechStatus
+                // Extract the 4 sequential direct callees before `hit`: GetCountryByTag, GetTechnology, FindTechEntry, GetTechStatus
                 uint32_t calls[4]{};
                 uint32_t ncalls = 0u;
                 const uint32_t scan_lim = (hit > fb) ? (hit - fb) : 0u;
-                for (uint32_t k = 0x20u; k + 5u <= scan_lim && ncalls < 4u; ++k) {
-                    if (fp[k] == 0xE8u) {
-                        const uint32_t c = decode_call_at(fb, fp, fsz, static_cast<int32_t>(k), 1u);
-                        if (c) {
-                            calls[ncalls++] = c;
-                            k += 4u;
-                        }
-                    }
-                }
+                ForEachDecodedDirectCall(pe, fb, fp, scan_lim, 0x20u, 1u, [&](uint32_t, uint32_t c) {
+                    calls[ncalls++] = c;
+                    return ncalls < 4u;
+                });
                 if (ncalls == 4u && off_mem_ptr && off_mem_cnt == off_mem_ptr + 0x0Cu &&
                     (!out.rva_tag_get_country || calls[0] == out.rva_tag_get_country)) {
                     // Callee 1: CCountry::GetTechnology -> `48 8B 81 <u32> C3`
@@ -7098,10 +7093,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 0x4A, 0x8B, 0x0C, 0xC1, 0xE8
             };
             if (start_off) {
-                for (uint32_t k = start_off; k + 5u <= hsz; ++k) {
-                    if (hp[k] != 0xE8u) continue;
-                    const uint32_t pf = decode_call_at(hb, hp, hsz, static_cast<int32_t>(k), 1u);
-                    if (!pf) continue;
+                ForEachDecodedDirectCall(pe, hb, hp, hsz, start_off, 0x90u, [&](uint32_t, uint32_t pf) {
                     const uint8_t* pfp = pe.RvaToPtr(pf, 0x90u);
                     if (pfp && find_seq_in(pfp, 0x90u, kPatCHBody, sizeof(kPatCHBody)) >= 0) {
                         const int32_t bo = find_seq_in(pfp, 0x90u, kPatCHBody, sizeof(kPatCHBody));
@@ -7112,9 +7104,10 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                             out.rva_lambda_ctry_hourly  = lam;
                             out.rva_fn_ctry_hourly_body = body_fn;
                         }
-                        break;
+                        return false;
                     }
-                }
+                    return true;
+                });
             }
         }
     }
@@ -7249,40 +7242,38 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             const uint32_t fsz = fn_size_of(prov_ctrl_fn, 0x1000u);
             const uint8_t* pp = pe.RvaToPtr(prov_ctrl_fn, fsz);
             if (pp && fsz >= 0x40u) {
-                for (uint32_t i = 0x20u; i + 5u <= fsz; ++i) {
-                    if (pp[i] != 0xE8u) continue;
-                    int32_t rel_e = 0;
-                    std::memcpy(&rel_e, pp + i + 1, 4);
-                    const uint32_t dst_e = resolve_rip(prov_ctrl_fn + i + 5u, rel_e);
-                    if (dst_e != end_fn) continue;
-                    const uint32_t back = (i > 28u) ? (i - 28u) : 0u;
-                    for (uint32_t j = back; j + 5u <= i; ++j) {
-                        if (pp[j] != 0xE8u) continue;
-                        int32_t rel_b = 0;
-                        std::memcpy(&rel_b, pp + j + 1, 4);
-                        const uint32_t dst_b = resolve_rip(prov_ctrl_fn + j + 5u, rel_b);
-                        if (!dst_b || !pe.IsTextRva(dst_b, 16u)) continue;
-                        const uint32_t bsz = fn_size_of(dst_b, 0u);
-                        if (bsz == 0u || bsz > 256u) continue;
-                        const uint8_t* bp = pe.RvaToPtr(dst_b, bsz);
-                        if (!bp) continue;
-                        bool saw_ref1 = false, saw_ref2 = false;
-                        for (uint32_t k = 0; k + 6u <= bsz; ++k) {
-                            if (bp[k] == 0xFFu && bp[k + 1] == 0x05u) {
-                                int32_t rel_r = 0;
-                                std::memcpy(&rel_r, bp + k + 2, 4);
-                                const uint32_t inc_tgt = resolve_rip(dst_b + k + 6u, rel_r);
-                                if (inc_tgt == ref_rva)  saw_ref1 = true;
-                                if (inc_tgt == ref2_rva) saw_ref2 = true;
+                std::vector<std::pair<uint32_t, uint32_t>> prior_calls;
+                prior_calls.reserve(64u);
+                ForEachDecodedDirectCall(pe, prov_ctrl_fn, pp, fsz, 0u, 1u, [&](uint32_t i, uint32_t dst_e) {
+                    if (i >= 0x20u && dst_e == end_fn) {
+                        const uint32_t back = (i > 28u) ? (i - 28u) : 0u;
+                        for (const auto& [j, dst_b] : prior_calls) {
+                            if (j < back || j + 5u > i) continue;
+                            if (!pe.IsTextRva(dst_b, 16u)) continue;
+                            const uint32_t bsz = fn_size_of(dst_b, 0u);
+                            if (bsz == 0u || bsz > 256u) continue;
+                            const uint8_t* bp = pe.RvaToPtr(dst_b, bsz);
+                            if (!bp) continue;
+                            bool saw_ref1 = false, saw_ref2 = false;
+                            for (uint32_t k = 0; k + 6u <= bsz; ++k) {
+                                if (bp[k] == 0xFFu && bp[k + 1] == 0x05u) {
+                                    int32_t rel_r = 0;
+                                    std::memcpy(&rel_r, bp + k + 2, 4);
+                                    const uint32_t inc_tgt = resolve_rip(dst_b + k + 6u, rel_r);
+                                    if (inc_tgt == ref_rva)  saw_ref1 = true;
+                                    if (inc_tgt == ref2_rva) saw_ref2 = true;
+                                }
+                            }
+                            if (saw_ref1 && saw_ref2) {
+                                begin_fn = dst_b;
+                                break;
                             }
                         }
-                        if (saw_ref1 && saw_ref2) {
-                            begin_fn = dst_b;
-                            break;
-                        }
+                        if (begin_fn) return false;
                     }
-                    if (begin_fn) break;
-                }
+                    prior_calls.emplace_back(i, dst_e);
+                    return true;
+                });
             }
         }
         if (begin_fn && end_fn && ref_rva && ref2_rva) {
@@ -7363,16 +7354,11 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             const uint32_t fsz = fn_size_of(carea_init, 0x400u);
             const uint8_t* fp = pe.RvaToPtr(carea_init, fsz);
             if (fp) {
-                for (uint32_t i = 0; i + 5u <= fsz; ++i) {
-                    if (fp[i] != 0xE8u) continue;
-                    int32_t rel = 0;
-                    std::memcpy(&rel, fp + i + 1, 4);
-                    const uint32_t dst = resolve_rip(carea_init + i + 5u, rel);
-                    if (!dst || !pe.IsTextRva(dst, 100u)) continue;
+                ForEachDecodedDirectCall(pe, carea_init, fp, fsz, 0u, 100u, [&](uint32_t, uint32_t dst) {
                     const uint32_t csz = fn_size_of(dst, 0u);
-                    if (csz < 100u || csz > 200u) continue;
+                    if (csz < 100u || csz > 200u) return true;
                     const uint8_t* cp = pe.RvaToPtr(dst, csz);
-                    if (!cp) continue;
+                    if (!cp) return true;
                     static constexpr uint8_t kPatLoad2C[] = { 0x48, 0x63, 0x41, 0x2C };
                     static constexpr uint8_t kPatLoad20[] = { 0x48, 0x8B, 0x41, 0x20 };
                     static constexpr uint8_t kPatFlag7D[] = { 0xC6, 0x43, 0x7D, 0x01 };
@@ -7381,18 +7367,12 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                         find_seq_in(cp, 0x40u, kPatLoad20, sizeof(kPatLoad20)) >= 0 &&
                         pos7d >= 24) {
                         uint32_t c_reg = 0u, c_push = 0u, call_cnt = 0u;
-                        for (uint32_t k = 0; k + 5u <= static_cast<uint32_t>(pos7d); ++k) {
-                            if (cp[k] == 0xE8u) {
-                                int32_t r2 = 0;
-                                std::memcpy(&r2, cp + k + 1, 4);
-                                const uint32_t t2 = resolve_rip(dst + k + 5u, r2);
-                                if (t2 && pe.IsTextRva(t2, 8u)) {
-                                    ++call_cnt;
-                                    if (call_cnt == 1u) c_reg = t2;
-                                    else if (call_cnt == 2u) c_push = t2;
-                                }
-                            }
-                        }
+                        ForEachDecodedDirectCall(pe, dst, cp, static_cast<uint32_t>(pos7d), 0u, 8u, [&](uint32_t, uint32_t t2) {
+                            ++call_cnt;
+                            if (call_cnt == 1u) c_reg = t2;
+                            else if (call_cnt == 2u) c_push = t2;
+                            return true;
+                        });
                         uint32_t g_guard = 0u, g_flag = 0u;
                         const uint32_t aft = static_cast<uint32_t>(pos7d) + 4u;
                         if (aft + 16u <= csz &&
@@ -7415,10 +7395,11 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                             out.rva_carea_arr_push      = c_push;
                             out.rva_carea_dirty_guard   = g_guard;
                             out.rva_carea_dirty_flag    = g_flag;
-                            break;
+                            return false;
                         }
                     }
-                }
+                    return true;
+                });
             }
         }
 
@@ -7498,14 +7479,9 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                                 uint32_t mgr_off = 0u;
                                 uint32_t list_offs[8]{};
                                 uint32_t total_lists = 0u;
-                                for (uint32_t k = 0; k + 5u <= wsz; ++k) {
-                                    if (wp[k] != 0xE8u) continue;
-                                    int32_t r = 0;
-                                    std::memcpy(&r, wp + k + 1, 4);
-                                    const uint32_t g = resolve_rip(wga_fn + k + 5u, r);
-                                    if (!g || !pe.IsTextRva(g, 10u)) continue;
+                                ForEachDecodedDirectCall(pe, wga_fn, wp, wsz, 0u, 10u, [&](uint32_t, uint32_t g) {
                                     const uint8_t* gp = pe.RvaToPtr(g, 10u);
-                                    if (!gp) continue;
+                                    if (!gp) return true;
                                     if (!mgr_off && gp[0] == 0x48u && gp[1] == 0x8Bu &&
                                         gp[2] == 0x81u && gp[7] == 0xC3u) {
                                         std::memcpy(&mgr_off, gp + 3, 4);
@@ -7529,7 +7505,8 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                                             }
                                         }
                                     }
-                                }
+                                    return true;
+                                });
                                 if (mgr_off >= 0x100u && mgr_off <= 0x2000u && total_lists == 5u) {
                                     out.rva_diplo_has_wargoal_action = wga_fn;
                                     out.off_ctry_access_mgr          = mgr_off;
@@ -7540,9 +7517,16 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     }
                     static constexpr uint8_t kPatAcc5[] = { 0x84, 0xC0, 0x74, 0x0B, 0x41, 0xB8, 0x05, 0x00, 0x00, 0x00 };
                     const int pa = find_seq_in(cp, static_cast<size_t>(p9), kPatAcc5, sizeof(kPatAcc5));
-                    if (pa >= 5 && cp[pa - 5] == 0xE8u) {
-                        const uint32_t acc_fn = decode_call_at(collect_fn, cp, csz, pa - 5, 1u);
-                        const uint8_t* ap = (acc_fn && pe.IsTextRva(acc_fn, 0x48u)) ? pe.RvaToPtr(acc_fn, 0x48u) : nullptr;
+                    if (pa >= 5) {
+                        uint32_t acc_fn = 0u;
+                        ForEachDecodedDirectCall(pe, collect_fn, cp, static_cast<uint32_t>(pa), 0u, 0x48u, [&](uint32_t off, uint32_t dst) {
+                            if (off + 5u == static_cast<uint32_t>(pa)) {
+                                acc_fn = dst;
+                                return false;
+                            }
+                            return true;
+                        });
+                        const uint8_t* ap = acc_fn ? pe.RvaToPtr(acc_fn, 0x48u) : nullptr;
                         static constexpr uint8_t kPatAcc74[] = { 0x48, 0x63, 0x43, 0x74 };
                         if (ap && find_seq_in(ap, 0x48u, kPatAcc74, sizeof(kPatAcc74)) >= 0) {
                             out.rva_diplo_has_access_to = acc_fn;
@@ -7604,13 +7588,10 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         if (li >= 0) {
             uint32_t calls[4]{};
             uint32_t cnt = 0u;
-            for (uint32_t k = static_cast<uint32_t>(li) + 7u; k + 5u <= 0xB8u && cnt < 3u; ++k) {
-                if (wp[k] != 0xE8u) continue;
-                int32_t rel = 0;
-                std::memcpy(&rel, wp + k + 1u, 4u);
-                const uint32_t dst = resolve_rip(out.rva_worker_try_pop + k + 5u, rel);
-                if (dst && pe.IsTextRva(dst, 16u)) calls[cnt++] = dst;
-            }
+            ForEachDecodedDirectCall(pe, out.rva_worker_try_pop, wp, 0xB8u, static_cast<uint32_t>(li) + 7u, 16u, [&](uint32_t, uint32_t dst) {
+                calls[cnt++] = dst;
+                return cnt < 3u;
+            });
             if (cnt == 3u && calls[0] != calls[1] && calls[1] != calls[2]) {
                 out.rva_localq_try_pop  = calls[0];
                 out.rva_globalq_try_pop = calls[1];
@@ -7654,21 +7635,18 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     const uint32_t usz = fn_size_of(upd_fn, 0x2A00u);
                     const uint8_t* up = pe.RvaToPtr(upd_fn, usz);
                     if (up) {
+                        std::vector<std::pair<uint32_t, uint32_t>> upd_calls;
+                        upd_calls.reserve(128u);
                         uint32_t nl_call_off = 0u;
-                        for (uint32_t k = 0u; k + 5u <= usz; ++k) {
-                            if (up[k] != 0xE8u) continue;
-                            int32_t rel = 0; std::memcpy(&rel, up + k + 1u, 4u);
-                            if (resolve_rip(upd_fn + k + 5u, rel) == pf_nl) {
-                                nl_call_off = k;
-                                break;
-                            }
-                        }
+                        ForEachDecodedDirectCall(pe, upd_fn, up, usz, 0u, 1u, [&](uint32_t k, uint32_t dst) {
+                            upd_calls.emplace_back(k, dst);
+                            if (!nl_call_off && dst == pf_nl) nl_call_off = k;
+                            return true;
+                        });
                         if (nl_call_off) {
                             // Immediately after pf_nl: pf_sup_score (0x00F3A210)
-                            for (uint32_t k = nl_call_off + 5u; k + 5u <= usz && k < nl_call_off + 0x100u; ++k) {
-                                if (up[k] != 0xE8u) continue;
-                                int32_t rel = 0; std::memcpy(&rel, up + k + 1u, 4u);
-                                const uint32_t cand = resolve_rip(upd_fn + k + 5u, rel);
+                            for (const auto& [k, cand] : upd_calls) {
+                                if (k < nl_call_off + 5u || k >= nl_call_off + 0x100u) continue;
                                 const uint32_t fb = extract_fallback_from_parfor(cand);
                                 const uint32_t lam = fb ? extract_lambda_from_parfor(cand) : 0u;
                                 if (cand && fb && lam) {
@@ -7684,21 +7662,18 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                                 if (rh_fn) {
                                     out.rva_rebuild_hub_rail = rh_fn;
                                     const uint32_t start_scan = (nl_call_off > 0x200u) ? (nl_call_off - 0x200u) : 0u;
-                                    for (uint32_t k = start_scan; k + 5u <= nl_call_off; ++k) {
-                                        if (up[k] != 0xE8u) continue;
-                                        int32_t rel = 0; std::memcpy(&rel, up + k + 1u, 4u);
-                                        const uint32_t cand = resolve_rip(upd_fn + k + 5u, rel);
+                                    for (const auto& [k, cand] : upd_calls) {
+                                        if (k < start_scan || k + 5u > nl_call_off) continue;
                                         const uint32_t fb = extract_fallback_from_parfor(cand);
                                         if (!fb) continue;
                                         const uint32_t fbsz = fn_size_of(fb, 0x200u);
                                         const uint8_t* fbp = pe.RvaToPtr(fb, fbsz);
                                         bool calls_rh = false;
                                         if (fbp) {
-                                            for (uint32_t j = 0u; j + 5u <= fbsz; ++j) {
-                                                if (fbp[j] != 0xE8u) continue;
-                                                int32_t r2 = 0; std::memcpy(&r2, fbp + j + 1u, 4u);
-                                                if (resolve_rip(fb + j + 5u, r2) == rh_fn) { calls_rh = true; break; }
-                                            }
+                                            ForEachDecodedDirectCall(pe, fb, fbp, fbsz, 0u, 1u, [&](uint32_t, uint32_t dst2) {
+                                                if (dst2 == rh_fn) { calls_rh = true; return false; }
+                                                return true;
+                                            });
                                         }
                                         if (calls_rh) {
                                             const uint32_t lam = unwrap_lambda_thunk(extract_lambda_from_parfor(cand));
@@ -7740,19 +7715,17 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                         }
                         if (!has_mt) continue;
                     }
-                    for (uint32_t k = 0u; k + 5u <= asz; ++k) {
-                        if (ap[k] != 0xE8u) continue;
-                        int32_t rel = 0; std::memcpy(&rel, ap + k + 1u, 4u);
-                        const uint32_t pf = resolve_rip(ac_fn + k + 5u, rel);
+                    ForEachDecodedDirectCall(pe, ac_fn, ap, asz, 0u, 1u, [&](uint32_t, uint32_t pf) {
                         const uint32_t fb = extract_fallback_from_parfor(pf);
                         const uint32_t lam = fb ? extract_lambda_from_parfor(pf) : 0u;
                         if (pf && fb && lam) {
                             out.rva_parfor_active_ctry = pf;
                             out.rva_lambda_active_ctry = lam;
                             out.rva_fb_active_ctry     = fb;
-                            break;
+                            return false;
                         }
-                    }
+                        return true;
+                    });
                     if (out.rva_parfor_active_ctry) break;
                 }
             }
@@ -7769,27 +7742,22 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 const uint32_t tsz2 = fn_size_of(tr_drv, 0x1000u);
                 const uint8_t* tp = pe.RvaToPtr(tr_drv, tsz2);
                 if (tp) {
-                    uint32_t t1_off = 0u;
-                    for (uint32_t k = 0u; k + 5u <= tsz2; ++k) {
-                        if (tp[k] != 0xE8u) continue;
-                        int32_t rel = 0; std::memcpy(&rel, tp + k + 1u, 4u);
-                        if (resolve_rip(tr_drv + k + 5u, rel) == pf_t1) { t1_off = k; break; }
-                    }
-                    if (t1_off) {
-                        for (uint32_t k = t1_off + 5u; k + 5u <= tsz2; ++k) {
-                            if (tp[k] != 0xE8u) continue;
-                            int32_t rel = 0; std::memcpy(&rel, tp + k + 1u, 4u);
-                            const uint32_t pf = resolve_rip(tr_drv + k + 5u, rel);
-                            const uint32_t fb = extract_fallback_from_parfor(pf);
-                            const uint32_t lam = fb ? extract_lambda_from_parfor(pf) : 0u;
-                            if (pf && fb && lam) {
-                                out.rva_parfor_trade_p2 = pf;
-                                out.rva_lambda_trade_p2 = lam;
-                                out.rva_fb_trade_p2     = fb;
-                                break;
-                            }
+                    bool seen_t1 = false;
+                    ForEachDecodedDirectCall(pe, tr_drv, tp, tsz2, 0u, 1u, [&](uint32_t, uint32_t pf) {
+                        if (!seen_t1) {
+                            if (pf == pf_t1) seen_t1 = true;
+                            return true;
                         }
-                    }
+                        const uint32_t fb = extract_fallback_from_parfor(pf);
+                        const uint32_t lam = fb ? extract_lambda_from_parfor(pf) : 0u;
+                        if (pf && fb && lam) {
+                            out.rva_parfor_trade_p2 = pf;
+                            out.rva_lambda_trade_p2 = lam;
+                            out.rva_fb_trade_p2     = fb;
+                            return false;
+                        }
+                        return true;
+                    });
                 }
             }
         }
@@ -7810,19 +7778,18 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     }
                 }
                 if (soff) {
-                    for (uint32_t k = soff; k + 5u <= dsz && k < soff + 0x180u; ++k) {
-                        if (dp[k] != 0xE8u) continue;
-                        int32_t rel = 0; std::memcpy(&rel, dp + k + 1u, 4u);
-                        const uint32_t pf = resolve_rip(d_fn + k + 5u, rel);
+                    const uint32_t scan_lim = std::min<uint32_t>(dsz, soff + 0x180u);
+                    ForEachDecodedDirectCall(pe, d_fn, dp, scan_lim, soff, 1u, [&](uint32_t, uint32_t pf) {
                         const uint32_t fb = extract_fallback_from_parfor(pf);
                         const uint32_t lam = fb ? extract_lambda_from_parfor(pf) : 0u;
                         if (pf && fb && lam) {
                             out.rva_parfor_ctry_daily2 = pf;
                             out.rva_lambda_ctry_daily2 = lam;
                             out.rva_fb_ctry_daily2     = fb;
-                            break;
+                            return false;
                         }
-                    }
+                        return true;
+                    });
                 }
             }
         }
@@ -7838,13 +7805,11 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 const uint8_t* fp = pe.RvaToPtr(fn, fsz);
                 if (!fp) return true;
                 bool has_sp = false, has_em = false;
-                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
-                    if (fp[k] != 0xE8u) continue;
-                    int32_t r2 = 0; std::memcpy(&r2, fp + k + 1u, 4u);
-                    const uint32_t dst = resolve_rip(fn + k + 5u, r2);
+                ForEachDecodedDirectCall(pe, fn, fp, fsz, 0u, 1u, [&](uint32_t, uint32_t dst) {
                     if (dst == out.rva_sparse_lookup)       has_sp = true;
                     if (dst == out.rva_sup_score_emplace16) has_em = true;
-                }
+                    return !(has_sp && has_em);
+                });
                 if (has_sp && has_em) { hit_fn = fn; ++hits; }
                 return true;
             });
@@ -7860,11 +7825,10 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 const uint8_t* fp = pe.IsTextRva(fn, fsz) ? pe.RvaToPtr(fn, fsz) : nullptr;
                 if (!fp) return true;
                 uint32_t tag_calls = 0u;
-                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
-                    if (fp[k] != 0xE8u) continue;
-                    int32_t r2 = 0; std::memcpy(&r2, fp + k + 1u, 4u);
-                    if (resolve_rip(fn + k + 5u, r2) == out.rva_tag_get_index) ++tag_calls;
-                }
+                ForEachDecodedDirectCall(pe, fn, fp, fsz, 0u, 1u, [&](uint32_t, uint32_t dst) {
+                    if (dst == out.rva_tag_get_index) ++tag_calls;
+                    return true;
+                });
                 if (tag_calls >= 4u) { hit_fn = fn; ++hits; }
                 return true;
             });
@@ -7900,16 +7864,14 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             const uint8_t* ip = pe.RvaToPtr(out.rva_has_idea_trig_eval, isz);
             if (ip) {
                 uint32_t prev_call = 0u;
-                for (uint32_t k = 0u; k + 5u <= isz; ++k) {
-                    if (ip[k] != 0xE8u) continue;
-                    int32_t rel = 0; std::memcpy(&rel, ip + k + 1u, 4u);
-                    const uint32_t dst = resolve_rip(out.rva_has_idea_trig_eval + k + 5u, rel);
+                ForEachDecodedDirectCall(pe, out.rva_has_idea_trig_eval, ip, isz, 0u, 1u, [&](uint32_t, uint32_t dst) {
                     if (dst == out.rva_tag_get_country && prev_call) {
                         out.rva_idea_is_char_token = prev_call;
-                        break;
+                        return false;
                     }
-                    if (dst && pe.IsTextRva(dst, 16u)) prev_call = dst;
-                }
+                    if (pe.IsTextRva(dst, 16u)) prev_call = dst;
+                    return true;
+                });
             }
         }
         // Extract CFlagContainer::Find (0x00D21700) from CCountryFlagTrigger::v[22] right after rva_tag_get_country
@@ -7918,20 +7880,18 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             const uint8_t* fp = pe.RvaToPtr(out.rva_ctry_flag_trig_eval, fsz);
             if (fp) {
                 bool saw_get_ctry = false;
-                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
-                    if (fp[k] != 0xE8u) continue;
-                    int32_t rel = 0; std::memcpy(&rel, fp + k + 1u, 4u);
-                    const uint32_t dst = resolve_rip(out.rva_ctry_flag_trig_eval + k + 5u, rel);
-                    if (dst == out.rva_tag_get_country) { saw_get_ctry = true; continue; }
-                    if (saw_get_ctry && dst && pe.IsTextRva(dst, 0x40u)) {
+                ForEachDecodedDirectCall(pe, out.rva_ctry_flag_trig_eval, fp, fsz, 0u, 1u, [&](uint32_t, uint32_t dst) {
+                    if (dst == out.rva_tag_get_country) { saw_get_ctry = true; return true; }
+                    if (saw_get_ctry && pe.IsTextRva(dst, 0x40u)) {
                         const uint8_t* dp = pe.RvaToPtr(dst, 0x45u);
                         static constexpr uint8_t kStride30[] = { 0x48, 0x83, 0xC0, 0x30 };
                         if (dp && find_seq_in(dp, 0x45u, kStride30, sizeof(kStride30)) >= 0) {
                             out.rva_flag_container_find = dst;
                         }
-                        break;
+                        return false;
                     }
-                }
+                    return true;
+                });
             }
         }
         if (tl_aob_collect || out.rva_flag_container_find) {
@@ -7954,7 +7914,10 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     const uint8_t* fp = pe.RvaToPtr(fn, fsz);
                     uint32_t ncalls = 0u;
                     if (fp) {
-                        for (uint32_t k = 0u; k + 5u <= fsz; ++k) if (fp[k] == 0xE8u) ++ncalls;
+                        ForEachDecodedDirectCall(pe, fn, fp, fsz, 0u, 0u, [&](uint32_t, uint32_t) {
+                            ++ncalls;
+                            return true;
+                        });
                     }
                     if (ncalls == 5u) { hit_fn = fn; ++hits; }
                 }
@@ -7971,13 +7934,11 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             const uint8_t* fp = pe.RvaToPtr(fn, fsz);
             bool has_bvn = false, has_ins = false;
             if (fp) {
-                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
-                    if (fp[k] != 0xE8u) continue;
-                    int32_t rel = 0; std::memcpy(&rel, fp + k + 1u, 4u);
-                    const uint32_t dst = resolve_rip(fn + k + 5u, rel);
+                ForEachDecodedDirectCall(pe, fn, fp, fsz, 0u, 1u, [&](uint32_t, uint32_t dst) {
                     if (dst == out.rva_build_var_name)    has_bvn = true;
                     if (dst == out.rva_varmap_get_or_ins) has_ins = true;
-                }
+                    return !(has_bvn && has_ins);
+                });
             }
             if (has_bvn && has_ins) out.rva_sv_get_or_create_var = fn;
         }
@@ -7992,14 +7953,12 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 if (!fp) return true;
                 bool has_res = false, after_bvn = false;
                 uint32_t next_c = 0u;
-                for (uint32_t k = 0u; k + 5u <= fsz; ++k) {
-                    if (fp[k] != 0xE8u) continue;
-                    int32_t r2 = 0; std::memcpy(&r2, fp + k + 1u, 4u);
-                    const uint32_t dst = resolve_rip(fn + k + 5u, r2);
+                ForEachDecodedDirectCall(pe, fn, fp, fsz, 0u, 1u, [&](uint32_t, uint32_t dst) {
                     if (dst == out.rva_resolve_varmap) has_res = true;
                     else if (dst == out.rva_build_var_name) after_bvn = true;
-                    else if (after_bvn && !next_c && dst && pe.IsTextRva(dst, 16u)) next_c = dst;
-                }
+                    else if (after_bvn && !next_c && pe.IsTextRva(dst, 16u)) next_c = dst;
+                    return true;
+                });
                 if (has_res && next_c && fn != hit_fn) {
                     hit_fn = fn;
                     clear_arr = next_c;
@@ -8018,17 +7977,14 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             const uint8_t* sp = pe.RvaToPtr(out.rva_script_val_eval, ssz);
             static constexpr uint8_t kCmpAC[] = { 0x80, 0xB8, 0xAC, 0x00, 0x00, 0x00, 0x00 };
             if (sp) {
-                for (uint32_t k = 0u; k + 5u <= ssz; ++k) {
-                    if (sp[k] != 0xE8u) continue;
-                    int32_t rel = 0; std::memcpy(&rel, sp + k + 1u, 4u);
-                    const uint32_t dst = resolve_rip(out.rva_script_val_eval + k + 5u, rel);
-                    if (!dst || !pe.IsTextRva(dst, 0x40u)) continue;
+                ForEachDecodedDirectCall(pe, out.rva_script_val_eval, sp, ssz, 0u, 0x40u, [&](uint32_t, uint32_t dst) {
                     const uint8_t* dp = pe.RvaToPtr(dst, 0x40u);
                     if (dp && find_seq_in(dp, 0x40u, kCmpAC, sizeof(kCmpAC)) >= 0) {
                         out.rva_sv_special_token = dst;
-                        break;
+                        return false;
                     }
-                }
+                    return true;
+                });
             }
         }
         // CCountry::CalcModifier (0x00723AB0) via unique string "country.calc_modifier"
@@ -8039,36 +7995,33 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             if (cp) {
                 // First call near +0x69 to CModifier::Clear (0x005A03F0), last modifier call near +0x201f to AddToModifier (0x0059FC40)
                 // Identify CModifier::Clear: checks `48 8B 41 18` / clears 3 arrays; Identify AddToModifier: calls rva_script_val_eval!
-                std::vector<uint32_t> uniq_calls;
-                for (uint32_t k = 0u; k + 5u <= csz; ++k) {
-                    if (cp[k] != 0xE8u) continue;
-                    int32_t rel = 0; std::memcpy(&rel, cp + k + 1u, 4u);
-                    const uint32_t dst = resolve_rip(cm_fn + k + 5u, rel);
-                    if (dst && pe.IsTextRva(dst, 16u)) uniq_calls.push_back(dst);
-                }
+                std::vector<std::pair<uint32_t, uint32_t>> cm_calls;
+                cm_calls.reserve(128u);
+                ForEachDecodedDirectCall(pe, cm_fn, cp, csz, 0u, 16u, [&](uint32_t k, uint32_t dst) {
+                    cm_calls.emplace_back(k, dst);
+                    return true;
+                });
                 // Identify AddToModifier: callee of CalcModifier that itself calls rva_script_val_eval
                 uint32_t dyn_add = 0u;
-                for (uint32_t dst : uniq_calls) {
+                for (const auto& [k_off, dst] : cm_calls) {
+                    (void)k_off;
                     const uint32_t dsz = fn_size_of(dst, 0x550u);
                     if (dsz < 0x350u || dsz > 0x700u) continue;
                     const uint8_t* dp = pe.RvaToPtr(dst, dsz);
                     if (!dp) continue;
                     bool calls_sv = false;
-                    for (uint32_t j = 0u; j + 5u <= dsz; ++j) {
-                        if (dp[j] != 0xE8u) continue;
-                        int32_t r2 = 0; std::memcpy(&r2, dp + j + 1u, 4u);
-                        if (resolve_rip(dst + j + 5u, r2) == out.rva_script_val_eval) { calls_sv = true; break; }
-                    }
+                    ForEachDecodedDirectCall(pe, dst, dp, dsz, 0u, 1u, [&](uint32_t, uint32_t sub) {
+                        if (sub == out.rva_script_val_eval) { calls_sv = true; return false; }
+                        return true;
+                    });
                     if (calls_sv) { dyn_add = dst; break; }
                 }
                 if (dyn_add) {
                     out.rva_dyn_mod_add_to = dyn_add;
                     // Also extract CModifier::Clear (0x005A03F0) from start of CalcModifier (offset < 0x100)
-                    for (uint32_t k = 0x40u; k + 5u <= 0x100u && k + 5u <= csz; ++k) {
-                        if (cp[k] != 0xE8u) continue;
-                        int32_t rel = 0; std::memcpy(&rel, cp + k + 1u, 4u);
-                        const uint32_t dst = resolve_rip(cm_fn + k + 5u, rel);
-                        if (dst && dst > (dyn_add > 0x2000u ? dyn_add - 0x2000u : 0u) && dst < dyn_add + 0x2000u) {
+                    for (const auto& [k, dst] : cm_calls) {
+                        if (k < 0x40u || k + 5u > 0x100u) continue;
+                        if (dst > (dyn_add > 0x2000u ? dyn_add - 0x2000u : 0u) && dst < dyn_add + 0x2000u) {
                             out.rva_mod_clear = dst;
                             break;
                         }
@@ -8079,11 +8032,8 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                         // - CModifier::AddSingle (0x0059F990) is called >= 2x in (dyn_add - 0x400, dyn_add)
                         // - CModifier::~CModifier (0x0059E700) is called once in (dyn_add - 0x2000, dyn_add - 0x500)
                         std::vector<uint32_t> near_calls;
-                        for (uint32_t j = 0x200u; j + 5u <= dsz; ++j) {
-                            if (dp[j] != 0xE8u) continue;
-                            int32_t r2 = 0; std::memcpy(&r2, dp + j + 1u, 4u);
-                            const uint32_t dst = resolve_rip(dyn_add + j + 5u, r2);
-                            if (!dst || dst >= dyn_add) continue;
+                        ForEachDecodedDirectCall(pe, dyn_add, dp, dsz, 0x200u, 1u, [&](uint32_t, uint32_t dst) {
+                            if (dst >= dyn_add) return true;
                             const uint32_t diff = dyn_add - dst;
                             if (diff < 0x400u) {
                                 near_calls.push_back(dst);
@@ -8094,7 +8044,8 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                                     out.rva_mod_dtor = dst;
                                 }
                             }
-                        }
+                            return true;
+                        });
                         for (size_t a = 0; a < near_calls.size() && !out.rva_mod_add_single; ++a) {
                             uint32_t freq = 0u;
                             for (size_t b = 0; b < near_calls.size(); ++b) {
@@ -8117,25 +8068,23 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 if (dp) {
                     bool seen_v2 = false;
                     static constexpr uint8_t kCallV3[] = { 0xFF, 0x50, 0x18 };
-                    for (uint32_t k = 0u; k + 5u <= dsz; ++k) {
-                        if (dp[k] != 0xE8u) continue;
-                        int32_t rel = 0; std::memcpy(&rel, dp + k + 1u, 4u);
-                        const uint32_t dst = resolve_rip(ai_drv + k + 5u, rel);
+                    ForEachDecodedDirectCall(pe, ai_drv, dp, dsz, 0u, 1u, [&](uint32_t, uint32_t dst) {
                         if (dst == out.rva_parfor_ai_update) {
                             seen_v2 = true;
-                            continue;
+                            return true;
                         }
-                        if (!seen_v2 || !dst || !pe.IsTextRva(dst, 0x90u)) continue;
+                        if (!seen_v2 || !pe.IsTextRva(dst, 0x90u)) return true;
                         const uint8_t* pfp = pe.RvaToPtr(dst, 0x90u);
                         if (pfp && find_seq_in(pfp + 0x50u, 0x40u, kCallV3, sizeof(kCallV3)) >= 0) {
                             const uint32_t lam = extract_lambda_from_parfor(dst);
                             if (lam) {
                                 out.rva_parfor_ai_update_v3 = dst;
                                 out.rva_lambda_ai_update_v3 = lam;
-                                break;
+                                return false;
                             }
                         }
-                    }
+                        return true;
+                    });
                 }
             }
         }
@@ -8146,15 +8095,13 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             if (up) {
                 struct SupPfSite { uint32_t pf; uint32_t fb; };
                 std::vector<SupPfSite> sup_pfs;
-                for (uint32_t k = 0u; k + 5u <= usz; ++k) {
-                    if (up[k] != 0xE8u) continue;
-                    int32_t rel = 0; std::memcpy(&rel, up + k + 1u, 4u);
-                    const uint32_t cand = resolve_rip(out.rva_supply_update_main + k + 5u, rel);
+                ForEachDecodedDirectCall(pe, out.rva_supply_update_main, up, usz, 0u, 1u, [&](uint32_t, uint32_t cand) {
                     const uint32_t fb = extract_fallback_from_parfor(cand);
                     if (cand && fb) {
                         sup_pfs.push_back({ cand, fb });
                     }
-                }
+                    return true;
+                });
                 static constexpr uint8_t kCap32Copy[] = { 0x0F, 0x11, 0x8D, 0xD8, 0x01, 0x00, 0x00 };
                 static constexpr uint8_t kImul320[]   = { 0x48, 0x69, 0xC8, 0x20, 0x03, 0x00, 0x00 };
                 for (size_t idx = 0; idx < sup_pfs.size(); ++idx) {
@@ -8294,16 +8241,15 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                                 if (oos_wrap && pe.IsTextRva(oos_wrap, 0x40u)) {
                                     const uint8_t* wp = pe.RvaToPtr(oos_wrap, 0x40u);
                                     static constexpr uint8_t kMovzx20[] = { 0x0F, 0xB6, 0x40, 0x20 };
-                                    for (uint32_t k = 0x10u; wp && k + 5u <= 0x38u; ++k) {
-                                        if (wp[k] != 0xE8u) continue;
-                                        int32_t r2 = 0; std::memcpy(&r2, wp + k + 1u, 4u);
-                                        const uint32_t cand = resolve_rip(oos_wrap + k + 5u, r2);
-                                        if (!cand || !pe.IsTextRva(cand, 0x19u)) continue;
-                                        const uint8_t* cp = pe.RvaToPtr(cand, 0x19u);
-                                        if (cp && find_seq_in(cp, 0x19u, kMovzx20, sizeof(kMovzx20)) >= 0) {
-                                            out.rva_is_oos_log_enabled = cand;
-                                            break;
-                                        }
+                                    if (wp) {
+                                        ForEachDecodedDirectCall(pe, oos_wrap, wp, 0x38u, 0x10u, 0x19u, [&](uint32_t, uint32_t cand) {
+                                            const uint8_t* cp = pe.RvaToPtr(cand, 0x19u);
+                                            if (cp && find_seq_in(cp, 0x19u, kMovzx20, sizeof(kMovzx20)) >= 0) {
+                                                out.rva_is_oos_log_enabled = cand;
+                                                return false;
+                                            }
+                                            return true;
+                                        });
                                     }
                                 }
                                 static constexpr uint8_t kPatSpotEnd[] = { 0x0F, 0xB6, 0x5E, 0x30, 0x84, 0xDB };
