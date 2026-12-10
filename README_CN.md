@@ -56,7 +56,7 @@
 
 ## 全部核心优化清单（`v1.1.0`）
 
-每项优化均针对实测反汇编确认的 `hoi4.exe` 引擎瓶颈，严格保证 **100% 比特精确**。
+每项优化均针对实测剖析确认的 `hoi4.exe` 引擎瓶颈，严格保证 **100% 比特精确**。
 
 ### 一、原生 C++ 模拟、补给、寻路与 AI 热点
 1. **P-WCH 补给 Dijkstra 见证缓存、4 叉索引堆、海军散射差分与零抖动补给缓冲池**
@@ -87,9 +87,9 @@
    - **改进**：为 `CCountry+0x5B8` 发布带顺序锁保护的 **J-ZMC 8,192-ID** 修正位图影子（单局命中 `4,330 万+` 次）并叠加全域零压栈范围拒绝、4 路 SSE2 小修正扫描与单 `cmovb` 下界二分；在无提示 `AddToModifier` 中跳过本地化与临时 `CModifier` 构造；在 `TradeEligibleScan` 中引入 L1D 优先的对端贸易影响力过滤与规范数组消除；在 `CPdxStringHashMap::Find` 引入 64 槽纯 Hash61 TLS 缓存；部署展开 FNV-1a + SWAR `CVariableMap`、SeqLock `GetTokenString` 与全 23 份 `FindByHashedStr` 的 `TlsHashedStrIndex`。
 
 ### 三、多核调度、内存、启动 I/O、异步存档、渲染与联机传档
-9. **大小核线程池驯服、`WAITPKG` 屏障、无锁工作窃取 Fast-Pop 与 15 处双端 LPT `ParallelFor`**
+9. **大小核线程池驯服、`WAITPKG` 屏障、无锁工作窃取 Fast-Pop 与 15 处异构 $Q \parallel C_{\max}$ 双端 LPT `ParallelFor`**
    - **Paradox 局限**：超额工作线程在大小核 CPU 上饿死主线程，大国长尾拖慢多处 `ParallelFor` 屏障，`CTask::Wait` / `DoAIHourlyUpdates` 自旋白耗周期，`CTaskManager::TryPopOrSleep` 在 `lock xadd [lane+0x80]` 引发缓存行乒乓，Win11 后台 EcoQoS 降频。
-   - **改进**：按拓扑封顶并绑定 P/E 核；将 **双端 LPT `ParallelFor`**（`DualEndLptDispatcher<4096, 9, 8192>`）扩展至 **15 处核心并行屏障**（含 `AIUpdate`、`AIUpdate v[3]`、`CountryHourly`、`CountryDaily`、`CountryDaily2`、`ActiveCountries`、`TradePhase2` 及 8 处补给并行阶段）并自动识别 lambda ABI；在 `CTask::Wait` 与 `DoAIHourlyUpdates` 启用运行期探测的 **P-WCH v2.0 `WAITPKG`（`UMONITOR`/`UMWAIT`）**，在 `TryPopOrSleep` 部署无锁 `LocalQ`/`GlobalQ` Fast-Pop 与活动驱动自旋保持，并启用 Win11 `IGNORE_TIMER_RESOLUTION`。
+   - **改进**：按拓扑封顶并绑定 P/E 核；将 **双端 LPT `ParallelFor`**（`DualEndLptDispatcher<4096, 9, 8192>`，`.bss` 零初始化布局）扩展至 **15 处核心并行屏障**（含 `AIUpdate`、`AIUpdate v[3]`、`CountryHourly`、`CountryDaily`、`CountryDaily2`、`ActiveCountries`、`TradePhase2` 及 8 处补给并行阶段），接入真实 OS P/E 核拓扑算力权重（`SetHeteroConfig`）、基于速度归一化 EWMA 的 **Cantelli 单边不等式 + MAD 无分布假设尾延迟护栏**、可选 `StaticShadowSteal` 静态切分窃取与 lambda ABI 自动识别；在 `CTask::Wait` 与 `DoAIHourlyUpdates` 启用运行期探测的 **P-WCH v2.0 `WAITPKG`（`UMONITOR`/`UMWAIT`）**，在 `TryPopOrSleep` 部署无锁 `LocalQ`/`GlobalQ` Fast-Pop 与活动驱动自旋保持，并启用 Win11 `IGNORE_TIMER_RESOLUTION`。
 10. **64 分片启动 VFS、着色器/纹理缓存、自适应 `PHYSFS_setBuffer` 与并行预取**
     - **Paradox 局限**：大型 Mod 启动狂发 `150–200 万+`次加锁文件存在性探测、16 个工作线程在 `CGraphics::GetOrLoadShader` 互斥锁上严重拥堵、重复编译 DX11 着色器、反复分配总计约 `38 GB` 的 `1 MB` 超大读缓冲区，并串行读取冷文件。
     - **改进**：部署 64 分片分段锁 `PhysfsVfsCache`（`GetFileAttributesExW` 缓存、`CreateFileW` 祖先目录负剪枝、`FindFirstFileW → FindFirstFileExW(LARGE_FETCH)` 升级）、读写锁着色器查表缓存（`19–34.8 万`次命中）、64 分片缺失纹理负缓存、`D3DCOMPILER_47.dll!D3DCompile` DXBC 磁盘缓存、按文件实际大小裁剪 `PHYSFS_setBuffer`，以及按播放集索引的 8 线程 OS 页缓存预热（`54.5 ms` 预热 `1.5 GB` = **`28.2 GB/s`**），进游戏首 Tick 自动回收到 `0 MB` 内存。
@@ -99,9 +99,9 @@
 12. **零卡顿异步原子存档落盘（`AsyncSaveSpool`）**
     - **Paradox 局限**：自动存档与手动存档在主线程同步阻塞等待磁盘写入与操作系统刷盘。
     - **改进**：拦截本地 `save games/*.hoi4` / `*.tmp` 的 PhysFS 写入链路（自动识别 `doOpenWrite` 尾跳转并覆盖全套读/写/定位/关闭接口），卸载至后台异步临时文件 + `FlushFileBuffers` + `MoveFileExW` 原子落盘，并受全套 PhysFS 与 Win32 一致性屏障保护（联机传档自动旁路）。
-13. **5 速恒定 60 FPS 前台渲染、`ScriptedGUI` 锁步节流与并行渲染键排序**
+13. **IMC-PI / $C^2$ 最小加加速度 5 速恒定 60 FPS 前台渲染、`ScriptedGUI` 锁步节流与并行渲染键排序**
     - **Paradox 局限**：垂直同步阻塞拖慢 5 速推进，`CScriptedWindowManager::Update` 每帧高频重算大型 Mod 的自定义脚本界面触发器；同时 `MapGraph::FrustumCullRange` 与 `SortRenderKeys16` 消耗大量主线程与工作线程时间。
-    - **改进**：加载期与 5 速运行期无条件跳过 VSync 阻塞等待，前台 5 速维持**恒定 60 FPS 上限**（`fg_speed5_render_ms = 16`、`fg_idle_grace_ms = 200`，键鼠 `0 ms` 瞬时响应），将纯 UI 的 `CScriptedWindowManager::Update` 与视觉帧 1:1 锁步节流（`100 ms` 硬刷新上限 + 原生脏标记无损补刷），切后台窗口降频至约 3 FPS；同步部署 4 路 SSE2 视锥剔除与 `O(N)` 基数 + 并行渲染键排序。
+    - **改进**：加载期与 5 速运行期无条件跳过 VSync 阻塞等待，基于升级后的 **IMC-PI + $C^2$ Minimum-Jerk + 40 字节 $P^2$ `p95`** `FrameGovernorCore` 维持前台 5 速**恒定 60 FPS 上限**（`fg_speed5_render_ms = 16`、`fg_idle_grace_ms = 200`，键鼠 `0 ms` 瞬时响应），将纯 UI 的 `CScriptedWindowManager::Update` 与视觉帧 1:1 锁步节流（`100 ms` 硬刷新上限 + 原生脏标记无损补刷），切后台窗口降频至约 3 FPS；同步部署 4 路 SSE2 视锥剔除与 `O(N)` 基数 + 并行渲染键排序。
 14. **100% 原版客户端兼容联机传档加速**
     - **Paradox 局限**：HOI4 的 `CSendFileTransfer` 将在途窗口硬编码为 `8` 块（`128 KB`，`200 ms` 延迟下带宽封顶约 `640 KB/s`），每块刷屏写日志，收到 ACK 后不立即补发而空等下一帧，且丢包卡死无超时重传。
     - **改进**：严格保持 **16 KB 分片不变**以保证 **100% 原版客户端协议兼容**（仅房主安装即可与未装插件的玩家无缝联机），将在途窗口扩展为 AIMD 自适应 **32 → 48 块（`512–768 KB`，6× BDP）**，在 `OnChunkReceived` 收到 ACK 后零帧延迟立即补发，遇 Steam P2P 背压自动退避，并在卡死超时时自动将缺失块重新压栈重传。
@@ -110,9 +110,9 @@
     - **改进**：将 `hoi4.exe` 的 4 个 CRT 堆 IAT 入口无锁路由至微软 `mimalloc v2.1.9`，配合 `ntdll!Rtl*Heap` 跨 DLL 释放护盾。
 
 ### 四、跨版本 0-RVA 特征码、钩子安全与老系统兼容
-16. **100% 纯 0-RVA 动态语义特征码引擎 + PE 头热缓存**
-    - **Paradox 局限**：硬编码函数偏移在游戏小版本更新时立刻失效。
-    - **改进**：全部 **293 条热钩子**（`0` 条 Abs-14）与 `24` 项动态结构体偏移（`6/6` 核心布局审计 + `12` 项科研共享 + `6` 项外交权限偏移）均在运行期通过字符串、调用图与 COMDAT 语义锚点动态求解（单子系统 fail-closed 安全降级），并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~3.6 ms` 秒开）。
+16. **100% 纯 0-RVA 动态语义特征码引擎（冷扫提速 20.8×）+ PE 头热缓存**
+    - **Paradox 局限**：硬编码函数偏移在游戏小版本更新时立刻失效，传统冷特征码全盘扫描在首次启动时也会造成数秒级卡顿。
+    - **改进**：基于单趟 **`BuildUnifiedCodeIndex` + 熵最小化 2-byte 稀缺锚点批量并行 `ParallelRawAobCache` + `CallGraphCSR`** 语义/COMDAT 锚点动态求解全部 **298 条热钩子**（`0` 条 Abs-14）与 `24` 项动态结构体偏移（`6/6` 核心布局审计 + `12` 项科研共享 + `6` 项外交权限偏移，单子系统 fail-closed 安全降级），将无缓存冷启动 0-RVA 解析耗时从 **`3,968.7 ms` 压至 `191.1 ms`（20.8×）**，并按 PE 时间戳与镜像大小写入热磁盘缓存（次启动 `~1.9 ms` 秒开）。
 17. **W^X Near-5 跳板池、`SessionLifecycleBus` 与 Win7 SP1 x64 纯净架构**
     - **Paradox 局限**：粗暴内联钩子残留可写可执行页、跨档重载残留旧局缓存，或因误混对齐 SIMD / Win8+ 导入导致老 CPU 与 Win7 闪退。
     - **改进**：单事务原子挂载全部钩子并立刻将跳板内存封锁为 `PAGE_EXECUTE_READ`（W^X），通过 `SessionLifecycleBus` 在跨档重载时安全重置只读缓存，全库严格保障 **0 条真实非栈对齐 SIMD 访存** 与 **0 个 Win8+ 静态导入**。
@@ -177,9 +177,9 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 - **五大重型 Mod 实机认证（0 崩溃）**：
   - 覆盖 **新秩序（TNO，1962 全年实测）**、**千禧黎明**、**潜龙腾渊**、**黑冰（6.17 年二战巴巴罗萨）** 与 **旧世蓝调（100% 独立地图）**，全线 **0 崩溃**，保持 **100% 比特精确联机确定性**。
 - **3 道自动化离线与二进制门禁（100% 绿灯）**：
-  - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **293 条** 0-RVA Near-5 热钩子 + `4` 处 ERMS + `4` 处 W^X 微桩 + `6/6` 核心、`12` 项科研共享与 `6` 项外交权限结构体偏移审计、热磁盘缓存往返（`~3.6 ms` 100% 位一致）及全套定点数/SIMD/模拟/LPT/陆海 AI/渲染/崩裂/大后期单测；
-  - `tools/audit_pe_imports.py`：验证构建产物 **0 个 Win8+/Win10+ 静态导入**（`hoi4_perf_accel.dll` 实测 `3 DLLs, 161 imports, 0 Win8+ static imports`）；
-  - `tools/audit_simd_alignment.py`：基于 Capstone x64 反汇编全部 `1,928` 个 `.pdata` 函数，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**。
+  - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **245 项** 0-RVA 语义目标（`298` 条 Near-5 热钩子 + `4` 处 ERMS + `3` 处 W^X 微桩 + `6/6` 核心、`12` 项科研共享与 `6` 项外交权限结构体偏移审计）、冷扫描（`191 ms`，20.8×）与热磁盘缓存往返（`1.9 ms` 100% 位一致）及全套定点数/SIMD/模拟/异构 LPT/Cantelli MAD/陆海 AI/渲染/崩裂/大后期单测；
+  - `tools/audit_pe_imports.py`：验证构建产物 **0 个 Win8+/Win10+ 静态导入**（`hoi4_perf_accel.dll` 实测 `3 DLLs, 163 imports, 0 Win8+ static imports`）；
+  - `tools/audit_simd_alignment.py`：静态校验全部 `2,209` 个 `.pdata` 函数的 x64 指令编码，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**。
 
 ---
 
