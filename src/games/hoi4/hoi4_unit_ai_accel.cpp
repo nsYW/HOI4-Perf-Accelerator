@@ -3018,7 +3018,10 @@ bool ExtractTfCheckCompHelpers(uintptr_t base, uint32_t fn_rva, uint32_t expecte
     return true;
 }
 
-bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
+bool ExtractFindReinfTfHelpersPure(uintptr_t base,
+                                   uint32_t fn_rva,
+                                   FindReinfTfHelperRvas& out) noexcept {
+    out = FindReinfTfHelperRvas{};
     if (!fn_rva) return false;
     uint8_t code[0x240]{};
     if (!eng::patch::SafeReadBytes(base + fn_rva, code, sizeof(code))) {
@@ -3030,6 +3033,7 @@ bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     uint32_t fleet_dis_rva = 0u;
     uint32_t fleet_tfs_rva = 0u;
     uint32_t assert_rva = 0u;
+    uint32_t assert_call_rva = 0u;
     uint32_t auto_reinf_rva = 0u;
     uint32_t get_orders_rva = 0u;
     uint32_t overlap_rva = 0u;
@@ -3037,6 +3041,7 @@ bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     bool seen_tf_374_load = false;
     size_t tf_374_off = 0u;
     bool seen_tf_type_cmp8 = false;
+    bool seen_dst_get_comp = false;
 
     size_t off = 0u;
     while (off < sizeof(code)) {
@@ -3066,46 +3071,104 @@ bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         }
         if (ins.is_direct_call_rel32) {
             uint32_t tgt = 0u;
-            if (sig_x64::ExtractCallRel32Target(p, ins.len, fn_rva + static_cast<uint32_t>(off), tgt)) {
-                if (!arr_init_rva) {
-                    arr_init_rva = tgt;
-                } else if (!get_comp_rva) {
-                    get_comp_rva = tgt;
-                } else if (!fleet_dis_rva) {
-                    fleet_dis_rva = tgt;
-                } else if (!fleet_tfs_rva) {
-                    fleet_tfs_rva = tgt;
-                } else if (seen_tf_type_cmp8) {
-                    if (!auto_reinf_rva) {
-                        auto_reinf_rva = tgt;
-                    } else if (!get_orders_rva) {
-                        get_orders_rva = tgt;
-                    } else if (tgt == get_comp_rva && !overlap_rva) {
-                    } else if (!overlap_rva) {
-                        overlap_rva = tgt;
-                    } else if (!is_empty_rva) {
-                        is_empty_rva = tgt;
-                    }
+            if (!sig_x64::ExtractCallRel32Target(p, ins.len, fn_rva + static_cast<uint32_t>(off), tgt) ||
+                tgt == 0u) {
+                return false;
+            }
+            if (!arr_init_rva) {
+                arr_init_rva = tgt;
+            } else if (!get_comp_rva) {
+                get_comp_rva = tgt;
+            } else if (!fleet_dis_rva) {
+                fleet_dis_rva = tgt;
+            } else if (!fleet_tfs_rva) {
+                fleet_tfs_rva = tgt;
+            } else if (!seen_tf_type_cmp8) {
+                if (assert_rva && !assert_call_rva) {
+                    assert_call_rva = tgt;
+                }
+            } else {
+                if (!assert_call_rva) {
+                    return false;
+                }
+                if (tgt == assert_call_rva) {
+                    // Skip 2nd (and any subsequent) PDX_ASSERT call after cmp [tf+0x374], 8.
+                } else if (!auto_reinf_rva) {
+                    if (tgt == get_comp_rva) return false;
+                    auto_reinf_rva = tgt;
+                } else if (!get_orders_rva) {
+                    if (tgt == get_comp_rva) return false;
+                    get_orders_rva = tgt;
+                } else if (!seen_dst_get_comp) {
+                    if (tgt != get_comp_rva) return false;
+                    seen_dst_get_comp = true;
+                } else if (!overlap_rva) {
+                    if (tgt == get_comp_rva) return false;
+                    overlap_rva = tgt;
+                } else if (!is_empty_rva) {
+                    if (tgt == get_comp_rva) return false;
+                    is_empty_rva = tgt;
+                    break;
                 }
             }
         }
         off += ins.len;
     }
 
-    if (!seen_tf_type_cmp8 || !arr_init_rva || !get_comp_rva || !fleet_dis_rva || !fleet_tfs_rva ||
-        !assert_rva || !auto_reinf_rva || !get_orders_rva || !overlap_rva || !is_empty_rva) {
+    if (!seen_tf_type_cmp8 || !seen_dst_get_comp ||
+        !arr_init_rva || !get_comp_rva || !fleet_dis_rva || !fleet_tfs_rva ||
+        !assert_rva || !assert_call_rva ||
+        !auto_reinf_rva || !get_orders_rva || !overlap_rva || !is_empty_rva) {
         return false;
     }
 
-    g_fn_frt_pdx_arr_init      = reinterpret_cast<FnPdxArrInit>(base + arr_init_rva);
-    g_fn_frt_tf_get_comp       = reinterpret_cast<FnTfGetCompHolder>(base + get_comp_rva);
-    g_fn_frt_fleet_is_disabled = reinterpret_cast<FnFleetIsDisabled>(base + fleet_dis_rva);
-    g_fn_frt_fleet_get_tfs     = reinterpret_cast<FnFleetGetTfs>(base + fleet_tfs_rva);
-    g_fn_frt_tf_is_auto_reinf  = reinterpret_cast<FnTfIsAutoReinf>(base + auto_reinf_rva);
-    g_fn_frt_tf_get_orders     = reinterpret_cast<FnTfGetOrders>(base + get_orders_rva);
-    g_fn_frt_comp_overlap      = reinterpret_cast<FnTfCompOverlap>(base + overlap_rva);
-    g_fn_frt_comp_is_empty     = reinterpret_cast<FnTfCompIsEmpty>(base + is_empty_rva);
-    g_frt_assert_enabled       = reinterpret_cast<const uint8_t*>(base + assert_rva);
+    const uint32_t pre_helpers[4] = {
+        arr_init_rva, get_comp_rva, fleet_dis_rva, fleet_tfs_rva
+    };
+    const uint32_t post_helpers[5] = {
+        auto_reinf_rva, get_orders_rva, get_comp_rva, overlap_rva, is_empty_rva
+    };
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (pre_helpers[i] == assert_call_rva) return false;
+        for (uint32_t j = i + 1u; j < 4u; ++j) {
+            if (pre_helpers[i] == pre_helpers[j]) return false;
+        }
+    }
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        if (post_helpers[i] == assert_call_rva) return false;
+        for (uint32_t j = i + 1u; j < 5u; ++j) {
+            if (post_helpers[i] == post_helpers[j]) return false;
+        }
+    }
+
+    out.arr_init_rva    = arr_init_rva;
+    out.get_comp_rva    = get_comp_rva;
+    out.fleet_dis_rva   = fleet_dis_rva;
+    out.fleet_tfs_rva   = fleet_tfs_rva;
+    out.assert_rva      = assert_rva;
+    out.assert_call_rva = assert_call_rva;
+    out.auto_reinf_rva  = auto_reinf_rva;
+    out.get_orders_rva  = get_orders_rva;
+    out.overlap_rva     = overlap_rva;
+    out.is_empty_rva    = is_empty_rva;
+    return true;
+}
+
+bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
+    FindReinfTfHelperRvas rvas{};
+    if (!ExtractFindReinfTfHelpersPure(base, fn_rva, rvas)) {
+        return false;
+    }
+
+    g_fn_frt_pdx_arr_init      = reinterpret_cast<FnPdxArrInit>(base + rvas.arr_init_rva);
+    g_fn_frt_tf_get_comp       = reinterpret_cast<FnTfGetCompHolder>(base + rvas.get_comp_rva);
+    g_fn_frt_fleet_is_disabled = reinterpret_cast<FnFleetIsDisabled>(base + rvas.fleet_dis_rva);
+    g_fn_frt_fleet_get_tfs     = reinterpret_cast<FnFleetGetTfs>(base + rvas.fleet_tfs_rva);
+    g_fn_frt_tf_is_auto_reinf  = reinterpret_cast<FnTfIsAutoReinf>(base + rvas.auto_reinf_rva);
+    g_fn_frt_tf_get_orders     = reinterpret_cast<FnTfGetOrders>(base + rvas.get_orders_rva);
+    g_fn_frt_comp_overlap      = reinterpret_cast<FnTfCompOverlap>(base + rvas.overlap_rva);
+    g_fn_frt_comp_is_empty     = reinterpret_cast<FnTfCompIsEmpty>(base + rvas.is_empty_rva);
+    g_frt_assert_enabled       = reinterpret_cast<const uint8_t*>(base + rvas.assert_rva);
     return true;
 }
 
@@ -4193,6 +4256,12 @@ bool VerifyAiRoleScorerOffsetsOffline(uintptr_t base,
     out_dlc_flag_off  = bindings.off_dlc_flag;
     out_tmpl_flag_off = bindings.off_tmpl_flag;
     return true;
+}
+
+bool ExtractFindReinfTfHelpersOffline(uintptr_t base,
+                                      uint32_t fn_rva,
+                                      FindReinfTfHelperRvas& out) noexcept {
+    return ExtractFindReinfTfHelpersPure(base, fn_rva, out);
 }
 
 bool RunUnitAiAccelUnitTests() noexcept {

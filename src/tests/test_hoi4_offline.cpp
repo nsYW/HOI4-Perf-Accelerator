@@ -776,6 +776,187 @@ bool RunPhysfsSpoolHandleApiUnitTest() {
     return true;
 }
 
+bool RunFindReinfTfExtractorUnitTest() {
+    constexpr uint32_t kFnRva         = 0x10000u;
+    constexpr uint32_t kArrInitRva    = 0x11000u;
+    constexpr uint32_t kGetCompRva    = 0x12000u;
+    constexpr uint32_t kFleetDisRva   = 0x13000u;
+    constexpr uint32_t kFleetTfsRva   = 0x14000u;
+    constexpr uint32_t kAssertFlagRva = 0x20000u;
+    constexpr uint32_t kAssertCallRva = 0x15000u;
+    constexpr uint32_t kAutoReinfRva  = 0x16000u;
+    constexpr uint32_t kGetOrdersRva  = 0x17000u;
+    constexpr uint32_t kOverlapRva    = 0x18000u;
+    constexpr uint32_t kIsEmptyRva    = 0x19000u;
+    constexpr uint32_t kBogusRva      = 0x1A000u;
+
+    auto build_synth = [&](bool with_first_assert_call,
+                           bool with_second_assert,
+                           bool with_get_orders,
+                           bool with_dst_get_comp,
+                           bool with_extra_pre_call) -> std::vector<uint8_t> {
+        std::vector<uint8_t> buf(kFnRva + 0x400u, 0xCCu);
+        uint32_t cur = kFnRva;
+        auto emit_raw = [&](const uint8_t* bytes, size_t n) {
+            std::memcpy(buf.data() + cur, bytes, n);
+            cur += static_cast<uint32_t>(n);
+        };
+        auto emit_call = [&](uint32_t target_rva) {
+            const int32_t rel = static_cast<int32_t>(
+                static_cast<int64_t>(target_rva) - static_cast<int64_t>(cur + 5u));
+            uint8_t ins[5] = { 0xE8u, 0u, 0u, 0u, 0u };
+            std::memcpy(ins + 1, &rel, 4u);
+            emit_raw(ins, sizeof(ins));
+        };
+        auto emit_cmp_flag = [&](uint32_t flag_rva) {
+            const int32_t disp = static_cast<int32_t>(
+                static_cast<int64_t>(flag_rva) - static_cast<int64_t>(cur + 7u));
+            uint8_t ins[7] = { 0x80u, 0x3Du, 0u, 0u, 0u, 0u, 0x00u };
+            std::memcpy(ins + 2, &disp, 4u);
+            emit_raw(ins, sizeof(ins));
+        };
+
+        // Prologue
+        static constexpr uint8_t kPrologue[] = { 0x48u, 0x83u, 0xECu, 0x28u };
+        emit_raw(kPrologue, sizeof(kPrologue));
+
+        // Pre-assert calls: arr_init, get_comp, fleet_dis, fleet_tfs
+        emit_call(kArrInitRva);
+        emit_call(kGetCompRva);
+        emit_call(kFleetDisRva);
+        emit_call(kFleetTfsRva);
+
+        // 1st PDX_ASSERT block: cmp byte ptr [rip+flag], 0; call PdxAssert; int3; jmp +0
+        emit_cmp_flag(kAssertFlagRva);
+        if (with_first_assert_call) {
+            emit_call(kAssertCallRva);
+        }
+        static constexpr uint8_t kAssertTail[] = { 0xCCu, 0xE9u, 0x00u, 0x00u, 0x00u, 0x00u };
+        emit_raw(kAssertTail, sizeof(kAssertTail));
+
+        // cmp dword ptr [rbx + 0x374], 8; jne +0
+        static constexpr uint8_t kCmpTfType8[] = {
+            0x83u, 0xBBu, 0x74u, 0x03u, 0x00u, 0x00u, 0x08u,
+            0x75u, 0x00u
+        };
+        emit_raw(kCmpTfType8, sizeof(kCmpTfType8));
+
+        // 2nd PDX_ASSERT block guarded by cmp [rbx+0x374], 8 (exact vanilla FindReinfTf shape)
+        if (with_second_assert) {
+            emit_cmp_flag(kAssertFlagRva);
+            emit_call(kAssertCallRva);
+            emit_raw(kAssertTail, sizeof(kAssertTail));
+        }
+
+        // Optional unexpected non-assert call modeling a shifted post-assert sequence
+        if (with_extra_pre_call) {
+            emit_call(kBogusRva);
+        }
+
+        // Post-assert calls: auto_reinf, get_orders, get_comp (2nd), overlap, is_empty
+        emit_call(kAutoReinfRva);
+        if (with_get_orders) {
+            emit_call(kGetOrdersRva);
+        }
+        if (with_dst_get_comp) {
+            emit_call(kGetCompRva);
+        }
+        emit_call(kOverlapRva);
+        emit_call(kIsEmptyRva);
+
+        // Epilogue
+        static constexpr uint8_t kEpilogue[] = { 0x48u, 0x83u, 0xC4u, 0x28u, 0xC3u };
+        emit_raw(kEpilogue, sizeof(kEpilogue));
+        return buf;
+    };
+
+    auto check_exact = [&](const hoi4_accel::FindReinfTfHelperRvas& r) -> bool {
+        return r.arr_init_rva    == kArrInitRva &&
+               r.get_comp_rva    == kGetCompRva &&
+               r.fleet_dis_rva   == kFleetDisRva &&
+               r.fleet_tfs_rva   == kFleetTfsRva &&
+               r.assert_rva      == kAssertFlagRva &&
+               r.assert_call_rva == kAssertCallRva &&
+               r.auto_reinf_rva  == kAutoReinfRva &&
+               r.get_orders_rva  == kGetOrdersRva &&
+               r.overlap_rva     == kOverlapRva &&
+               r.is_empty_rva    == kIsEmptyRva;
+    };
+
+    // Case 1: Vanilla layout with 2nd PDX_ASSERT call after cmp [rbx+0x374], 8.
+    {
+        const auto buf = build_synth(true, true, true, true, false);
+        hoi4_accel::FindReinfTfHelperRvas r{};
+        if (!hoi4_accel::ExtractFindReinfTfHelpersOffline(
+                reinterpret_cast<uintptr_t>(buf.data()), kFnRva, r) ||
+            !check_exact(r)) {
+            printf("[FAIL] ExtractFindReinfTfHelpers failed vanilla 2-assert layout "
+                   "(auto=0x%X ord=0x%X ov=0x%X emp=0x%X asrt_fn=0x%X)\n",
+                   r.auto_reinf_rva, r.get_orders_rva, r.overlap_rva, r.is_empty_rva, r.assert_call_rva);
+            return false;
+        }
+    }
+
+    // Case 2: Future-resilient layout with 2nd PDX_ASSERT removed (1st PDX_ASSERT intact).
+    {
+        const auto buf = build_synth(true, false, true, true, false);
+        hoi4_accel::FindReinfTfHelperRvas r{};
+        if (!hoi4_accel::ExtractFindReinfTfHelpersOffline(
+                reinterpret_cast<uintptr_t>(buf.data()), kFnRva, r) ||
+            !check_exact(r)) {
+            printf("[FAIL] ExtractFindReinfTfHelpers failed 1-assert layout\n");
+            return false;
+        }
+    }
+
+    // Case 3: Missing 2nd get_comp call must fail closed.
+    {
+        const auto buf = build_synth(true, true, true, false, false);
+        hoi4_accel::FindReinfTfHelperRvas r{};
+        if (hoi4_accel::ExtractFindReinfTfHelpersOffline(
+                reinterpret_cast<uintptr_t>(buf.data()), kFnRva, r)) {
+            printf("[FAIL] ExtractFindReinfTfHelpers accepted missing 2nd get_comp call!\n");
+            return false;
+        }
+    }
+
+    // Case 4: Shifted post-assert call list (extra non-assert call) must fail closed.
+    {
+        const auto buf = build_synth(true, true, true, true, true);
+        hoi4_accel::FindReinfTfHelperRvas r{};
+        if (hoi4_accel::ExtractFindReinfTfHelpersOffline(
+                reinterpret_cast<uintptr_t>(buf.data()), kFnRva, r)) {
+            printf("[FAIL] ExtractFindReinfTfHelpers accepted shifted post-assert call sequence!\n");
+            return false;
+        }
+    }
+
+    // Case 5: Missing get_orders (2nd get_comp appears in get_orders slot) must fail closed.
+    {
+        const auto buf = build_synth(true, true, false, true, false);
+        hoi4_accel::FindReinfTfHelperRvas r{};
+        if (hoi4_accel::ExtractFindReinfTfHelpersOffline(
+                reinterpret_cast<uintptr_t>(buf.data()), kFnRva, r)) {
+            printf("[FAIL] ExtractFindReinfTfHelpers accepted missing get_orders call!\n");
+            return false;
+        }
+    }
+
+    // Case 6: Missing 1st PDX_ASSERT call (assert_call_rva==0 before cmp [rbx+0x374], 8) must fail closed.
+    {
+        const auto buf = build_synth(false, true, true, true, false);
+        hoi4_accel::FindReinfTfHelperRvas r{};
+        if (hoi4_accel::ExtractFindReinfTfHelpersOffline(
+                reinterpret_cast<uintptr_t>(buf.data()), kFnRva, r)) {
+            printf("[FAIL] ExtractFindReinfTfHelpers accepted missing 1st assert call!\n");
+            return false;
+        }
+    }
+
+    printf("[PASS] ExtractFindReinfTfHelpers synthetic x64 regression tests (2nd-PDX_ASSERT skip, 1-assert compat, missing/shifted 2nd get_comp fail-closed)\n");
+    return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -822,6 +1003,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Module E AI Role / Diplo / Reinforcement / Attrition / Naval Comp unit tests\n");
+    if (!RunFindReinfTfExtractorUnitTest()) return 1;
     if (!hoi4_accel::RunRenderAccelUnitTests()) {
         printf("[FAIL] Module F Render2dTree / EntityQuadTree / Decision Bucket / Overlay unit tests failed!\n");
         return 1;
@@ -3124,6 +3306,53 @@ int main(int argc, char** argv) {
         }
         printf("[PASS] Bug #1 AiRoleTemplateScore dynamic offsets verified on hoi4.exe (g_off_ai_tmpl_flag=0x%X, g_off_ai_dlc_flag=0x%X)\n",
                ai_tmpl_off, ai_dlc_off);
+
+        sig_engine::PeView pe_view{};
+        if (!pe_view.InitFromMappedImage(reinterpret_cast<uintptr_t>(img.data()), false)) {
+            printf("[FAIL] PeView::InitFromMappedImage failed during FindReinfTf offline check!\n");
+            return 8;
+        }
+        hoi4_accel::FindReinfTfHelperRvas frt{};
+        if (!hoi4_accel::ExtractFindReinfTfHelpersOffline(
+                reinterpret_cast<uintptr_t>(img.data()), cold.rva_find_reinf_tf, frt)) {
+            printf("[FAIL] ExtractFindReinfTfHelpersOffline failed on hoi4.exe (fn=0x%08X)!\n",
+                   cold.rva_find_reinf_tf);
+            return 8;
+        }
+        const uint32_t frt_helpers[8] = {
+            frt.arr_init_rva, frt.get_comp_rva, frt.fleet_dis_rva, frt.fleet_tfs_rva,
+            frt.auto_reinf_rva, frt.get_orders_rva, frt.overlap_rva, frt.is_empty_rva
+        };
+        bool frt_ok = pe_view.IsExecRva(frt.assert_call_rva) &&
+                      pe_view.IsDataRva(frt.assert_rva) &&
+                      (cold.rva_assert_enabled_flag == 0u || frt.assert_rva == cold.rva_assert_enabled_flag);
+        for (uint32_t i = 0u; frt_ok && i < 8u; ++i) {
+            if (!pe_view.IsExecRva(frt_helpers[i]) || frt_helpers[i] == frt.assert_call_rva) {
+                frt_ok = false;
+                break;
+            }
+            for (uint32_t j = i + 1u; j < 8u; ++j) {
+                if (frt_helpers[i] == frt_helpers[j]) {
+                    frt_ok = false;
+                    break;
+                }
+            }
+        }
+        if (!frt_ok) {
+            printf("[FAIL] FindReinfTf extracted helper validation failed on hoi4.exe "
+                   "(arr=0x%08X comp=0x%08X dis=0x%08X tfs=0x%08X asrt_flg=0x%08X asrt_fn=0x%08X "
+                   "auto=0x%08X ord=0x%08X ov=0x%08X emp=0x%08X)\n",
+                   frt.arr_init_rva, frt.get_comp_rva, frt.fleet_dis_rva, frt.fleet_tfs_rva,
+                   frt.assert_rva, frt.assert_call_rva,
+                   frt.auto_reinf_rva, frt.get_orders_rva, frt.overlap_rva, frt.is_empty_rva);
+            return 8;
+        }
+        printf("[PASS] FindReinfTf helpers verified on hoi4.exe "
+               "(arr=0x%08X comp=0x%08X dis=0x%08X tfs=0x%08X assert_flag=0x%08X assert_fn=0x%08X "
+               "auto_reinf=0x%08X orders=0x%08X overlap=0x%08X empty=0x%08X)\n",
+               frt.arr_init_rva, frt.get_comp_rva, frt.fleet_dis_rva, frt.fleet_tfs_rva,
+               frt.assert_rva, frt.assert_call_rva,
+               frt.auto_reinf_rva, frt.get_orders_rva, frt.overlap_rva, frt.is_empty_rva);
 
         uint32_t deinit_rva = 0u, exit_iat_rva = 0u;
         if (!hoi4_save::VerifySaveQuitBarrierTargetsOffline(
