@@ -40,26 +40,74 @@ struct alignas(64) RenderStatShard {
 static_assert(sizeof(RenderStatShard) == 64u, "RenderStatShard must fit one 64B cache line");
 
 alignas(64) RenderStatShard g_stat_shards[kStatShards]{};
-std::atomic<uint32_t>       g_next_stat_shard{0u};
+alignas(64) RenderStatShard g_stat_overflow_shard{};
+std::atomic<uint64_t>       g_stat_shard_mask{0ULL};
 std::atomic<uint32_t>       g_hooks_installed{0u};
 std::atomic<uint32_t>       g_hooks_failed{0u};
 alignas(64) std::atomic<uint32_t> g_session_epoch{1u};
 alignas(64) std::atomic<uint64_t> g_bdr_arg3_skip_cnt{0u};
 alignas(64) std::atomic<uint64_t> g_bdr_hl_fast_cnt{0u};
+static_assert(std::atomic<uint64_t>::is_always_lock_free && sizeof(std::atomic<uint64_t>) == 8u,
+              "atomic<uint64_t> must be 8B lock-free");
 
-thread_local uint32_t t_stat_shard_id = 0xFFFFFFFFu;
+struct TlsRenderShardHandle {
+    RenderStatShard* shard       = nullptr;
+    int32_t          slot_idx    = -1;
+    bool             is_overflow = false;
 
-__forceinline RenderStatShard& LocalStats() noexcept {
-    uint32_t id = t_stat_shard_id;
-    if (id == 0xFFFFFFFFu) {
-        id = g_next_stat_shard.fetch_add(1u, std::memory_order_relaxed) & (kStatShards - 1u);
-        t_stat_shard_id = id;
+    ~TlsRenderShardHandle() noexcept {
+        if (slot_idx >= 0) {
+            const uint64_t bit = 1ULL << static_cast<uint32_t>(slot_idx);
+            g_stat_shard_mask.fetch_and(~bit, std::memory_order_release);
+            slot_idx = -1;
+            shard    = nullptr;
+        }
     }
-    return g_stat_shards[id];
+};
+thread_local TlsRenderShardHandle t_stat_shard_handle{};
+
+__declspec(noinline) TlsRenderShardHandle& InitLocalStatsSlow() noexcept {
+    uint64_t cur = g_stat_shard_mask.load(std::memory_order_acquire);
+    while (~cur != 0ULL) {
+        unsigned long bit_idx = 0u;
+        _BitScanForward64(&bit_idx, ~cur);
+        const uint64_t desired = cur | (1ULL << bit_idx);
+        if (g_stat_shard_mask.compare_exchange_weak(
+                cur, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            const uint32_t id = static_cast<uint32_t>(bit_idx);
+            t_stat_shard_handle.shard       = &g_stat_shards[id];
+            t_stat_shard_handle.slot_idx    = static_cast<int32_t>(id);
+            t_stat_shard_handle.is_overflow = false;
+            return t_stat_shard_handle;
+        }
+    }
+    t_stat_shard_handle.shard       = &g_stat_overflow_shard;
+    t_stat_shard_handle.slot_idx    = -1;
+    t_stat_shard_handle.is_overflow = true;
+    return t_stat_shard_handle;
 }
 
-__forceinline void AddStat(std::atomic<uint64_t>& counter, uint64_t delta) noexcept {
-    counter.fetch_add(delta, std::memory_order_relaxed);
+__forceinline const TlsRenderShardHandle& LocalStatsHandle() noexcept {
+    if (t_stat_shard_handle.shard == nullptr) {
+        return InitLocalStatsSlow();
+    }
+    return t_stat_shard_handle;
+}
+
+__forceinline void AddStat(const TlsRenderShardHandle& h,
+                           std::atomic<uint64_t> RenderStatShard::* field,
+                           uint64_t delta) noexcept {
+    std::atomic<uint64_t>& counter = h.shard->*field;
+    if (h.is_overflow) {
+        counter.fetch_add(delta, std::memory_order_relaxed);
+    } else {
+        counter.store(counter.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+    }
+}
+
+__forceinline void AddStatField(std::atomic<uint64_t> RenderStatShard::* field,
+                                uint64_t delta) noexcept {
+    AddStat(LocalStatsHandle(), field, delta);
 }
 
 __forceinline bool InstallOneInlineHook(uintptr_t base,
@@ -143,10 +191,10 @@ void __fastcall DetourRender2dTree(void* gfx,
         g_fn_ptr_arr_push_back,
         leaf_skips);
 
-    RenderStatShard& st = LocalStats();
-    AddStat(st.render2d_calls, 1u);
+    const TlsRenderShardHandle& st = LocalStatsHandle();
+    AddStat(st, &RenderStatShard::render2d_calls, 1u);
     if (leaf_skips != 0u) {
-        AddStat(st.render2d_leaf_skips, leaf_skips);
+        AddStat(st, &RenderStatShard::render2d_leaf_skips, leaf_skips);
     }
 }
 
@@ -597,7 +645,7 @@ void __fastcall DetourDecisionCatAlertUpdate(uint8_t* cat_ui, uint8_t* icon_widg
     int32_t idx = t_dec_cat_index.FindHead(want_cat);
     const DecisionCatBucketIndex::Node* const nodes = t_dec_cat_index.Nodes();
 
-    AddStat(LocalStats().dec_cat_bucket_hits, 1u);
+    AddStatField(&RenderStatShard::dec_cat_bucket_hits, 1u);
 
     while (idx >= 0) {
         uint8_t* const dec = nodes[idx].dec;
@@ -781,7 +829,7 @@ const char* __fastcall DetourLocFindByHash(const uint8_t* self, uint64_t hash64)
         handled,
         64u);
     if (handled) {
-        AddStat(LocalStats().loc_hash_hits, 1u);
+        AddStatField(&RenderStatShard::loc_hash_hits, 1u);
     }
     return res;
 }
@@ -916,7 +964,7 @@ int32_t __fastcall DetourGatherOverlayGuiObjs(const uint8_t* self, void** out_bu
     if (!out_buf) {
         return g_orig_gather_overlay_gui(self, out_buf);
     }
-    AddStat(LocalStats().overlay_gather_hits, 1u);
+    AddStatField(&RenderStatShard::overlay_gather_hits, 1u);
     return GatherOverlayGuiObjsFast(self, out_buf);
 }
 
@@ -1909,7 +1957,7 @@ thread_local uint32_t                                       t_att_hit_batch = 0u
 
 __forceinline void RecordAttHit() noexcept {
     if ((++t_att_hit_batch & 63u) == 0u) {
-        AddStat(LocalStats().att_node_hit, 64u);
+        AddStatField(&RenderStatShard::att_node_hit, 64u);
     }
 }
 
@@ -2177,6 +2225,8 @@ struct HoistedFrustumSse2 {
     }
 };
 
+thread_local uint32_t t_qt_calls_batch = 0u;
+
 void __fastcall DetourEntityQuadTreeUpdate(int32_t node_idx,
                                            int32_t depth,
                                            const uint8_t* tree,
@@ -2185,7 +2235,10 @@ void __fastcall DetourEntityQuadTreeUpdate(int32_t node_idx,
                                            double dt,
                                            const uint8_t* cam,
                                            int32_t render_mask) noexcept {
-    AddStat(LocalStats().quadtree_calls, 1u);
+    if ((t_qt_calls_batch & 255u) == 0u) {
+        AddStatField(&RenderStatShard::quadtree_calls, (t_qt_calls_batch == 0u) ? 1u : 256u);
+    }
+    ++t_qt_calls_batch;
 
     if (!tree || node_idx < 0 || depth < 0) {
         g_orig_entity_quadtree_upd(node_idx, depth, tree, visible, sys, dt, cam, render_mask);
@@ -2214,7 +2267,7 @@ void __fastcall DetourEntityQuadTreeUpdate(int32_t node_idx,
     static thread_local uint32_t tl_qt_skip = 0u;
     if (static_cast<uint32_t>(depth) + 1u >= max_depth) {
         if ((++tl_qt_skip & 255u) == 0u) {
-            AddStat(LocalStats().quadtree_empty_skip, 256u);
+            AddStatField(&RenderStatShard::quadtree_empty_skip, 256u);
         }
         return;
     }
@@ -2242,7 +2295,7 @@ void __fastcall DetourEntityQuadTreeUpdate(int32_t node_idx,
         const uint32_t next_depth = static_cast<uint32_t>(cur.depth) + 1u;
         if (next_depth >= max_depth) {
             if ((++tl_qt_skip & 255u) == 0u) {
-                AddStat(LocalStats().quadtree_empty_skip, 256u);
+                AddStatField(&RenderStatShard::quadtree_empty_skip, 256u);
             }
             continue;
         }
@@ -2261,7 +2314,7 @@ void __fastcall DetourEntityQuadTreeUpdate(int32_t node_idx,
             if (child_is_leaf &&
                 *reinterpret_cast<const int32_t*>(nodes_base + static_cast<int64_t>(c) * 0x30 + 0x24) <= 0) {
                 if ((++tl_qt_skip & 255u) == 0u) {
-                    AddStat(LocalStats().quadtree_empty_skip, 256u);
+                    AddStatField(&RenderStatShard::quadtree_empty_skip, 256u);
                 }
                 continue;
             }
@@ -2359,11 +2412,14 @@ bool TestEntityQuadTreeEmptyBypass() noexcept {
     *reinterpret_cast<uint32_t*>(tree + 0x00) = 2u;
     *reinterpret_cast<uint8_t**>(tree + 0x10) = nodes;
 
+    const uint32_t saved_qt_batch = t_qt_calls_batch;
+    t_qt_calls_batch = 0u;
     RenderAccelStats st_before{};
     GetRenderAccelStats(st_before);
     DetourEntityQuadTreeUpdate(0, 0, tree, 1u, nullptr, 0.016, nullptr, 0);
     RenderAccelStats st_after{};
     GetRenderAccelStats(st_after);
+    t_qt_calls_batch = saved_qt_batch;
     if (s_orig_calls != 1u || s_seen_nodes[0] != 3 || st_after.quadtree_calls <= st_before.quadtree_calls) {
         g_orig_entity_quadtree_upd = saved;
         return false;
@@ -2616,8 +2672,26 @@ bool EmitBorderP3Stub(uint8_t* stub_p3,
     static constexpr uint8_t kExpP3[5] = { 0x48, 0x63, 0x44, 0x24, 0x38 };
     size_t pos = 0u;
 
-    // Only uses rax (dead at p3_site, overwritten immediately by kExpP3 `movsxd rax, [rsp+0x38]`).
-    // Never modifies rsp before calling wrapper_addr (EmitLtcgSafeLeafWrapper preserves rcx..r11, xmm0..5 with exact UNWIND_INFO).
+    // Inline fast-skip before touching BdrP3Mailbox (lock bts) or entering EmitLtcgSafeLeafWrapper.
+    // Only uses rax (dead at p3_site, overwritten immediately by kExpP3 `movsxd rax, [rsp+0x38]`)
+    // and EFLAGS; never modifies rsp before calling wrapper_addr.
+    // When enable == 0 || p3_cnt <= 0 || count <= 0 || count > 32:
+    //   - if g_bdr_hl_owner_active == 0 (steady state), skip straight to kExpP3 (zero locks/calls);
+    //   - if g_bdr_hl_owner_active != 0 (active -> disabled transition), enter wrapper once to clear mask (E-BUG-02).
+    stub_p3[pos++] = 0x80u; stub_p3[pos++] = 0x7Cu; stub_p3[pos++] = 0x24u;
+    stub_p3[pos++] = 0x30u; stub_p3[pos++] = 0x00u; // cmp byte ptr [rsp+0x30], 0 (enable)
+    stub_p3[pos++] = 0x74u; const size_t fix_je_en = pos++; // je lbl_fast_skip
+
+    stub_p3[pos++] = 0x83u; stub_p3[pos++] = 0x7Cu; stub_p3[pos++] = 0x24u;
+    stub_p3[pos++] = 0x38u; stub_p3[pos++] = 0x00u; // cmp dword ptr [rsp+0x38], 0 (p3_cnt)
+    stub_p3[pos++] = 0x7Eu; const size_t fix_jle_p3 = pos++; // jle lbl_fast_skip
+
+    stub_p3[pos++] = 0x8Bu; stub_p3[pos++] = 0x45u; stub_p3[pos++] = 0xA0u; // mov eax, [rbp-0x60] (count)
+    stub_p3[pos++] = 0x83u; stub_p3[pos++] = 0xE8u; stub_p3[pos++] = 0x01u; // sub eax, 1
+    stub_p3[pos++] = 0x83u; stub_p3[pos++] = 0xF8u; stub_p3[pos++] = 0x20u; // cmp eax, 32
+    stub_p3[pos++] = 0x73u; const size_t fix_jae_cnt = pos++;               // jae lbl_fast_skip (count<=0 || count>32)
+
+    const size_t lbl_slow_call = pos;
     const uintptr_t mbox_addr = reinterpret_cast<uintptr_t>(&g_bdr_p3_mbox);
     stub_p3[pos++] = 0x48u; stub_p3[pos++] = 0xB8u;
     std::memcpy(stub_p3 + pos, &mbox_addr, 8u); pos += 8u;
@@ -2641,6 +2715,29 @@ bool EmitBorderP3Stub(uint8_t* stub_p3,
     std::memcpy(stub_p3 + pos, kMboxFill, sizeof(kMboxFill)); pos += sizeof(kMboxFill);
     std::memcpy(stub_p3 + pos, &wrapper_addr, 8u); pos += 8u;
     stub_p3[pos++] = 0xFFu; stub_p3[pos++] = 0xD0u; // call rax (wrapper saves/restores all volatiles + XMM0..5)
+    stub_p3[pos++] = 0xEBu; const size_t fix_jmp_done = pos++; // jmp lbl_done
+
+    const size_t lbl_fast_skip = pos;
+    const uintptr_t active_addr = reinterpret_cast<uintptr_t>(&g_bdr_hl_owner_active);
+    stub_p3[pos++] = 0x48u; stub_p3[pos++] = 0xB8u;
+    std::memcpy(stub_p3 + pos, &active_addr, 8u); pos += 8u;
+    stub_p3[pos++] = 0x83u; stub_p3[pos++] = 0x38u; stub_p3[pos++] = 0x00u; // cmp dword ptr [rax], 0
+    stub_p3[pos++] = 0x75u; const size_t fix_jne_slow = pos++;              // jne lbl_slow_call
+
+    const size_t lbl_done = pos;
+    auto patch_rel8 = [&](size_t disp_pos, size_t target_pos) noexcept -> bool {
+        const int64_t rel = static_cast<int64_t>(target_pos) - static_cast<int64_t>(disp_pos + 1u);
+        if (rel < -128 || rel > 127) return false;
+        stub_p3[disp_pos] = static_cast<uint8_t>(static_cast<int8_t>(rel));
+        return true;
+    };
+    if (!patch_rel8(fix_je_en, lbl_fast_skip) ||
+        !patch_rel8(fix_jle_p3, lbl_fast_skip) ||
+        !patch_rel8(fix_jae_cnt, lbl_fast_skip) ||
+        !patch_rel8(fix_jmp_done, lbl_done) ||
+        !patch_rel8(fix_jne_slow, lbl_slow_call)) {
+        return false;
+    }
 
     std::memcpy(stub_p3 + pos, kExpP3, sizeof(kExpP3)); pos += sizeof(kExpP3);
     if (!EmitRel32JmpChecked(stub_p3, pos, sb, p3_site + 5u)) {
@@ -2772,7 +2869,7 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
                 const uintptr_t ctr_addr = reinterpret_cast<uintptr_t>(&g_bdr_arg3_skip_cnt);
                 stub[pos++] = 0x48u; stub[pos++] = 0xB9u;
                 std::memcpy(stub + pos, &ctr_addr, 8u); pos += 8u;
-                stub[pos++] = 0xF0u; stub[pos++] = 0x48u; stub[pos++] = 0xFFu; stub[pos++] = 0x01u; // lock inc qword ptr [rcx]
+                stub[pos++] = 0x48u; stub[pos++] = 0xFFu; stub[pos++] = 0x01u; // inc qword ptr [rcx] (render-thread telemetry)
                 bool ok_emit = EmitRel32JmpChecked(stub, pos, sb, skip);
                 pos += 5u;
 
@@ -2839,11 +2936,11 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
         bool ok_p3 = false;
         if (p3_wrapper != 0u) {
             bool is_near_p3 = false;
-            auto* stub_p3 = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(p3_site, 96u, &is_near_p3));
+            auto* stub_p3 = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(p3_site, 128u, &is_near_p3));
             if (stub_p3 && is_near_p3) {
                 const uintptr_t sb = reinterpret_cast<uintptr_t>(stub_p3);
                 size_t stub_len = 0u;
-                if (EmitBorderP3Stub(stub_p3, sb, p3_site, p3_wrapper, stub_len) && stub_len <= 96u &&
+                if (EmitBorderP3Stub(stub_p3, sb, p3_site, p3_wrapper, stub_len) && stub_len <= 128u &&
                     eng::patch::InstallRawNear5Jump("HOI4_BorderBuildHlMask", p3_site, kExpP3, 5u, stub_p3)) {
                     ok_p3 = true;
                     ++hooks_installed;
@@ -2919,7 +3016,7 @@ bool TestBorderHighlightMaskO1() noexcept {
     if (g_bdr_hl_owner_active.load(std::memory_order_acquire) != 0u) return false;
 
     // E-BUG-01: verify emitted stub_p3 and inline leaf stub_hl decode instruction-exact
-    uint8_t p3_buf[96]{};
+    uint8_t p3_buf[128]{};
     uint8_t hl_buf[144]{};
     size_t p3_len = 0u, hl_len = 0u;
     const uintptr_t fake_base = reinterpret_cast<uintptr_t>(p3_buf);
@@ -3108,16 +3205,20 @@ void GetRenderAccelStats(RenderAccelStats& out) noexcept {
     out = RenderAccelStats{};
     out.hooks_installed = g_hooks_installed.load(std::memory_order_relaxed);
     out.hooks_failed    = g_hooks_failed.load(std::memory_order_relaxed);
+    auto accum_shard = [&](const RenderStatShard& s) noexcept {
+        out.render2d_calls      += s.render2d_calls.load(std::memory_order_relaxed);
+        out.render2d_leaf_skips += s.render2d_leaf_skips.load(std::memory_order_relaxed);
+        out.dec_cat_bucket_hits += s.dec_cat_bucket_hits.load(std::memory_order_relaxed);
+        out.overlay_gather_hits += s.overlay_gather_hits.load(std::memory_order_relaxed);
+        out.loc_hash_hits       += s.loc_hash_hits.load(std::memory_order_relaxed);
+        out.quadtree_calls      += s.quadtree_calls.load(std::memory_order_relaxed);
+        out.quadtree_empty_skip += s.quadtree_empty_skip.load(std::memory_order_relaxed);
+        out.att_node_hit        += s.att_node_hit.load(std::memory_order_relaxed);
+    };
     for (uint32_t i = 0u; i < kStatShards; ++i) {
-        out.render2d_calls      += g_stat_shards[i].render2d_calls.load(std::memory_order_relaxed);
-        out.render2d_leaf_skips += g_stat_shards[i].render2d_leaf_skips.load(std::memory_order_relaxed);
-        out.dec_cat_bucket_hits += g_stat_shards[i].dec_cat_bucket_hits.load(std::memory_order_relaxed);
-        out.overlay_gather_hits += g_stat_shards[i].overlay_gather_hits.load(std::memory_order_relaxed);
-        out.loc_hash_hits       += g_stat_shards[i].loc_hash_hits.load(std::memory_order_relaxed);
-        out.quadtree_calls      += g_stat_shards[i].quadtree_calls.load(std::memory_order_relaxed);
-        out.quadtree_empty_skip += g_stat_shards[i].quadtree_empty_skip.load(std::memory_order_relaxed);
-        out.att_node_hit        += g_stat_shards[i].att_node_hit.load(std::memory_order_relaxed);
+        accum_shard(g_stat_shards[i]);
     }
+    accum_shard(g_stat_overflow_shard);
     out.bdr_arg3_skip = g_bdr_arg3_skip_cnt.load(std::memory_order_relaxed);
     out.bdr_hl_fast   = g_bdr_hl_fast_cnt.load(std::memory_order_relaxed);
 }

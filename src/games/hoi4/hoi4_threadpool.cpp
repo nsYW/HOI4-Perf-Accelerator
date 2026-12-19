@@ -553,14 +553,89 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 
 __declspec(noinline)
 void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept {
+    if (!state_ptr) return;
+    if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) {
+        IncTlsBatched<&g_wait_fast_hits>();
+        return;
+    }
+
     const bool use_waitpkg = g_has_waitpkg;
     if (use_waitpkg) {
         IncTlsBatched<&g_waitpkg_spins>();
     }
-    const uint64_t tpu = (g_tsc_per_us >= 500ULL && g_tsc_per_us <= 20000ULL) ? g_tsc_per_us : 3500ULL;
-    eng::waitpkg::WaitByteRangeV2(
-        state_ptr, 2u, 1u, tpu, active, use_waitpkg,
-        &g_wait_fast_hits.val, &g_wait_spin_hits.val, &g_wait_yield_loops.val);
+    const uint64_t tpu      = (g_tsc_per_us >= 500ULL && g_tsc_per_us <= 20000ULL) ? g_tsc_per_us : 3500ULL;
+    const uint64_t t0       = __rdtsc();
+    const uint64_t p1_end   = t0 + (active ? (120ULL * tpu) : (32ULL * tpu));
+    const uint64_t p2_end   = t0 + (active ? (400ULL * tpu) : (96ULL * tpu));
+    const uint64_t chunk25  = 25ULL * tpu;
+    const uint64_t chunk100 = 100ULL * tpu;
+
+    // Phase 1: short spin / UMWAIT C0.1 without OS yield
+    if (eng::waitpkg::SpinHoldWithWaitpkg(
+            state_ptr, p1_end, chunk25, use_waitpkg, 1u,
+            [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
+        IncTlsBatched<&g_wait_spin_hits>();
+        return;
+    }
+
+    // Phase 2: SwitchToThread + brief pause / UMWAIT C0.1 up to p2_end
+    uint64_t local_yields = 0ULL;
+    while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
+        ++local_yields;
+        SwitchToThread();
+        if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) break;
+        const uint64_t now = __rdtsc();
+        if (static_cast<int64_t>(now - p2_end) >= 0) break;
+        if (use_waitpkg) {
+            _umonitor(const_cast<uint8_t*>(state_ptr));
+            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) break;
+            const uint64_t next_chunk = now + chunk25;
+            const uint64_t dl = (static_cast<int64_t>(next_chunk - p2_end) >= 0) ? p2_end : next_chunk;
+            (void)_umwait(1u, dl);
+        } else {
+            for (int i = 0; i < 16; ++i) {
+                _mm_pause();
+                if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) break;
+            }
+        }
+    }
+
+    // Phase 3: zero-Sleep(1) yield escalation (UMWAIT C0.2 if supported, else SwitchToThread -> Sleep(0)).
+    // Never invokes Sleep(1), which causes 1..15.6 ms OS timer stalls on 2C/2T / WAITPKG=0 systems.
+    uint32_t rounds = 0u;
+    while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
+        if (use_waitpkg) {
+            _umonitor(const_cast<uint8_t*>(state_ptr));
+            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) break;
+            (void)_umwait(0u, __rdtsc() + chunk100);
+            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) break;
+            if ((++rounds & 3u) == 0u) {
+                ++local_yields;
+                if ((rounds & 15u) == 0u) {
+                    Sleep(0);
+                } else {
+                    SwitchToThread();
+                }
+            }
+        } else {
+            ++rounds;
+            ++local_yields;
+            if (rounds <= 16u || (rounds & 3u) == 0u) {
+                SwitchToThread();
+            } else {
+                Sleep(0);
+            }
+            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) break;
+            _mm_pause();
+            _mm_pause();
+            _mm_pause();
+            _mm_pause();
+        }
+    }
+
+    if (local_yields != 0ULL) {
+        g_wait_yield_loops.fetch_add(local_yields, std::memory_order_relaxed);
+    }
 }
 
 void __fastcall DetourTaskWait(const void* task) {

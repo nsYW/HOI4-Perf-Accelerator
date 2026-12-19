@@ -3212,10 +3212,10 @@ size_t EmitOrgRegainScopeSkipStubBytes(
             0x48, 0xBA
         };
         if (!emit(kShardHead, sizeof(kShardHead))) return 0u;
-        if (pos + 13u > cap) return 0u;
+        if (pos + 12u > cap) return 0u;
         std::memcpy(out + pos, &shards_addr, 8u);
         pos += 8u;
-        static constexpr uint8_t kShardInc[] = { 0xF0, 0x48, 0xFF, 0x04, 0x02 };
+        static constexpr uint8_t kShardInc[] = { 0x48, 0xFF, 0x04, 0x02 };
         if (!emit(kShardInc, sizeof(kShardInc))) return 0u;
     }
     if (!emit_jmp32(skip_dst)) return 0u;
@@ -3285,15 +3285,15 @@ bool InstallFrontlineDbgSkipStub(
     const uintptr_t ctr_addr = reinterpret_cast<uintptr_t>(&g_e2_frt_dbg_skip);
     stub[0] = 0x48u; stub[1] = 0xB8u;
     std::memcpy(stub + 2u, &ctr_addr, 8u);
-    stub[10] = 0xF0u; stub[11] = 0x48u; stub[12] = 0xFFu; stub[13] = 0x00u;
-    const int64_t rel = static_cast<int64_t>(dst) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub) + 19u);
+    stub[10] = 0x48u; stub[11] = 0xFFu; stub[12] = 0x00u;
+    const int64_t rel = static_cast<int64_t>(dst) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub) + 18u);
     if (rel < -0x7FFF0000LL || rel > 0x7FFF0000LL) {
         eng::patch::SealNearPool();
         return false;
     }
-    stub[14] = 0xE9u;
+    stub[13] = 0xE9u;
     const int32_t r32 = static_cast<int32_t>(rel);
-    std::memcpy(stub + 15u, &r32, 4u);
+    std::memcpy(stub + 14u, &r32, 4u);
 
     const bool ok = eng::patch::InstallRawNear5Jump("HOI4_FrontlineDbgSkip", site, exp7, sizeof(exp7), stub);
     if (!ok) eng::patch::SealNearPool();

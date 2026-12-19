@@ -232,9 +232,7 @@ bool                  g_dyn_mod_fast_ready = false;
 alignas(64) uint8_t               g_mod_flags[kMaxCachedModIds]{};
 alignas(64) uint32_t              g_mod_scope_mask[kMaxCachedModIds]{};
 alignas(64) std::atomic_flag      g_mod_flags_reset_lock = ATOMIC_FLAG_INIT;
-alignas(64) std::atomic<uint32_t> g_mod_flags_seq{0u}; // odd = clearing, even = stable
 std::atomic<const uint8_t*>       g_cached_db_ptr{nullptr};
-std::atomic<uint32_t>             g_cached_dlc_mask{0xFFFFFFFFu};
 
 constexpr uint32_t kShadowLockStripes = 64u;
 constexpr uint32_t kShadowLockMask    = kShadowLockStripes - 1u;
@@ -303,54 +301,57 @@ __forceinline void UnlockShadowStripe(uint32_t stripe) noexcept {
     g_shadow_write_locks[stripe].flag.clear(std::memory_order_release);
 }
 
-// Packed bit layout of g_mod_flags[id]:
-//   0x80: populated valid bit
-//   0x01: DLC allowed (req_dlc == 0 || (cur_dlc & req_dlc) != 0)
+// Packed bit layout of g_mod_flags[id] (DB-invariant; independent of cur_dlc):
+//   0x80: populated valid bit for g_cached_db_ptr
+//   0x10: has_req_dlc (def[0x68] != 0u; requires live (*g_dlc_mask_fn_slot)() check on slow path)
+//   0x01: unconditionally allowed (def[0x68] == 0u; ~95%+ of modifiers)
 //   0x02: clamp [0, 100000] (raw_x60 bit 4)
 //   0x04: raw_x60 bit 1 (CopyScaled combined-scale bit)
 //   0x08: raw_x60 bit 2 (CopyScaled non-neg-scale bit)
 __declspec(noinline) bool PopulateModDefEntrySlow(
     const uint8_t* db,
     uint32_t id,
-    uint32_t cur_dlc,
     uint8_t& out_fl,
-    uint32_t& out_scope_mask) noexcept {
+    uint32_t& out_scope_mask,
+    uint32_t* out_req_dlc = nullptr) noexcept {
     if (!db) {
         return false;
     }
-    const uint8_t* const def = db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL;
+    const uint8_t* const def  = db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL;
     const uint32_t raw_x60    = *reinterpret_cast<const uint32_t*>(def + 0x60);
     const uint32_t scope_mask = *reinterpret_cast<const uint32_t*>(def + 0x64);
     const uint32_t req_dlc    = *reinterpret_cast<const uint32_t*>(def + 0x68);
-    const bool allowed = (req_dlc == 0u) || ((cur_dlc & req_dlc) != 0u);
     const uint8_t fl = static_cast<uint8_t>(
         0x80u |
-        (allowed ? 0x01u : 0x00u) |
+        (req_dlc != 0u ? 0x10u : 0x01u) |
         (((raw_x60 >> 4u) & 1u) != 0u ? 0x02u : 0x00u) |
         ((raw_x60 & 2u) != 0u ? 0x04u : 0x00u) |
         ((raw_x60 & 4u) != 0u ? 0x08u : 0x00u));
 
     if (id < kMaxCachedModIds) {
-        LockAtomicFlagTtas(g_mod_flags_reset_lock);
-        if (g_cached_db_ptr.load(std::memory_order_relaxed) != db ||
-            g_cached_dlc_mask.load(std::memory_order_relaxed) != cur_dlc) {
-            const uint32_t sq = g_mod_flags_seq.load(std::memory_order_relaxed);
-            g_mod_flags_seq.store(sq + 1u, std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_acq_rel);
-            for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
-                std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
+        const bool need_reset = (g_cached_db_ptr.load(std::memory_order_acquire) != db);
+        const bool need_store = need_reset ||
+            ((std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire) & 0x80u) == 0u);
+        if (need_store) {
+            LockAtomicFlagTtas(g_mod_flags_reset_lock);
+            if (g_cached_db_ptr.load(std::memory_order_relaxed) != db) {
+                g_cached_db_ptr.store(nullptr, std::memory_order_release);
+                for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
+                    std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
+                }
+                g_cached_db_ptr.store(db, std::memory_order_release);
             }
-            g_cached_dlc_mask.store(cur_dlc, std::memory_order_relaxed);
-            g_cached_db_ptr.store(db, std::memory_order_relaxed);
-            g_mod_flags_seq.store(sq + 2u, std::memory_order_release);
+            std::atomic_ref<uint32_t>(g_mod_scope_mask[id]).store(scope_mask, std::memory_order_relaxed);
+            std::atomic_ref<uint8_t>(g_mod_flags[id]).store(fl, std::memory_order_release);
+            g_mod_flags_reset_lock.clear(std::memory_order_release);
         }
-        std::atomic_ref<uint32_t>(g_mod_scope_mask[id]).store(scope_mask, std::memory_order_relaxed);
-        std::atomic_ref<uint8_t>(g_mod_flags[id]).store(fl, std::memory_order_release);
-        g_mod_flags_reset_lock.clear(std::memory_order_release);
     }
 
     out_fl         = fl;
     out_scope_mask = scope_mask;
+    if (out_req_dlc) {
+        *out_req_dlc = req_dlc;
+    }
     return true;
 }
 
@@ -360,18 +361,21 @@ __declspec(noinline) bool PopulateAndApplyModFlagSlow(
     if (!db) {
         return false;
     }
-    const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-    const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
 
     uint8_t fl = 0u;
     uint32_t scope_mask = 0u;
-    if (!PopulateModDefEntrySlow(db, id, cur_dlc, fl, scope_mask)) {
+    uint32_t req_dlc = 0u;
+    if (!PopulateModDefEntrySlow(db, id, fl, scope_mask, &req_dlc)) {
         return false;
     }
 
-    if ((fl & 0x01u) == 0u) {
-        *out_val = 0LL;
-        return true;
+    if (req_dlc != 0u) {
+        const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
+        const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
+        if ((cur_dlc & req_dlc) == 0u) {
+            *out_val = 0LL;
+            return true;
+        }
     }
     if ((fl & 0x02u) != 0u) {
         if (raw_val < 0LL) raw_val = 0LL;
@@ -382,24 +386,11 @@ __declspec(noinline) bool PopulateAndApplyModFlagSlow(
 }
 
 __forceinline bool ApplyModFlagsExact(uint32_t id, int64_t raw_val, int64_t* out_val) noexcept {
-    const uint8_t* const db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
-    if (!db) {
-        return false;
-    }
-    const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-    const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
-    if (id < kMaxCachedModIds) {
-        const uint32_t sq1 = g_mod_flags_seq.load(std::memory_order_acquire);
-        if ((sq1 & 1u) == 0u &&
-            g_cached_db_ptr.load(std::memory_order_relaxed) == db &&
-            g_cached_dlc_mask.load(std::memory_order_relaxed) == cur_dlc) {
+    if (id < kMaxCachedModIds && g_mod_def_db_slot) {
+        const uint8_t* const db = *g_mod_def_db_slot;
+        if (db && db == g_cached_db_ptr.load(std::memory_order_acquire)) {
             const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if ((fl & 0x80u) != 0u && g_mod_flags_seq.load(std::memory_order_relaxed) == sq1) {
-                if ((fl & 0x01u) == 0u) {
-                    *out_val = 0LL;
-                    return true;
-                }
+            if ((fl & 0x91u) == 0x81u) {
                 if ((fl & 0x02u) != 0u) {
                     if (raw_val < 0LL) raw_val = 0LL;
                     else if (raw_val > 100000LL) raw_val = 100000LL;
@@ -412,53 +403,46 @@ __forceinline bool ApplyModFlagsExact(uint32_t id, int64_t raw_val, int64_t* out
     return PopulateAndApplyModFlagSlow(id, raw_val, out_val);
 }
 
-__forceinline uint32_t LookupModScopeMaskFast(const uint8_t* db, uint32_t id) noexcept {
-    if (id < kMaxCachedModIds) {
-        const uint32_t sq1 = g_mod_flags_seq.load(std::memory_order_acquire);
-        if ((sq1 & 1u) == 0u && g_cached_db_ptr.load(std::memory_order_relaxed) == db) {
-            const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
-            if ((fl & 0x80u) != 0u) {
-                const uint32_t sm = std::atomic_ref<uint32_t>(g_mod_scope_mask[id]).load(std::memory_order_relaxed);
-                std::atomic_thread_fence(std::memory_order_acquire);
-                if (g_mod_flags_seq.load(std::memory_order_relaxed) == sq1) {
-                    return sm;
-                }
-            }
-        }
-        const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-        const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
-        uint8_t fl_out = 0u;
-        uint32_t sm_out = 0u;
-        if (PopulateModDefEntrySlow(db, id, cur_dlc, fl_out, sm_out)) {
-            return sm_out;
-        }
+__declspec(noinline) uint32_t LookupModScopeMaskSlow(const uint8_t* db, uint32_t id) noexcept {
+    uint8_t fl_out = 0u;
+    uint32_t sm_out = 0u;
+    if (PopulateModDefEntrySlow(db, id, fl_out, sm_out)) {
+        return sm_out;
     }
     return *reinterpret_cast<const uint32_t*>(
         db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL + 0x64LL);
 }
 
-__forceinline uint8_t LookupModCopyFlagsFast(const uint8_t* db, uint32_t id) noexcept {
-    if (id < kMaxCachedModIds) {
-        const uint32_t sq1 = g_mod_flags_seq.load(std::memory_order_acquire);
-        if ((sq1 & 1u) == 0u && g_cached_db_ptr.load(std::memory_order_relaxed) == db) {
-            const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if ((fl & 0x80u) != 0u && g_mod_flags_seq.load(std::memory_order_relaxed) == sq1) {
-                return fl;
-            }
+__forceinline uint32_t LookupModScopeMaskFast(const uint8_t* db, uint32_t id) noexcept {
+    if (id < kMaxCachedModIds && db == g_cached_db_ptr.load(std::memory_order_acquire)) {
+        const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
+        if ((fl & 0x80u) != 0u) {
+            return std::atomic_ref<uint32_t>(g_mod_scope_mask[id]).load(std::memory_order_relaxed);
         }
-        const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-        const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
-        uint8_t fl_out = 0u;
-        uint32_t sm_out = 0u;
-        if (PopulateModDefEntrySlow(db, id, cur_dlc, fl_out, sm_out)) {
-            return fl_out;
-        }
+    }
+    return LookupModScopeMaskSlow(db, id);
+}
+
+__declspec(noinline) uint8_t LookupModCopyFlagsSlow(const uint8_t* db, uint32_t id) noexcept {
+    uint8_t fl_out = 0u;
+    uint32_t sm_out = 0u;
+    if (PopulateModDefEntrySlow(db, id, fl_out, sm_out)) {
+        return fl_out;
     }
     const uint32_t raw_x60 = *reinterpret_cast<const uint32_t*>(
         db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL + 0x60LL);
     return static_cast<uint8_t>(((raw_x60 & 2u) != 0u ? 0x04u : 0x00u) |
                                 ((raw_x60 & 4u) != 0u ? 0x08u : 0x00u));
+}
+
+__forceinline uint8_t LookupModCopyFlagsFast(const uint8_t* db, uint32_t id) noexcept {
+    if (id < kMaxCachedModIds && db == g_cached_db_ptr.load(std::memory_order_acquire)) {
+        const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
+        if ((fl & 0x80u) != 0u) {
+            return fl;
+        }
+    }
+    return LookupModCopyFlagsSlow(db, id);
 }
 
 void PublishShadowInternal(const CModifierView* mod) noexcept {
@@ -897,18 +881,25 @@ void __fastcall DetourModifierAddModifier(
             } else {
                 ModEntry* const data = dst->data;
                 // Determine if growth may be needed BEFORE mutating existing dst entries so OOM can fall back cleanly.
+                // Stash matched dst indices on the stack (when m <= kMatchIdxCap) so in-place apply does zero duplicate lookups.
+                constexpr int32_t kMatchIdxCap = 256;
+                int32_t match_idx[kMatchIdxCap];
+                bool have_match_idx = false;
                 bool need_grow = false;
                 int32_t new_size_grow = n;
                 if (n + m > dst->cap) {
                     int32_t new_cnt_est = 0;
+                    const bool record_idx = (m <= kMatchIdxCap);
                     if (n <= m * 4) {
                         int32_t i = 0;
                         for (int32_t k = 0; k < m; ++k) {
                             const uint32_t kid = filtered[k].id;
                             while (i < n && data[i].id < kid) ++i;
                             if (i < n && data[i].id == kid) {
+                                if (record_idx) match_idx[k] = i;
                                 ++i;
                             } else {
+                                if (record_idx) match_idx[k] = -1;
                                 ++new_cnt_est;
                             }
                         }
@@ -918,13 +909,16 @@ void __fastcall DetourModifierAddModifier(
                             const uint32_t kid = filtered[k].id;
                             const int32_t pos = ModLowerBoundU32(data, lo, n, kid);
                             if (pos < n && data[pos].id == kid) {
+                                if (record_idx) match_idx[k] = pos;
                                 lo = pos + 1;
                             } else {
+                                if (record_idx) match_idx[k] = -1;
                                 ++new_cnt_est;
                                 lo = pos;
                             }
                         }
                     }
+                    have_match_idx = record_idx;
                     if (n + new_cnt_est > dst->cap) {
                         need_grow = true;
                         new_size_grow = n + new_cnt_est;
@@ -972,7 +966,19 @@ void __fastcall DetourModifierAddModifier(
                     dst->size = w;
                 } else {
                     int32_t new_cnt = 0;
-                    if (n <= m * 4) {
+                    if (have_match_idx) {
+                        for (int32_t k = 0; k < m; ++k) {
+                            const int32_t idx = match_idx[k];
+                            if (idx >= 0) {
+                                data[idx].val = AddWrap64(data[idx].val, filtered[k].val);
+                            } else {
+                                if (new_cnt != k) {
+                                    filtered[new_cnt] = filtered[k];
+                                }
+                                ++new_cnt;
+                            }
+                        }
+                    } else if (n <= m * 4) {
                         int32_t i = 0;
                         for (int32_t k = 0; k < m; ++k) {
                             const uint32_t kid = filtered[k].id;
@@ -2027,7 +2033,6 @@ struct alignas(64) TradeCanonSlot {
 static_assert(sizeof(TradeCanonSlot) == 64u, "TradeCanonSlot must occupy one 64B cache line");
 
 alignas(64) TradeCanonSlot        g_trade_canon[kTradeCanonSlots]{};
-alignas(64) std::atomic<uint32_t> g_trade_canon_epoch{1u};
 
 constexpr uint32_t kTradeBmMaxCountries = 2048u;
 constexpr uint32_t kTradeBmMaxWords     = kTradeBmMaxCountries / 64u;
@@ -2060,9 +2065,17 @@ struct TradeBmReaderGuard {
 
 struct TradeScanTlsState {
     std::vector<TradePairItem24> local_items;
-    void*                        batch_ctx     = nullptr;
-    int32_t                      batch_matched = 0;
-    bool                         initialized   = false;
+    void*                        batch_ctx       = nullptr;
+    int32_t                      batch_matched   = 0;
+    bool                         initialized     = false;
+    bool                         batch_bm_pinned = false;
+
+    ~TradeScanTlsState() noexcept {
+        if (batch_bm_pinned) {
+            batch_bm_pinned = false;
+            g_trade_ti_bm.state.fetch_sub(4u, std::memory_order_release);
+        }
+    }
 
     void EnsureInit() {
         if (!initialized) {
@@ -2142,8 +2155,7 @@ __forceinline TradeCanonInfo QueryTradeCountryCanon(int32_t c_idx,
                                                     int32_t rel_cnt,
                                                     const int32_t* tag_to_idx,
                                                     int32_t tag_cnt,
-                                                    uint32_t cur_epoch,
-                                                    bool allow_null_rel_cache = false) noexcept {
+                                                    uint32_t cur_epoch) noexcept {
     TradeCanonInfo info{};
     if (static_cast<uint32_t>(c_idx) >= kTradeCanonSlots || !dip || !rels || rel_cnt <= 0) {
         return info;
@@ -2209,8 +2221,9 @@ __forceinline TradeCanonInfo QueryTradeCountryCanon(int32_t c_idx,
         (skip_self ? (1u << 17u) : 0u) |
         (full_canon ? (1u << 18u) : 0u);
 
-    // Do not permanently cache results relying on rels[k] == nullptr outside a read-only bitmatrix pass.
-    if (!saw_null_rel || allow_null_rel_cache) {
+    // Never publish entries relying on rels[k] == nullptr (avoids both stale partial cache
+    // and wasted LOCK CMPXCHG + seqlock write).
+    if (!saw_null_rel) {
         uint32_t exp_seq = slot.seq.load(std::memory_order_relaxed);
         if ((exp_seq & 1u) == 0u &&
             slot.seq.compare_exchange_strong(
@@ -2864,31 +2877,33 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
     const int32_t        tag_cnt    = *reinterpret_cast<const int32_t*>(gs + g_off_gs_tag_to_idx + 0x0Cu);
     const uint8_t* const* const all_countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_off_gs_countries);
     const int32_t        ctry_cnt   = *reinterpret_cast<const int32_t*>(gs + g_off_gs_countries + 0x0Cu);
-    const uint32_t cur_epoch = g_trade_canon_epoch.load(std::memory_order_acquire);
-
-    TradeBmReaderGuard bm_guard{};
-    if (g_e4_trade_bitmatrix) {
-        uint32_t st = g_trade_ti_bm.state.load(std::memory_order_acquire);
-        while ((st & 3u) == 2u) {
-            if (g_trade_ti_bm.state.compare_exchange_weak(
-                    st, st + 4u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                bm_guard.pinned = true;
-                break;
-            }
-        }
-    }
-    const bool bm_active =
-        bm_guard.pinned &&
-        g_trade_ti_bm.all_countries == all_countries;
-    const uint32_t        bm_n     = bm_active ? g_trade_ti_bm.num_countries : 0u;
-    const uint32_t        bm_words = bm_active ? g_trade_ti_bm.row_words : 0u;
-    const uint64_t* const bm_pos   = bm_active ? g_trade_ti_bm.ti_pos_ptr : nullptr;
-    const uint8_t*  const bm_any   = bm_active ? g_trade_ti_bm.ti_any_ptr : nullptr;
+    const uint32_t cur_epoch = g_session_epoch.load(std::memory_order_acquire);
 
     TradeScanTlsState& tls = t_trade_tls;
     const bool in_batch = (tls.batch_ctx == ctx_raw);
     const size_t saved_items_sz = in_batch ? tls.local_items.size() : 0u;
     int32_t total_matched = 0;
+
+    TradeBmReaderGuard bm_guard{};
+    bool bm_pinned = (in_batch && tls.batch_bm_pinned);
+    if (!bm_pinned && g_e4_trade_bitmatrix) {
+        uint32_t st = g_trade_ti_bm.state.load(std::memory_order_acquire);
+        while ((st & 3u) == 2u) {
+            if (g_trade_ti_bm.state.compare_exchange_weak(
+                    st, st + 4u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                bm_guard.pinned = true;
+                bm_pinned = true;
+                break;
+            }
+        }
+    }
+    const bool bm_active =
+        bm_pinned &&
+        g_trade_ti_bm.all_countries == all_countries;
+    const uint32_t        bm_n     = bm_active ? g_trade_ti_bm.num_countries : 0u;
+    const uint32_t        bm_words = bm_active ? g_trade_ti_bm.row_words : 0u;
+    const uint64_t* const bm_pos   = bm_active ? g_trade_ti_bm.ti_pos_ptr : nullptr;
+    const uint8_t*  const bm_any   = bm_active ? g_trade_ti_bm.ti_any_ptr : nullptr;
 
     try {
         if (in_batch) {
@@ -2918,7 +2933,7 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
             const int32_t rel_cnt        = *reinterpret_cast<const int32_t*>(dip + 0x14);
 
             const TradeCanonInfo canon = QueryTradeCountryCanon(
-                c_idx, c_raw, dip, rels, rel_cnt, tag_to_idx, tag_cnt, cur_epoch, bm_active);
+                c_idx, c_raw, dip, rels, rel_cnt, tag_to_idx, tag_cnt, cur_epoch);
             const bool bm_row_ready = bm_active && (static_cast<uint32_t>(c_idx) < bm_n);
             if (bm_active) {
                 IncStat(LocalStats().trade_bm_hits);
@@ -3118,14 +3133,29 @@ void BeginTradeScanWorkerBatch(void* ctx_raw) noexcept {
     } catch (...) {
         return;
     }
-    tls.batch_ctx     = ctx_raw;
-    tls.batch_matched = 0;
+    tls.batch_ctx       = ctx_raw;
+    tls.batch_matched   = 0;
+    tls.batch_bm_pinned = false;
+    if (g_e4_trade_bitmatrix) {
+        uint32_t st = g_trade_ti_bm.state.load(std::memory_order_acquire);
+        while ((st & 3u) == 2u) {
+            if (g_trade_ti_bm.state.compare_exchange_weak(
+                    st, st + 4u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                tls.batch_bm_pinned = true;
+                break;
+            }
+        }
+    }
 }
 
 void EndTradeScanWorkerBatch(void* ctx_raw) noexcept {
     if (!ctx_raw) return;
     TradeScanTlsState& tls = t_trade_tls;
     if (tls.batch_ctx != ctx_raw) return;
+    if (tls.batch_bm_pinned) {
+        tls.batch_bm_pinned = false;
+        g_trade_ti_bm.state.fetch_sub(4u, std::memory_order_release);
+    }
     const int32_t matched = tls.batch_matched;
     tls.batch_ctx     = nullptr;
     tls.batch_matched = 0;
@@ -3336,7 +3366,6 @@ bool BeginTradeTiBitmatrix() noexcept {
     g_trade_ti_bm.ti_any_ptr    = ti_any;
     g_trade_ti_bm.num_countries = n;
     g_trade_ti_bm.row_words     = words;
-    g_trade_canon_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_trade_ti_bm.state.store(2u, std::memory_order_release);
     return true;
 }
@@ -3347,7 +3376,6 @@ void EndTradeTiBitmatrix(bool owned) noexcept {
     while ((g_trade_ti_bm.state.load(std::memory_order_acquire) >> 2u) != 0u) {
         _mm_pause();
     }
-    g_trade_canon_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void InstallJzmcAccelHooks(uintptr_t base,
@@ -3501,18 +3529,11 @@ void OnJzmcSessionReset() noexcept {
     }
 
     LockAtomicFlagTtas(g_mod_flags_reset_lock);
-    const uint32_t mf_sq = g_mod_flags_seq.load(std::memory_order_relaxed);
-    g_mod_flags_seq.store(mf_sq + 1u, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acq_rel);
+    g_cached_db_ptr.store(nullptr, std::memory_order_release);
     for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
         std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
     }
-    g_cached_db_ptr.store(nullptr, std::memory_order_relaxed);
-    g_cached_dlc_mask.store(0xFFFFFFFFu, std::memory_order_relaxed);
-    g_mod_flags_seq.store(mf_sq + 2u, std::memory_order_release);
     g_mod_flags_reset_lock.clear(std::memory_order_release);
-
-    g_trade_canon_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void GetJzmcAccelStats(JzmcAccelStats& out) noexcept {
@@ -3548,7 +3569,13 @@ bool RunJzmcAccelUnitTests() noexcept {
 
     {
         static uint32_t s_fake_dlc = 0x05u;
-        static const FnGetDlcMask s_fake_dlc_fn = +[]() noexcept -> uint32_t { return s_fake_dlc; };
+        static uint32_t s_dlc_calls = 0u;
+        s_fake_dlc = 0x05u;
+        s_dlc_calls = 0u;
+        static const FnGetDlcMask s_fake_dlc_fn = +[]() noexcept -> uint32_t {
+            ++s_dlc_calls;
+            return s_fake_dlc;
+        };
         std::vector<uint8_t> fake_db(1024u * 0x78u, 0u);
         *reinterpret_cast<uint32_t*>(fake_db.data() + 20u * 0x78u + 0x60u) = (1u << 4u);
         *reinterpret_cast<uint32_t*>(fake_db.data() + 30u * 0x78u + 0x68u) = 0x02u;
@@ -3580,6 +3607,11 @@ bool RunJzmcAccelUnitTests() noexcept {
         int64_t v = -1LL;
         if (!TryJzmcModifierGetValue(&mv_large, 10u, &v) || v != -50000LL) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 20u, &v) || v != 100000LL) return false;
+        // Zero-DLC-call fast path: req_dlc==0 modifiers must never invoke (*g_dlc_mask_fn_slot)().
+        const uint32_t calls_before_zero_dlc = s_dlc_calls;
+        if (!TryJzmcModifierGetValue(&mv_large, 10u, &v) || v != -50000LL) return false;
+        if (!TryJzmcModifierGetValue(&mv_large, 20u, &v) || v != 100000LL) return false;
+        if (s_dlc_calls != calls_before_zero_dlc) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 30u, &v) || v != 0LL) return false;
         // C-BUG-5: Changing cur_dlc without OnJzmcSessionReset() must invalidate cached mod_id 30u.
         s_fake_dlc = 0x07u;
@@ -3931,16 +3963,21 @@ bool RunJzmcAccelUnitTests() noexcept {
             total_atom.store(0);
             s_out_vec.clear();
             out_arr = FakeArr24{};
+            const uint32_t canon_seq_before_p1 = g_trade_canon[1].seq.load(std::memory_order_acquire);
             {
                 ScopedTradeTiBitmatrix bm_guard;
                 if (!bm_guard.owned) return false;
                 if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
             }
-            if (total_atom.load() != 2 || out_arr.size != 2 ||
+            const uint32_t canon_seq_after_p1 = g_trade_canon[1].seq.load(std::memory_order_acquire);
+            if (canon_seq_after_p1 != canon_seq_before_p1 + 2u ||
+                g_trade_ti_bm.state.load(std::memory_order_acquire) != 0u ||
+                total_atom.load() != 2 || out_arr.size != 2 ||
                 s_out_vec[0].route != route_to_2 || s_out_vec[1].route != route_to_2_dup) {
                 return false;
             }
 
+            // Back-to-back bitmatrix pass (with hoisted worker-batch pin) must hit g_trade_canon[1] with 0 republish.
             ti2[1] = 0LL;
             total_atom.store(0);
             s_out_vec.clear();
@@ -3948,9 +3985,14 @@ bool RunJzmcAccelUnitTests() noexcept {
             {
                 ScopedTradeTiBitmatrix bm_guard;
                 if (!bm_guard.owned) return false;
+                ScopedTradeScanWorkerBatch worker_batch(&ctx);
                 if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
             }
-            if (total_atom.load() != 0 || out_arr.size != 0) return false;
+            if (g_trade_canon[1].seq.load(std::memory_order_acquire) != canon_seq_after_p1 ||
+                g_trade_ti_bm.state.load(std::memory_order_acquire) != 0u ||
+                total_atom.load() != 0 || out_arr.size != 0) {
+                return false;
+            }
             ti2[1] = 500LL;
 
             rels1[0] = nullptr;
@@ -4381,6 +4423,51 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
+        // Tight-cap overlapping merge (n + m > cap, n + new_cnt_est <= cap): exercises both
+        // linear (n <= m*4) and binary-search (n > m*4) match_idx reuse with zero reallocation.
+        {
+            auto test_tight_cap = [&](int32_t init_n, int32_t cap_n) noexcept -> bool {
+                alignas(16) uint8_t t_dst[0xB8]{};
+                alignas(16) uint8_t t_wrap[0x90]{};
+                make_mod(t_dst, 0x03u, 0);
+                auto* tm = reinterpret_cast<CModifierMutable*>(t_dst);
+                tm->data = PdxAllocModEntries(tm->allocator, cap_n);
+                tm->cap  = cap_n;
+                tm->size = init_n;
+                if (!tm->data) return false;
+                for (int32_t k = 0; k < init_n; ++k) {
+                    tm->data[k] = ModEntry{ static_cast<uint32_t>(k * 6), 0u, static_cast<int64_t>(k + 1) * 1000LL };
+                }
+                ModEntry* const orig_ptr = tm->data;
+                // 2 overlapping keys (0, 6) + 1 new key (3) -> n + m > cap_n, but n + 1 == cap_n
+                ModEntry t_src[3] = {
+                    { 0u, 0u, 500LL },
+                    { 3u, 0u, 777LL },
+                    { 6u, 0u, 250LL }
+                };
+                *reinterpret_cast<const ModEntry**>(t_wrap + 0x10) = t_src;
+                *reinterpret_cast<int32_t*>(t_wrap + 0x1C) = 3;
+                DetourModifierAddModifier(t_dst, t_wrap, 100000LL, 0x03, nullptr);
+                const bool ok =
+                    (tm->data == orig_ptr) &&
+                    (tm->size == init_n + 1) &&
+                    (tm->data[0].id == 0u && tm->data[0].val == 1500LL) &&
+                    (tm->data[1].id == 3u && tm->data[1].val == 777LL) &&
+                    (tm->data[2].id == 6u && tm->data[2].val == 2250LL) &&
+                    (tm->data[init_n].id == static_cast<uint32_t>((init_n - 1) * 6) &&
+                     tm->data[init_n].val == static_cast<int64_t>(init_n) * 1000LL);
+                free_mod(t_dst);
+                return ok;
+            };
+            if (!test_tight_cap(4, 5) || !test_tight_cap(16, 17)) {
+                g_fn_mod_create_breakdown = saved_bd_fn; g_fn_std_str_assign = saved_str_fn;
+                g_fn_mod_push_child = saved_push_fn; g_fn_mod_children_resize = saved_rsz_fn;
+                g_orig_mod_copy_scaled = saved_cs_orig; g_e6_mod_breakdown_ready = saved_bd_rdy;
+                free_mod(dst_buf); free_mod(alias_wrap + 0x10);
+                return false;
+            }
+        }
+
         ModEntry big_src[48]{};
         for (int32_t k = 0; k < 48; ++k) {
             big_src[k] = ModEntry{ static_cast<uint32_t>(k * 3), 0u, static_cast<int64_t>(k + 1) * 100000LL };
@@ -4649,22 +4736,43 @@ bool RunJzmcAccelUnitTests() noexcept {
             *reinterpret_cast<uint32_t*>(c1 + 8) = 1u;
             alignas(16) uint8_t dip[0x2E0]{};
             *reinterpret_cast<uint8_t**>(dip + 0x2D0) = c1;
-            alignas(16) uint8_t r2[0x200]{}, r3[0x200]{};
+            alignas(16) uint8_t r0[0x200]{}, r1[0x200]{}, r2[0x200]{}, r3[0x200]{};
+            *reinterpret_cast<uint32_t*>(r0 + 0x50) = 0u; *reinterpret_cast<uint8_t**>(r0 + 0x1F0) = dip;
+            *reinterpret_cast<uint32_t*>(r1 + 0x50) = 1u; *reinterpret_cast<uint8_t**>(r1 + 0x1F0) = dip;
             *reinterpret_cast<uint32_t*>(r2 + 0x50) = 2u; *reinterpret_cast<uint8_t**>(r2 + 0x1F0) = dip;
             *reinterpret_cast<uint32_t*>(r3 + 0x50) = 3u; *reinterpret_cast<uint8_t**>(r3 + 0x1F0) = dip;
-            const uint8_t* rels[4]{ nullptr, nullptr, r2, r3 };
+            const uint8_t* rels_null[4]{ nullptr, nullptr, r2, r3 };
             OnJzmcSessionReset();
-            const uint32_t tep = g_trade_canon_epoch.load(std::memory_order_acquire);
+            const uint32_t sep = g_session_epoch.load(std::memory_order_acquire);
+            const uint32_t seq_null0 = g_trade_canon[1].seq.load(std::memory_order_acquire);
             const TradeCanonInfo ci = QueryTradeCountryCanon(
-                1, 1u, dip, rels, 4, t2i, 4, tep, false);
+                1, 1u, dip, rels_null, 4, t2i, 4, sep);
             if (!ci.dip_ok || !ci.full_canon || ci.canon_lo != 0 || ci.canon_hi != 4 || ci.skip_self) {
+                return false;
+            }
+            // saw_null_rel must skip g_trade_canon publication altogether (0 LOCK CMPXCHG / seqlock writes).
+            if (g_trade_canon[1].seq.load(std::memory_order_acquire) != seq_null0) {
                 return false;
             }
             // C-BUG-9: Because rels had nullptr entries, mutating r3 without resetting epoch must still be observed.
             *reinterpret_cast<uint32_t*>(r3 + 0x50) = 2u;
             const TradeCanonInfo ci_bad = QueryTradeCountryCanon(
-                1, 1u, dip, rels, 4, t2i, 4, tep, false);
-            if (!ci_bad.dip_ok || ci_bad.full_canon || ci_bad.canon_hi != 3) {
+                1, 1u, dip, rels_null, 4, t2i, 4, sep);
+            if (!ci_bad.dip_ok || ci_bad.full_canon || ci_bad.canon_hi != 3 ||
+                g_trade_canon[1].seq.load(std::memory_order_acquire) != seq_null0) {
+                return false;
+            }
+            // !saw_null_rel must publish once under g_session_epoch and hit on subsequent queries.
+            *reinterpret_cast<uint32_t*>(r3 + 0x50) = 3u;
+            const uint8_t* rels_full[4]{ r0, r1, r2, r3 };
+            const TradeCanonInfo ci_full1 = QueryTradeCountryCanon(
+                1, 1u, dip, rels_full, 4, t2i, 4, sep);
+            const uint32_t seq_full1 = g_trade_canon[1].seq.load(std::memory_order_acquire);
+            const TradeCanonInfo ci_full2 = QueryTradeCountryCanon(
+                1, 1u, dip, rels_full, 4, t2i, 4, sep);
+            if (!ci_full1.dip_ok || !ci_full1.full_canon || !ci_full2.dip_ok || !ci_full2.full_canon ||
+                seq_full1 != seq_null0 + 2u ||
+                g_trade_canon[1].seq.load(std::memory_order_acquire) != seq_full1) {
                 return false;
             }
         }

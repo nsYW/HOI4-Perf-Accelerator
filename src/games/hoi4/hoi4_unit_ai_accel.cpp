@@ -52,7 +52,7 @@ struct TlsMdShardHandle {
 };
 thread_local TlsMdShardHandle t_md_shard_handle{};
 
-// Atomic telemetry counters updated by near-stubs (LOCK INC) or parallel workers.
+// Telemetry counters updated by near-stubs (plain INC, zero LOCK) or cold UAF rescue path.
 alignas(64) std::atomic<uint64_t> g_naval_spot_skips{0u};
 alignas(64) std::atomic<uint64_t> g_army_loop_uaf_rescues{0u};
 static_assert(std::atomic<uint64_t>::is_always_lock_free && sizeof(std::atomic<uint64_t>) == 8u);
@@ -2431,7 +2431,7 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
 
     uint8_t* const lbl_doskip = p;
     emit_mov_rax_imm64(reinterpret_cast<uintptr_t>(&g_naval_spot_skips));
-    p[0] = 0xF0u; p[1] = 0x48u; p[2] = 0xFFu; p[3] = 0x00u; p += 4u;
+    p[0] = 0x48u; p[1] = 0xFFu; p[2] = 0x00u; p += 3u;
     static constexpr uint8_t kSetSkipRegs[14] = {
         0x49, 0xBD, 0x09, 0xE1, 0xD1, 0xC6, 0x11, 0x6B, 0xF1, 0x29,
         0x31, 0xFF,
@@ -2515,7 +2515,7 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
 
                     const uintptr_t cnt_addr = reinterpret_cast<uintptr_t>(&g_naval_spot_skips);
                     mp[0] = 0x48u; mp[1] = 0xB8u; std::memcpy(mp + 2, &cnt_addr, 8u); mp += 10u;
-                    mp[0] = 0xF0u; mp[1] = 0x48u; mp[2] = 0xFFu; mp[3] = 0x00u; mp += 4u;
+                    mp[0] = 0x48u; mp[1] = 0xFFu; mp[2] = 0x00u; mp += 3u;
                     mp[0] = 0x31u; mp[1] = 0xD2u; mp += 2u;
                     const int64_t m_rel_skip = static_cast<int64_t>(skip_dst) -
                                                static_cast<int64_t>(reinterpret_cast<uintptr_t>(mp) + 5u);

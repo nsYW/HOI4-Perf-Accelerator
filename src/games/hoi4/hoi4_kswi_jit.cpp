@@ -1588,37 +1588,125 @@ struct alignas(64) L2StripeLock {
     SRWLOCK lock = SRWLOCK_INIT;
 };
 
+struct alignas(64) L2InflightSlot {
+    volatile uint32_t     depth = 0u;
+    std::atomic<uint32_t> state{0u}; // 0 = free, 1 = active
+    uint32_t              owner_tid = 0u;
+};
+static_assert(sizeof(L2InflightSlot) == 64u, "L2InflightSlot must occupy a full 64B cache line");
+
+constexpr size_t kL2InflightSlots = 256u;
+
 L2JitSet               g_l2_table[kL2Sets]{};
 L2HotFilterMG2         g_l2_hot_filter[kL2Sets]{};
 L2StripeLock           g_l2_stripe_locks[kL2StripeCount]{};
-PaddedAtomic<uint32_t> g_l2_inflight[kL2StripeCount]{};
+L2InflightSlot         g_l2_inflight_slots[kL2InflightSlots]{};
+PaddedAtomic<uint32_t> g_l2_inflight_overflow{0u};
 PaddedAtomic<uint32_t> g_l2_quiescing{0u};
-std::atomic<uint32_t>  g_l2_next_inflight_stripe{0u};
-thread_local uint32_t  t_l2_inflight_stripe = 0xFFFFFFFFu;
-thread_local uint32_t  t_l2_inflight_depth  = 0u;
+thread_local L2InflightSlot* t_l2_inflight_slot = nullptr;
+thread_local uint32_t        t_l2_inflight_overflow_depth = 0u;
 
-struct ScopedL2JitInflight {
-    uint32_t stripe  = 0u;
-    bool     entered = false;
-
-    ScopedL2JitInflight() noexcept {
-        uint32_t s = t_l2_inflight_stripe;
-        if (s >= kL2StripeCount) {
-            s = g_l2_next_inflight_stripe.fetch_add(1u, std::memory_order_relaxed) & kL2StripeMask;
-            t_l2_inflight_stripe = s;
+__declspec(noinline)
+L2InflightSlot* AcquireL2InflightSlotSlow() noexcept {
+    struct TlsSlotReleaser {
+        L2InflightSlot* slot = nullptr;
+        ~TlsSlotReleaser() noexcept {
+            if (slot) {
+                slot->depth = 0u;
+                _ReadWriteBarrier();
+                slot->owner_tid = 0u;
+                slot->state.store(0u, std::memory_order_release);
+                t_l2_inflight_slot = nullptr;
+                slot = nullptr;
+            }
         }
-        stripe = s;
-        if (t_l2_inflight_depth == 0u) {
-            g_l2_inflight[stripe].fetch_add(1u, std::memory_order_seq_cst);
-        }
-        ++t_l2_inflight_depth;
-        entered = true;
+    };
+    static thread_local TlsSlotReleaser t_releaser{};
+    if (t_releaser.slot) {
+        t_l2_inflight_slot = t_releaser.slot;
+        return t_releaser.slot;
     }
 
-    ~ScopedL2JitInflight() noexcept {
-        if (entered && --t_l2_inflight_depth == 0u) {
-            g_l2_inflight[stripe].fetch_sub(1u, std::memory_order_release);
+    const uint32_t tid = GetCurrentThreadId();
+    const size_t start = (static_cast<size_t>(tid) * 2654435761u) & (kL2InflightSlots - 1u);
+    for (size_t i = 0u; i < kL2InflightSlots; ++i) {
+        L2InflightSlot& s = g_l2_inflight_slots[(start + i) & (kL2InflightSlots - 1u)];
+        uint32_t expected = 0u;
+        if (s.state.load(std::memory_order_relaxed) == 0u &&
+            s.state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            s.owner_tid = tid;
+            s.depth = 0u;
+            _ReadWriteBarrier();
+            t_releaser.slot = &s;
+            t_l2_inflight_slot = &s;
+            return &s;
         }
+    }
+    return nullptr;
+}
+
+using FnFlushProcessWriteBuffers = void(WINAPI*)();
+
+bool IssueProcessWriteBarrier() noexcept {
+    static std::atomic<uintptr_t> s_fn_addr{0u};
+    uintptr_t fn = s_fn_addr.load(std::memory_order_acquire);
+    if (fn == 0u) {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        FARPROC p = k32 ? GetProcAddress(k32, "FlushProcessWriteBuffers") : nullptr;
+        fn = p ? reinterpret_cast<uintptr_t>(p) : 1u;
+        s_fn_addr.store(fn, std::memory_order_release);
+    }
+    if (fn > 1u) {
+        reinterpret_cast<FnFlushProcessWriteBuffers>(fn)();
+        return true;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return false;
+}
+
+struct ScopedL2JitInflight {
+    L2InflightSlot* slot       = nullptr;
+    uint32_t        prev_depth = 0u;
+    bool            active     = false;
+    bool            used_ovf   = false;
+
+    __forceinline ScopedL2JitInflight() noexcept {
+        L2InflightSlot* s = t_l2_inflight_slot;
+        if (!s) {
+            s = AcquireL2InflightSlotSlow();
+        }
+        if (s) {
+            slot = s;
+            const uint32_t d = s->depth;
+            prev_depth = d;
+            s->depth = d + 1u;
+            _ReadWriteBarrier();
+            active = true;
+        } else {
+            if (t_l2_inflight_overflow_depth == 0u) {
+                g_l2_inflight_overflow.fetch_add(1u, std::memory_order_seq_cst);
+            }
+            ++t_l2_inflight_overflow_depth;
+            used_ovf = true;
+            active = true;
+        }
+    }
+
+    __forceinline void Release() noexcept {
+        if (!active) return;
+        active = false;
+        if (!used_ovf) {
+            _ReadWriteBarrier();
+            slot->depth = prev_depth;
+        } else {
+            if (--t_l2_inflight_overflow_depth == 0u) {
+                g_l2_inflight_overflow.fetch_sub(1u, std::memory_order_release);
+            }
+        }
+    }
+
+    __forceinline ~ScopedL2JitInflight() noexcept {
+        Release();
     }
 
     ScopedL2JitInflight(const ScopedL2JitInflight&) = delete;
@@ -1626,16 +1714,26 @@ struct ScopedL2JitInflight {
 };
 
 bool DrainL2JitInflight(uint32_t max_ms) noexcept {
-    if (t_l2_inflight_depth != 0u) {
+    if ((t_l2_inflight_slot && t_l2_inflight_slot->depth != 0u) ||
+        t_l2_inflight_overflow_depth != 0u) {
+        return false;
+    }
+    if (!IssueProcessWriteBarrier()) {
         return false;
     }
     const ULONGLONG start_tick = GetTickCount64();
     for (uint32_t iter = 0u; ; ++iter) {
-        uint32_t active = 0u;
-        for (size_t s = 0u; s < kL2StripeCount; ++s) {
-            active += g_l2_inflight[s].load(std::memory_order_seq_cst);
+        bool any_active = (g_l2_inflight_overflow.load(std::memory_order_acquire) != 0u);
+        if (!any_active) {
+            for (size_t s = 0u; s < kL2InflightSlots; ++s) {
+                if (g_l2_inflight_slots[s].depth != 0u) {
+                    any_active = true;
+                    break;
+                }
+            }
         }
-        if (active == 0u) {
+        if (!any_active) {
+            std::atomic_thread_fence(std::memory_order_acquire);
             return true;
         }
         if (iter < 64u) {
@@ -1661,13 +1759,61 @@ __forceinline void MixFp64(uint64_t& h, uint64_t v) noexcept {
     h *= 0x100000001B3ULL;
 }
 
+__forceinline bool ComputeTriggerShallowFingerprint(uintptr_t self_vt,
+                                                    const uint8_t* const* arr,
+                                                    int32_t count,
+                                                    uint64_t& out_fp) noexcept {
+    if (self_vt < 0x10000ULL || !arr || count <= 0 || count > static_cast<int32_t>(L2CompileCtx::kMaxNodes)) {
+        return false;
+    }
+    const uintptr_t stack_hi = static_cast<uintptr_t>(__readgsqword(0x08));
+    const uintptr_t stack_lo = static_cast<uintptr_t>(__readgsqword(0x10));
+
+    const uint8_t* const c0 = arr[0];
+    const uintptr_t c0u = reinterpret_cast<uintptr_t>(c0);
+    if (c0u < 0x10000ULL || (c0u >= stack_lo && c0u < stack_hi)) {
+        return false;
+    }
+    const uintptr_t c0_vt = *reinterpret_cast<const uintptr_t*>(c0);
+    if (c0_vt < 0x10000ULL) {
+        return false;
+    }
+    const uint64_t c0_p1 = *reinterpret_cast<const uint64_t*>(c0 + 8u);
+    const uint64_t c0_p2 = *reinterpret_cast<const uint64_t*>(c0 + 16u);
+
+    const uint8_t* const c_last = arr[count - 1];
+    const uintptr_t clu = reinterpret_cast<uintptr_t>(c_last);
+    if (clu < 0x10000ULL || (clu >= stack_lo && clu < stack_hi)) {
+        return false;
+    }
+
+    uint64_t h = 0xCBF29CE484222325ULL ^
+                 (static_cast<uint64_t>(static_cast<uint32_t>(count)) * 0x9E3779B97F4A7C15ULL);
+    MixFp64(h, static_cast<uint64_t>(self_vt));
+    MixFp64(h, static_cast<uint64_t>(c0u));
+    MixFp64(h, static_cast<uint64_t>(c0_vt));
+    MixFp64(h, c0_p1);
+    MixFp64(h, c0_p2);
+    MixFp64(h, static_cast<uint64_t>(clu));
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    out_fp = (h != 0ULL) ? h : 1ULL;
+    return true;
+}
+
 bool FingerprintTriggerNode(const uint8_t* c,
                             uintptr_t stack_lo,
                             uintptr_t stack_hi,
                             uint32_t depth,
                             uint32_t& budget,
                             uint64_t& h) noexcept {
-    if (budget == 0u) return false;
+    if (budget == 0u) {
+        MixFp64(h, 0x5452554E43415445ULL);
+        return true;
+    }
     --budget;
     const uintptr_t cu = reinterpret_cast<uintptr_t>(c);
     if (cu < 0x10000ULL || (cu >= stack_lo && cu < stack_hi)) {
@@ -1696,10 +1842,10 @@ bool FingerprintTriggerNode(const uint8_t* c,
                     const auto* const* sub_arr = *reinterpret_cast<const uint8_t* const* const*>(c + 0x08u);
                     MixFp64(h, static_cast<uint64_t>(static_cast<uint32_t>(sub_cnt)));
                     MixFp64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sub_arr)));
-                    if (sub_cnt < 0 || sub_cnt > static_cast<int32_t>(L2CompileCtx::kMaxNodes)) {
+                    if (sub_cnt < 0) {
                         return false;
                     }
-                    if (sub_cnt > 0) {
+                    if (sub_cnt > 0 && sub_cnt <= static_cast<int32_t>(L2CompileCtx::kMaxNodes)) {
                         if (reinterpret_cast<uintptr_t>(sub_arr) < 0x10000ULL) {
                             return false;
                         }
@@ -1826,7 +1972,7 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
         SRWLOCK& stripe_lock = g_l2_stripe_locks[set_idx & kL2StripeMask].lock;
         AcquireSRWLockExclusive(&stripe_lock);
         const uint32_t lock_epoch = g_session_epoch.load(std::memory_order_acquire);
-        if (lock_epoch == cur_epoch) {
+        if (lock_epoch == cur_epoch && g_l2_quiescing.load(std::memory_order_acquire) == 0u) {
             L2JitSet& set = g_l2_table[set_idx];
             int empty_way     = -1;
             int stale_aba_way = -1;
@@ -1867,13 +2013,24 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                 if (target_way >= 0) {
                     uint32_t inlined   = 0u;
                     uint32_t reordered = 0u;
-                    compiled_fn = CompileBoolTriggerL2(reinterpret_cast<const uint8_t*>(self), mode, inlined, nullptr, 0u, &reordered);
-                    uint64_t verify_fp = 0u;
-                    const bool fp_stable = ComputeTriggerChildFingerprint(
-                        reinterpret_cast<const uint8_t* const*>(arr), count, verify_fp) &&
-                        (verify_fp == cur_fp);
-                    if (!fp_stable) {
-                        compiled_fn = nullptr;
+                    uint64_t deep_fp_before = 0u;
+                    const auto* const arr_p = reinterpret_cast<const uint8_t* const*>(arr);
+                    if (ComputeTriggerChildFingerprint(arr_p, count, deep_fp_before)) {
+                        compiled_fn = CompileBoolTriggerL2(
+                            reinterpret_cast<const uint8_t*>(self), mode, inlined, nullptr, 0u, &reordered);
+                        if (compiled_fn) {
+                            const uintptr_t cur_vt = *reinterpret_cast<const uintptr_t*>(self);
+                            uint64_t verify_shallow = 0u;
+                            uint64_t deep_fp_after  = 0u;
+                            const bool fp_stable =
+                                ComputeTriggerShallowFingerprint(cur_vt, arr_p, count, verify_shallow) &&
+                                (verify_shallow == cur_fp) &&
+                                ComputeTriggerChildFingerprint(arr_p, count, deep_fp_after) &&
+                                (deep_fp_after == deep_fp_before);
+                            if (!fp_stable) {
+                                compiled_fn = nullptr;
+                            }
+                        }
                     }
                     if (compiled_fn || empty_way >= 0 || stale_aba_way >= 0) {
                         L2JitEntry& slot = set.ways[target_way];
@@ -1904,8 +2061,12 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
         ReleaseSRWLockExclusive(&stripe_lock);
 
         if (compiled_fn) {
-            IncL2JitHits256();
-            return compiled_fn(self, scope);
+            ScopedL2JitInflight cold_inflight;
+            if (g_l2_quiescing.load(std::memory_order_acquire) == 0u &&
+                g_session_epoch.load(std::memory_order_acquire) == cur_epoch) {
+                IncL2JitHits256();
+                return compiled_fn(self, scope);
+            }
         }
     }
 
@@ -2479,10 +2640,12 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         return (mode == 2u) ? 0u : 1u;
     }
 
-    const uintptr_t sp  = reinterpret_cast<uintptr_t>(self);
-    const uintptr_t arr = *reinterpret_cast<const uintptr_t*>(s + 0x08);
+    const uintptr_t sp      = reinterpret_cast<uintptr_t>(self);
+    const uintptr_t self_vt = *reinterpret_cast<const uintptr_t*>(s);
+    const uintptr_t arr     = *reinterpret_cast<const uintptr_t*>(s + 0x08);
     if (IsPointerOnCurrentStack(sp) ||
         (*reinterpret_cast<const uint32_t*>(s + 0x24) & 0x800u) != 0u ||
+        self_vt < 0x10000ULL ||
         arr < 0x10000ULL) {
         return orig_fn ? orig_fn(self, scope)
                        : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
@@ -2503,69 +2666,75 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         }
     }
 
-    if (g_l2_quiescing.load(std::memory_order_acquire) != 0u) {
+    if (g_l2_quiescing.load(std::memory_order_relaxed) != 0u) {
         return orig_fn ? orig_fn(self, scope)
                        : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
     }
 
     uint64_t cur_fp = 0u;
-    if (!ComputeTriggerChildFingerprint(reinterpret_cast<const uint8_t* const*>(arr), count, cur_fp)) {
+    if (!ComputeTriggerShallowFingerprint(self_vt, reinterpret_cast<const uint8_t* const*>(arr), count, cur_fp)) {
         return orig_fn ? orig_fn(self, scope)
                        : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
     }
 
-    ScopedL2JitInflight inflight_guard;
-    if (g_l2_quiescing.load(std::memory_order_seq_cst) != 0u) {
-        return orig_fn ? orig_fn(self, scope)
-                       : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
-    }
+    const size_t    set_idx = HashL2Set(sp, mode);
+    const L2JitSet& set     = g_l2_table[set_idx];
 
-    const uint32_t cur_epoch = g_session_epoch.load(std::memory_order_acquire);
-    const uint32_t em        = (cur_epoch << 2) | (static_cast<uint32_t>(mode) & 3u);
-    const size_t   set_idx   = HashL2Set(sp, mode);
-    const L2JitSet& set      = g_l2_table[set_idx];
-
+    uint32_t cur_epoch = 0u;
     bool saw_empty     = false;
     bool saw_stale_aba = false;
-    for (size_t w = 0u; w < kL2Ways; ++w) {
-        const L2JitEntry& e = set.ways[w];
-        const uint32_t s0 = e.seq.load(std::memory_order_acquire);
-        if ((s0 & 1u) != 0u) {
-            continue;
-        }
-        const uintptr_t fn     = e.code_ptr.load(std::memory_order_acquire);
-        const uintptr_t e_self = std::atomic_ref<uintptr_t>(const_cast<uintptr_t&>(e.self_ptr)).load(std::memory_order_relaxed);
-        const uintptr_t e_arr  = std::atomic_ref<uintptr_t>(const_cast<uintptr_t&>(e.arr_ptr)).load(std::memory_order_relaxed);
-        const uint32_t  e_cnt  = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(e.count)).load(std::memory_order_relaxed);
-        const uint64_t  e_fp   = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(e.child_fp)).load(std::memory_order_relaxed);
-        const uint32_t  e_em   = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(e.epoch_and_mode)).load(std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (e.seq.load(std::memory_order_relaxed) != s0) {
-            continue;
-        }
-        if (fn == 0u || (e_em >> 2) != cur_epoch) {
-            saw_empty = true;
-            continue;
-        }
-        if (fn == 1u) {
-            saw_empty = true;
-        }
-        if (e_self == sp && e_arr == arr &&
-            e_cnt == static_cast<uint32_t>(count) && e_em == em) {
-            if (e_fp != cur_fp) {
-                saw_stale_aba = true;
-                continue;
-            }
-            if (fn > 1u) {
-                thread_local uint64_t t_l2_hits = 0u;
-                const uint64_t lh = ++t_l2_hits;
-                if ((lh & 1023u) == 1u) {
-                    g_stat_l2_jit_hits.fetch_add((lh == 1u) ? 1u : 1024u, std::memory_order_relaxed);
-                }
-                return reinterpret_cast<FnBoolTrigEval>(fn)(self, scope);
-            }
+    {
+        ScopedL2JitInflight inflight_guard;
+        if (g_l2_quiescing.load(std::memory_order_acquire) != 0u) {
+            inflight_guard.Release();
             return orig_fn ? orig_fn(self, scope)
                            : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
+        }
+
+        cur_epoch = g_session_epoch.load(std::memory_order_acquire);
+        const uint32_t em = (cur_epoch << 2) | (static_cast<uint32_t>(mode) & 3u);
+
+        for (size_t w = 0u; w < kL2Ways; ++w) {
+            const L2JitEntry& e = set.ways[w];
+            const uint32_t s0 = e.seq.load(std::memory_order_acquire);
+            if ((s0 & 1u) != 0u) {
+                continue;
+            }
+            const uintptr_t fn     = e.code_ptr.load(std::memory_order_acquire);
+            const uintptr_t e_self = std::atomic_ref<uintptr_t>(const_cast<uintptr_t&>(e.self_ptr)).load(std::memory_order_relaxed);
+            const uintptr_t e_arr  = std::atomic_ref<uintptr_t>(const_cast<uintptr_t&>(e.arr_ptr)).load(std::memory_order_relaxed);
+            const uint32_t  e_cnt  = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(e.count)).load(std::memory_order_relaxed);
+            const uint64_t  e_fp   = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(e.child_fp)).load(std::memory_order_relaxed);
+            const uint32_t  e_em   = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(e.epoch_and_mode)).load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (e.seq.load(std::memory_order_relaxed) != s0) {
+                continue;
+            }
+            if (fn == 0u || (e_em >> 2) != cur_epoch) {
+                saw_empty = true;
+                continue;
+            }
+            if (fn == 1u) {
+                saw_empty = true;
+            }
+            if (e_self == sp && e_arr == arr &&
+                e_cnt == static_cast<uint32_t>(count) && e_em == em) {
+                if (e_fp != cur_fp) {
+                    saw_stale_aba = true;
+                    continue;
+                }
+                if (fn > 1u) {
+                    thread_local uint64_t t_l2_hits = 0u;
+                    const uint64_t lh = ++t_l2_hits;
+                    if ((lh & 1023u) == 1u) {
+                        g_stat_l2_jit_hits.fetch_add((lh == 1u) ? 1u : 1024u, std::memory_order_relaxed);
+                    }
+                    return reinterpret_cast<FnBoolTrigEval>(fn)(self, scope);
+                }
+                inflight_guard.Release();
+                return orig_fn ? orig_fn(self, scope)
+                               : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
+            }
         }
     }
 
@@ -3296,6 +3465,46 @@ bool RunL2JitTransientAbaRegressionTest() {
             fp3 == fp2) {
             ok = false;
         }
+
+        // Valid large trees (>128 nodes) must NOT be falsely rejected by deep cold fingerprint budget.
+        {
+            std::vector<uint8_t*> sub_nodes;
+            std::vector<void**>   sub_arrs;
+            auto* big_top = new void*[4]{};
+            for (int g = 0; g < 4; ++g) {
+                auto* sa = new void*[40]{};
+                for (int k = 0; k < 40; ++k) {
+                    sa[k] = maj;
+                }
+                auto* sn = new uint8_t[0x40]{};
+                *reinterpret_cast<void***>(sn + 0x00) = vt_and_t;
+                *reinterpret_cast<void***>(sn + 0x08) = sa;
+                *reinterpret_cast<int32_t*>(sn + 0x14) = 40;
+                big_top[g] = sn;
+                sub_nodes.push_back(sn);
+                sub_arrs.push_back(sa);
+            }
+            uint64_t fp_big = 0u;
+            if (!ComputeTriggerChildFingerprint(reinterpret_cast<const uint8_t* const*>(big_top), 4, fp_big) ||
+                fp_big == 0u) {
+                ok = false;
+            }
+            delete[] big_top;
+            for (void** sa : sub_arrs) delete[] sa;
+            for (uint8_t* sn : sub_nodes) delete[] sn;
+        }
+
+        // Re-entrant nested ScopedL2JitInflight tracking must preserve depth across nesting.
+        {
+            ScopedL2JitInflight outer_g;
+            if (DrainL2JitInflight(5u)) ok = false;
+            {
+                ScopedL2JitInflight inner_g;
+                if (DrainL2JitInflight(5u)) ok = false;
+            }
+            if (DrainL2JitInflight(5u)) ok = false;
+        }
+        if (!DrainL2JitInflight(50u)) ok = false;
 
         delete[] maj2;
         delete[] outer_ch;

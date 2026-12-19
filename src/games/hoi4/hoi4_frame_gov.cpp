@@ -29,6 +29,9 @@ FnSwapChainPresent  g_orig_present              = nullptr;
 FnScriptedWinMgrUpd g_orig_scripted_win_mgr_upd = nullptr;
 
 constexpr double kScriptedGuiMaxStaleMs = 100.0;
+constexpr double kSguiToGmapLatchMs     = 50.0;
+constexpr double kGmapToAnimLatchMs     = 100.0;
+constexpr double kGmapToRenderLatchMs   = 150.0;
 
 uint32_t g_off_present_vsync = 0;
 
@@ -137,17 +140,9 @@ void __fastcall DetourGraphicalMapUpdate(void* gmap, void* camera, float dt, voi
     if (g_sgui_decision_valid) {
         g_sgui_decision_valid = false;
         const double latch_age = now_ms - g_sgui_decision_ms;
-        if (latch_age >= 0.0 && latch_age < 4.0) {
-            if (!g_sgui_skip_frame) {
-                skip = false;
-            } else if (!IsMpTransferRecentlyActive()) {
-                is_bg = g_sgui_skip_was_bg;
-                if (is_bg) {
-                    skip = !g_gov.IsProcessForeground(true);
-                } else {
-                    skip = g_gov.IsProcessForeground(true) && g_gov.ShouldSkipForegroundVisuals(now_ms);
-                }
-            }
+        if (latch_age >= 0.0 && latch_age < kSguiToGmapLatchMs) {
+            is_bg = g_sgui_skip_was_bg;
+            skip  = g_sgui_skip_frame && !IsMpTransferRecentlyActive();
         } else {
             skip = ShouldSkipVisualFrame(now_ms, is_bg);
         }
@@ -174,7 +169,10 @@ void __fastcall DetourEntityAnimUpdate(void* gmap, float dt) {
     if (g_gmap_hooked && g_skip_render_this_frame) {
         const double now_ms = g_gov.NowMs();
         const double age = now_ms - g_skip_render_stamp_ms;
-        if (age >= 0.0 && age < 4.0) {
+        if (age >= 0.0 && age < kGmapToAnimLatchMs) {
+            if (!g_render_hooked) {
+                g_skip_render_this_frame = false;
+            }
             g_accum_anim_dt += dt;
             if (g_accum_anim_dt > 0.1f) g_accum_anim_dt = 0.1f;
             g_anim_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -194,7 +192,7 @@ void __fastcall DetourInGameIdlerRender(void* idler) {
         g_skip_render_this_frame = false;
         const double now_ms = g_gov.NowMs();
         const double age = now_ms - g_skip_render_stamp_ms;
-        if (age >= 0.0 && age < 8.0) {
+        if (age >= 0.0 && age < kGmapToRenderLatchMs) {
             if (g_skip_was_bg) g_render_skipped_bg.fetch_add(1, std::memory_order_relaxed);
             else               g_render_skipped_fg.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -374,16 +372,20 @@ void NotifyHourlyTick(double start_ms, double end_ms) noexcept {
         if (period_ms <= 0.0) {
             return;
         }
-        if (period_ms >= 2500.0) {
+        const double work_ms = end_ms - start_ms;
+        const double gap_ms  = start_ms - g_prev_tick_end_ms;
+        if (period_ms >= 2500.0 && gap_ms > 200.0) {
             g_ema_period_ms = 300.0;
             g_fast_streak   = 0;
             g_speed5_active.store(false, std::memory_order_relaxed);
         } else {
-            const double work_ms = end_ms - start_ms;
-            const double gap_ms  = start_ms - g_prev_tick_end_ms;
-            g_ema_period_ms = g_ema_period_ms * 0.75 + period_ms * 0.25;
+            const double clamped_period = (period_ms < 2500.0) ? period_ms : 2500.0;
+            g_ema_period_ms = g_ema_period_ms * 0.75 + clamped_period * 0.25;
 
-            const bool fast_now = (g_ema_period_ms < 170.0) || (work_ms >= 45.0 && gap_ms <= 35.0);
+            const bool fast_now =
+                (g_ema_period_ms < 170.0) ||
+                (work_ms >= 45.0 && gap_ms <= 35.0) ||
+                (work_ms >= 500.0 && gap_ms <= 200.0);
             if (fast_now) {
                 if (g_fast_streak < 8) ++g_fast_streak;
             } else {
@@ -435,6 +437,9 @@ bool RunFrameGovernorUnitTests() {
     // Save/restore global state
     const FrameGovConfig saved_cfg       = g_cfg;
     const auto saved_orig_present        = g_orig_present;
+    const auto saved_orig_gmap           = g_orig_gmap_update;
+    const auto saved_orig_anim           = g_orig_anim_update;
+    const auto saved_orig_render         = g_orig_render;
     const uint32_t saved_off_vsync       = g_off_present_vsync;
     const bool saved_seen_first          = g_seen_first_tick.load(std::memory_order_relaxed);
     const bool saved_speed5              = g_speed5_active.load(std::memory_order_relaxed);
@@ -446,10 +451,29 @@ bool RunFrameGovernorUnitTests() {
     const int    saved_streak            = g_fast_streak;
     const bool   saved_skip_render       = g_skip_render_this_frame;
     const double saved_skip_stamp        = g_skip_render_stamp_ms;
+    const bool   saved_skip_was_bg       = g_skip_was_bg;
+    const bool   saved_sgui_valid        = g_sgui_decision_valid;
+    const double saved_sgui_ms           = g_sgui_decision_ms;
+    const bool   saved_sgui_skip         = g_sgui_skip_frame;
+    const bool   saved_sgui_bg           = g_sgui_skip_was_bg;
+    const float  saved_accum_gmap        = g_accum_gmap_dt;
+    const float  saved_accum_anim        = g_accum_anim_dt;
+    const bool   saved_gmap_hooked       = g_gmap_hooked;
+    const bool   saved_anim_hooked       = g_anim_hooked;
+    const bool   saved_render_hooked     = g_render_hooked;
+    const uint64_t saved_gmap_calls      = g_gmap_calls.load(std::memory_order_relaxed);
+    const uint64_t saved_gmap_skipped    = g_gmap_skipped.load(std::memory_order_relaxed);
+    const uint64_t saved_anim_skipped    = g_anim_skipped.load(std::memory_order_relaxed);
+    const uint64_t saved_render_calls    = g_render_calls.load(std::memory_order_relaxed);
+    const uint64_t saved_render_skip_fg  = g_render_skipped_fg.load(std::memory_order_relaxed);
+    const uint64_t saved_render_skip_bg  = g_render_skipped_bg.load(std::memory_order_relaxed);
 
     auto restore = [&]() noexcept {
         g_cfg = saved_cfg;
         g_orig_present = saved_orig_present;
+        g_orig_gmap_update = saved_orig_gmap;
+        g_orig_anim_update = saved_orig_anim;
+        g_orig_render = saved_orig_render;
         g_off_present_vsync = saved_off_vsync;
         g_seen_first_tick.store(saved_seen_first, std::memory_order_relaxed);
         g_speed5_active.store(saved_speed5, std::memory_order_relaxed);
@@ -461,10 +485,27 @@ bool RunFrameGovernorUnitTests() {
         g_fast_streak            = saved_streak;
         g_skip_render_this_frame = saved_skip_render;
         g_skip_render_stamp_ms   = saved_skip_stamp;
+        g_skip_was_bg            = saved_skip_was_bg;
+        g_sgui_decision_valid    = saved_sgui_valid;
+        g_sgui_decision_ms       = saved_sgui_ms;
+        g_sgui_skip_frame        = saved_sgui_skip;
+        g_sgui_skip_was_bg       = saved_sgui_bg;
+        g_accum_gmap_dt          = saved_accum_gmap;
+        g_accum_anim_dt          = saved_accum_anim;
+        g_gmap_hooked            = saved_gmap_hooked;
+        g_anim_hooked            = saved_anim_hooked;
+        g_render_hooked          = saved_render_hooked;
+        g_gmap_calls.store(saved_gmap_calls, std::memory_order_relaxed);
+        g_gmap_skipped.store(saved_gmap_skipped, std::memory_order_relaxed);
+        g_anim_skipped.store(saved_anim_skipped, std::memory_order_relaxed);
+        g_render_calls.store(saved_render_calls, std::memory_order_relaxed);
+        g_render_skipped_fg.store(saved_render_skip_fg, std::memory_order_relaxed);
+        g_render_skipped_bg.store(saved_render_skip_bg, std::memory_order_relaxed);
     };
 
     // 1. E-BUG-07: NotifyHourlyTick activates Speed-5 on fast ticks, ignores <= 0 delta,
-    //    and clears Speed-5 + decays EMA on Speed-1/pause (period_ms >= 2500.0).
+    //    clears Speed-5 + decays EMA on Speed-1/pause (period_ms >= 2500.0 && gap_ms > 200.0),
+    //    and preserves Speed-5 on CPU-bound slow hosts (period_ms >= 2500.0 && gap_ms <= 200.0).
     g_prev_tick_start_ms = 0.0;
     g_prev_tick_end_ms   = 0.0;
     g_ema_period_ms      = 300.0;
@@ -493,11 +534,24 @@ bool RunFrameGovernorUnitTests() {
         return false;
     }
 
-    // Speed-1 / pause tick (period_ms >= 2500.0) must deactivate Speed-5 and reset EMA
+    // Speed-1 / pause tick (period_ms >= 2500.0 && gap_ms > 200.0) must deactivate Speed-5 and reset EMA
     NotifyHourlyTick(t + 3000.0, t + 3010.0);
     if (g_speed5_active.load(std::memory_order_relaxed) || g_fast_streak != 0 || g_ema_period_ms < 250.0) {
         printf("[FAIL] FrameGov E-BUG-07: Speed-5 stayed latched on period >= 2500ms (active=%d streak=%d ema=%.1f)\n",
                g_speed5_active.load() ? 1 : 0, g_fast_streak, g_ema_period_ms);
+        restore();
+        return false;
+    }
+
+    // Slow-CPU / late-game Speed-5 (work_ms=3000ms, gap_ms=20ms -> period_ms=3020ms >= 2500ms) must activate Speed-5
+    double ts = 20000.0;
+    for (int i = 0; i < 5; ++i) {
+        NotifyHourlyTick(ts, ts + 3000.0);
+        ts += 3020.0;
+    }
+    if (!g_speed5_active.load(std::memory_order_relaxed)) {
+        printf("[FAIL] FrameGov slow-CPU Speed-5 failed to activate when work=3000ms gap=20ms (streak=%d)\n",
+               g_fast_streak);
         restore();
         return false;
     }
@@ -561,8 +615,43 @@ bool RunFrameGovernorUnitTests() {
         return false;
     }
 
+    // 4. Lockstep GMap/Anim/Render skip across slow-CPU mid-frame gaps (>8ms)
+    {
+        static uint32_t s_orig_gmap_called = 0u;
+        static uint32_t s_orig_anim_called = 0u;
+        static uint32_t s_orig_rndr_called = 0u;
+        s_orig_gmap_called = 0u;
+        s_orig_anim_called = 0u;
+        s_orig_rndr_called = 0u;
+        g_orig_gmap_update = +[](void*, void*, float, void*, uint8_t) noexcept { ++s_orig_gmap_called; };
+        g_orig_anim_update = +[](void*, float) noexcept { ++s_orig_anim_called; };
+        g_orig_render      = +[](void*) noexcept { ++s_orig_rndr_called; };
+        g_gmap_hooked      = true;
+        g_anim_hooked      = true;
+        g_render_hooked    = true;
+        g_last_mp_xfer_tick_ms.store(0ULL, std::memory_order_relaxed);
+        const double now = g_gov.NowMs();
+        g_sgui_decision_valid = true;
+        g_sgui_decision_ms    = now - 20.0;
+        g_sgui_skip_frame     = true;
+        g_sgui_skip_was_bg    = false;
+        g_skip_render_this_frame = false;
+        DetourGraphicalMapUpdate(nullptr, nullptr, 0.016f, nullptr, 0u);
+        g_skip_render_stamp_ms = g_gov.NowMs() - 25.0;
+        DetourEntityAnimUpdate(nullptr, 0.016f);
+        g_skip_render_stamp_ms = g_gov.NowMs() - 35.0;
+        DetourInGameIdlerRender(nullptr);
+        if (s_orig_gmap_called != 0u || s_orig_anim_called != 0u || s_orig_rndr_called != 0u ||
+            g_skip_render_this_frame) {
+            printf("[FAIL] FrameGov lockstep skip broke across slow-CPU frame gap (gmap=%u anim=%u rndr=%u flag=%d)\n",
+                   s_orig_gmap_called, s_orig_anim_called, s_orig_rndr_called, g_skip_render_this_frame ? 1 : 0);
+            restore();
+            return false;
+        }
+    }
+
     restore();
-    printf("[PASS] FrameGovernor unit tests (E-BUG-07 Speed-1/pause decay, E-BUG-09 VSync gating & RAII restore, E-BUG-21 monotonic guard)\n");
+    printf("[PASS] FrameGovernor unit tests (E-BUG-07 Speed-1/pause decay + slow-CPU Speed-5, E-BUG-09 VSync gating & RAII restore, E-BUG-21 monotonic guard, lockstep skip)\n");
     return true;
 }
 

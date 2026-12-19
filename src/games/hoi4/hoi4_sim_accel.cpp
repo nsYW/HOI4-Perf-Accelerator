@@ -64,11 +64,15 @@ const uint8_t* const* g_mod_def_db_slot  = nullptr;
 FnGetDlcMask const*   g_dlc_mask_fn_slot = nullptr;
 FnModGetVal           g_orig_mod_get     = nullptr;
 
+// Packed bit layout of g_mod_flags[id] (DB-invariant; independent of cur_dlc):
+//   0x80: populated valid bit for g_cached_db_ptr
+//   0x10: has_req_dlc (def[0x68] != 0u; requires live (*g_dlc_mask_fn_slot)() check on slow path)
+//   0x01: unconditionally allowed (def[0x68] == 0u; ~95%+ of modifiers)
+//   0x02: clamp [0, 100000] (raw_x60 bit 4)
 constexpr uint32_t kMaxCachedModIds = 8192u;
 alignas(64) uint8_t          g_mod_flags[kMaxCachedModIds]{};
 alignas(64) std::atomic_flag g_mod_flags_reset_lock = ATOMIC_FLAG_INIT;
 std::atomic<const uint8_t*>  g_cached_db_ptr{nullptr};
-std::atomic<uint32_t>        g_cached_dlc_mask{0xFFFFFFFFu};
 ckit::lifecycle::SessionLifecycleBus<16u> g_session_bus;
 std::atomic<uint64_t>                     g_lifecycle_world_resets{0};
 std::atomic<uintptr_t>                    g_last_gs_countries_ptr{0u};
@@ -76,44 +80,37 @@ std::atomic<uintptr_t>                    g_last_gs_tag_idx_ptr{0u};
 
 bool g_mod_hooked = false;
 
-__forceinline void EnsureModFlagsSynced(const uint8_t* db, uint32_t cur_dlc) noexcept {
-    const uint8_t* const prev_db = g_cached_db_ptr.load(std::memory_order_acquire);
-    const uint32_t prev_dlc = g_cached_dlc_mask.load(std::memory_order_relaxed);
-    if (prev_db != db || prev_dlc != cur_dlc) {
+__forceinline void EnsureModFlagsSynced(const uint8_t* db) noexcept {
+    if (g_cached_db_ptr.load(std::memory_order_acquire) != db) {
         while (g_mod_flags_reset_lock.test_and_set(std::memory_order_acquire)) {
             _mm_pause();
         }
-        if (g_cached_db_ptr.load(std::memory_order_relaxed) != db ||
-            g_cached_dlc_mask.load(std::memory_order_relaxed) != cur_dlc) {
+        if (g_cached_db_ptr.load(std::memory_order_relaxed) != db) {
+            g_cached_db_ptr.store(nullptr, std::memory_order_release);
             for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
                 std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
             }
-            g_cached_dlc_mask.store(cur_dlc, std::memory_order_relaxed);
             g_cached_db_ptr.store(db, std::memory_order_release);
         }
         g_mod_flags_reset_lock.clear(std::memory_order_release);
     }
 }
 
-__forceinline void PublishModFlagLocked(uint32_t id, uint8_t fl, const uint8_t* db, uint32_t cur_dlc) noexcept {
+__forceinline void PublishModFlagLocked(uint32_t id, uint8_t fl, const uint8_t* db) noexcept {
     if (id >= kMaxCachedModIds) return;
     while (g_mod_flags_reset_lock.test_and_set(std::memory_order_acquire)) {
         _mm_pause();
     }
-    if (g_cached_db_ptr.load(std::memory_order_relaxed) == db &&
-        g_cached_dlc_mask.load(std::memory_order_relaxed) == cur_dlc) {
+    if (g_cached_db_ptr.load(std::memory_order_relaxed) == db) {
         std::atomic_ref<uint8_t>(g_mod_flags[id]).store(fl, std::memory_order_release);
     }
     g_mod_flags_reset_lock.clear(std::memory_order_release);
 }
 
-__forceinline bool IsModFlagsCacheFresh() noexcept {
+__forceinline bool IsModDbFresh() noexcept {
     if (!g_mod_def_db_slot) return false;
     const uint8_t* const db = *g_mod_def_db_slot;
-    if (!db || g_cached_db_ptr.load(std::memory_order_acquire) != db) return false;
-    const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-    const uint32_t cur_dlc = fn ? fn() : 0u;
-    return g_cached_dlc_mask.load(std::memory_order_relaxed) == cur_dlc;
+    return db != nullptr && db == g_cached_db_ptr.load(std::memory_order_acquire);
 }
 
 __declspec(noinline) int64_t* ResolveAndApplyModSlow(
@@ -122,17 +119,28 @@ __declspec(noinline) int64_t* ResolveAndApplyModSlow(
     if (!db) {
         return g_orig_mod_get ? g_orig_mod_get(mod, out, id) : (*out = 0, out);
     }
-    const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-    const uint32_t cur_dlc = fn ? fn() : 0u;
-    EnsureModFlagsSynced(db, cur_dlc);
+    EnsureModFlagsSynced(db);
 
-    const uint8_t* const def = db + static_cast<int64_t>(id) * 0x78;
+    const uint8_t* const def = db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL;
     const uint32_t req_dlc = *reinterpret_cast<const uint32_t*>(def + 0x68);
-    const bool allowed = (req_dlc == 0u) || ((cur_dlc & req_dlc) != 0u);
+    bool allowed = true;
+    if (req_dlc != 0u) {
+        const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
+        const uint32_t cur_dlc = fn ? fn() : 0u;
+        allowed = (cur_dlc & req_dlc) != 0u;
+    }
     const uint32_t raw_flags = *reinterpret_cast<const uint32_t*>(def + 0x60);
-    const bool clamp = ((raw_flags >> 4) & 1u) != 0;
-    const uint8_t fl = static_cast<uint8_t>(0x80u | (allowed ? 0x01u : 0x00u) | (clamp ? 0x02u : 0x00u));
-    PublishModFlagLocked(id, fl, db, cur_dlc);
+    const bool clamp = ((raw_flags >> 4u) & 1u) != 0u;
+    if (id < kMaxCachedModIds) {
+        const uint8_t existing = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
+        if ((existing & 0x80u) == 0u) {
+            const uint8_t fl = static_cast<uint8_t>(
+                0x80u |
+                (req_dlc != 0u ? 0x10u : 0x01u) |
+                (clamp ? 0x02u : 0x00u));
+            PublishModFlagLocked(id, fl, db);
+        }
+    }
     if (!allowed) {
         *out = 0;
         return out;
@@ -147,20 +155,19 @@ __declspec(noinline) int64_t* ResolveAndApplyModSlow(
 
 __forceinline int64_t* ApplyCachedOrSlowMod(
     const CModifierView* mod, int64_t* out, uint32_t id, int64_t raw_val) noexcept {
-    if (id < kMaxCachedModIds && IsModFlagsCacheFresh()) {
-        const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
-        if (fl & 0x80u) {
-            if ((fl & 0x01u) == 0u) {
-                *out = 0;
+    if (id < kMaxCachedModIds && g_mod_def_db_slot) {
+        const uint8_t* const db = *g_mod_def_db_slot;
+        if (db && db == g_cached_db_ptr.load(std::memory_order_acquire)) {
+            const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
+            if ((fl & 0x91u) == 0x81u) {
+                int64_t val = raw_val;
+                if (fl & 0x02u) {
+                    if (val < 0) val = 0;
+                    else if (val > 100000) val = 100000;
+                }
+                *out = val;
                 return out;
             }
-            int64_t val = raw_val;
-            if (fl & 0x02u) {
-                if (val < 0) val = 0;
-                else if (val > 100000) val = 100000;
-            }
-            *out = val;
-            return out;
         }
     }
     return ResolveAndApplyModSlow(mod, out, id, raw_val);
@@ -1814,17 +1821,28 @@ bool g_unit_supply_scan_hooked = false;
 __declspec(noinline) bool IsModIdAllowedSlow(uint32_t id) noexcept {
     const uint8_t* const db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
     if (!db) return true;
-    const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-    const uint32_t cur_dlc = fn ? fn() : 0u;
-    EnsureModFlagsSynced(db, cur_dlc);
+    EnsureModFlagsSynced(db);
 
-    const uint8_t* const def = db + static_cast<int64_t>(id) * 0x78;
+    const uint8_t* const def = db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL;
     const uint32_t req_dlc = *reinterpret_cast<const uint32_t*>(def + 0x68);
-    const bool allowed = (req_dlc == 0u) || ((cur_dlc & req_dlc) != 0u);
-    const uint32_t raw_flags = *reinterpret_cast<const uint32_t*>(def + 0x60);
-    const bool clamp = ((raw_flags >> 4) & 1u) != 0;
-    const uint8_t fl = static_cast<uint8_t>(0x80u | (allowed ? 0x01u : 0x00u) | (clamp ? 0x02u : 0x00u));
-    PublishModFlagLocked(id, fl, db, cur_dlc);
+    bool allowed = true;
+    if (req_dlc != 0u) {
+        const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
+        const uint32_t cur_dlc = fn ? fn() : 0u;
+        allowed = (cur_dlc & req_dlc) != 0u;
+    }
+    if (id < kMaxCachedModIds) {
+        const uint8_t existing = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
+        if ((existing & 0x80u) == 0u) {
+            const uint32_t raw_flags = *reinterpret_cast<const uint32_t*>(def + 0x60);
+            const bool clamp = ((raw_flags >> 4u) & 1u) != 0u;
+            const uint8_t fl = static_cast<uint8_t>(
+                0x80u |
+                (req_dlc != 0u ? 0x10u : 0x01u) |
+                (clamp ? 0x02u : 0x00u));
+            PublishModFlagLocked(id, fl, db);
+        }
+    }
     return allowed;
 }
 
@@ -1832,7 +1850,7 @@ void* __fastcall DetourUnitNeedSupplyScan(const uint8_t* container) noexcept {
     const uint8_t* const* outer     = *reinterpret_cast<const uint8_t* const* const*>(container + 0x18);
     const int32_t         outer_cnt = *reinterpret_cast<const int32_t*>(container + 0x24);
     const uint8_t* const* outer_end = outer + static_cast<int64_t>(outer_cnt);
-    const bool flags_fresh = IsModFlagsCacheFresh();
+    const bool db_fresh = IsModDbFresh();
 
     for (; outer != outer_end; ++outer) {
         const uint8_t* const grp       = *outer;
@@ -1857,11 +1875,10 @@ void* __fastcall DetourUnitNeedSupplyScan(const uint8_t* container) noexcept {
                 const ModEntry* const mend = m + static_cast<int64_t>(mcnt);
                 for (; m != mend; ++m) {
                     const uint32_t id = m->id;
-                    if (flags_fresh && id < kMaxCachedModIds) {
+                    if (db_fresh && id < kMaxCachedModIds) {
                         const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
-                        if (fl & 0x80u) {
-                            if (fl & 0x01u) return const_cast<uint8_t*>(unit);
-                            continue;
+                        if ((fl & 0x91u) == 0x81u) {
+                            return const_cast<uint8_t*>(unit);
                         }
                     }
                     if (IsModIdAllowedSlow(id)) return const_cast<uint8_t*>(unit);
@@ -5801,18 +5818,18 @@ inline uint64_t FingerprintBoolChildren(const uint8_t* const* arr, int32_t count
 }
 
 struct FormulaJitSlot {
-    std::atomic<uintptr_t> jit_fn{0};
-    std::atomic<uint32_t>  seq{0};
-    uint32_t               pad_          = 0;
-    uintptr_t              formula_ptr   = 0;
-    int64_t                base_val      = 0;
-    uintptr_t              nodes_ptr     = 0;
-    uint64_t               nodes_fp      = 0;
-    uint64_t               session_epoch = 0;
-    int32_t                node_count    = 0;
-    uint32_t               pad2_         = 0;
-    std::atomic<uintptr_t> failed_ptr{0};
-    std::atomic<uint64_t>  failed_epoch{0};
+    std::atomic<uintptr_t>           jit_fn{0};
+    std::atomic<uint32_t>            seq{0};
+    uint32_t                         pad_          = 0;
+    uintptr_t                        formula_ptr   = 0;
+    int64_t                          base_val      = 0;
+    uintptr_t                        nodes_ptr     = 0;
+    uint64_t                         session_epoch = 0;
+    int32_t                          node_count    = 0;
+    uint32_t                         pad2_         = 0;
+    ckit::dbsp::ClosedSourceIvmGuard nodes_guard{};
+    std::atomic<uintptr_t>           failed_ptr{0};
+    std::atomic<uint64_t>            failed_epoch{0};
 };
 
 alignas(64) FormulaJitSlot        g_formula_jit_cache[kFormulaJitSlots]{};
@@ -5905,7 +5922,12 @@ int64_t* __fastcall SvFormulaJitCold(const void* formula, int64_t* out_val, void
                     fdesc.node_count       = static_cast<uint32_t>(ncount);
                     if (nfp != 0ULL) {
                         if (auto fn = ckit::jit::CompileFormulaToX64(fdesc)) {
-                            compiled_fn = reinterpret_cast<uintptr_t>(fn);
+                            const uint64_t verify_nfp = (ncount > 0)
+                                ? FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)
+                                : 1ULL;
+                            if (verify_nfp == nfp) {
+                                compiled_fn = reinterpret_cast<uintptr_t>(fn);
+                            }
                         }
                     }
                 }
@@ -5915,9 +5937,12 @@ int64_t* __fastcall SvFormulaJitCold(const void* formula, int64_t* out_val, void
                     sl.formula_ptr   = fp;
                     sl.base_val      = base_val;
                     sl.nodes_ptr     = nodes_p;
-                    sl.nodes_fp      = nfp;
                     sl.session_epoch = lock_epoch;
                     sl.node_count    = ncount;
+                    sl.nodes_guard.Capture(reinterpret_cast<const void*>(nodes_p),
+                                           static_cast<uint32_t>(ncount),
+                                           sizeof(void*),
+                                           static_cast<uint32_t>(ncount));
                     sl.jit_fn.store(compiled_fn, std::memory_order_release);
                     sl.seq.store(seq0 + 2u, std::memory_order_release);
                     g_formula_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
@@ -5942,7 +5967,7 @@ int64_t* __fastcall SvFormulaJitCold(const void* formula, int64_t* out_val, void
                 const int32_t   s_nc     = sl_now.node_count;
                 const int64_t   s_bv     = sl_now.base_val;
                 const uintptr_t s_np     = sl_now.nodes_ptr;
-                const uint64_t  s_nfp    = sl_now.nodes_fp;
+                const ckit::dbsp::ClosedSourceIvmGuard s_guard = sl_now.nodes_guard;
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (sl_now.seq.load(std::memory_order_relaxed) == seq1 &&
                     fn_now > 1u &&
@@ -5952,7 +5977,10 @@ int64_t* __fastcall SvFormulaJitCold(const void* formula, int64_t* out_val, void
                     s_bv == *reinterpret_cast<const int64_t*>(f + 0x18) &&
                     s_np == nodes_p &&
                     (ncount == 0 || (nodes_p >= 0x10000ULL &&
-                     s_nfp == FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)))) {
+                     s_guard.Matches(reinterpret_cast<const void*>(nodes_p),
+                                     static_cast<uint32_t>(ncount),
+                                     sizeof(void*),
+                                     static_cast<uint32_t>(ncount))))) {
                     return reinterpret_cast<ckit::jit::JitFormulaFn>(fn_now)(formula, out_val, scope_ctx);
                 }
             }
@@ -5987,7 +6015,7 @@ int64_t* __fastcall DetourSvFormulaEval(const void* formula, int64_t* out_val, v
         const int32_t   s_nc    = sl.node_count;
         const int64_t   s_bv    = sl.base_val;
         const uintptr_t s_np    = sl.nodes_ptr;
-        const uint64_t  s_nfp   = sl.nodes_fp;
+        const ckit::dbsp::ClosedSourceIvmGuard s_guard = sl.nodes_guard;
         std::atomic_thread_fence(std::memory_order_acquire);
         if (sl.seq.load(std::memory_order_relaxed) == seq1) {
             if (fn > 1u &&
@@ -5996,7 +6024,10 @@ int64_t* __fastcall DetourSvFormulaEval(const void* formula, int64_t* out_val, v
                 s_nc == ncount &&
                 s_bv == *reinterpret_cast<const int64_t*>(f + 0x18) &&
                 s_np == nodes_p &&
-                s_nfp == FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)) {
+                s_guard.Matches(reinterpret_cast<const void*>(nodes_p),
+                                static_cast<uint32_t>(ncount),
+                                sizeof(void*),
+                                static_cast<uint32_t>(ncount))) {
                 return reinterpret_cast<ckit::jit::JitFormulaFn>(fn)(formula, out_val, scope_ctx);
             }
             if (fn == 0u || s_epoch != cur_epoch) {
@@ -9588,11 +9619,10 @@ void OnSessionReadOnlyReset() noexcept {
     while (g_mod_flags_reset_lock.test_and_set(std::memory_order_acquire)) {
         _mm_pause();
     }
+    g_cached_db_ptr.store(nullptr, std::memory_order_release);
     for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
         std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
     }
-    g_cached_db_ptr.store(nullptr, std::memory_order_release);
-    g_cached_dlc_mask.store(0xFFFFFFFFu, std::memory_order_release);
     g_mod_flags_reset_lock.clear(std::memory_order_release);
 
     AcquireSRWLockExclusive(&g_formula_jit_lock);
@@ -9602,6 +9632,7 @@ void OnSessionReadOnlyReset() noexcept {
         sl.seq.store(seq0 + 1u, std::memory_order_release);
         sl.jit_fn.store(0u, std::memory_order_relaxed);
         sl.session_epoch = 0u;
+        sl.nodes_guard   = ckit::dbsp::ClosedSourceIvmGuard{};
         sl.failed_ptr.store(0u, std::memory_order_relaxed);
         sl.failed_epoch.store(0u, std::memory_order_relaxed);
         sl.seq.store(seq0 + 2u, std::memory_order_release);
@@ -9922,9 +9953,7 @@ void NotifyHourlyTickSimCaches() noexcept {
 void RefreshModifierShadowIfNeeded() noexcept {
     if ((!g_mod_hooked && !g_unit_supply_scan_hooked) || !g_mod_def_db_slot) return;
     const uint8_t* const cur_db = *g_mod_def_db_slot;
-    const FnGetDlcMask fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
-    const uint32_t cur_dlc = fn ? fn() : 0u;
-    EnsureModFlagsSynced(cur_db, cur_dlc);
+    EnsureModFlagsSynced(cur_db);
 }
 
 bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
@@ -15421,7 +15450,6 @@ bool RunSimAccelUnitTests() {
 
     {
         g_cached_db_ptr.store(db_ptr, std::memory_order_release);
-        g_cached_dlc_mask.store(dlc_fn(), std::memory_order_release);
         for (uint32_t i = 0u; i < 128u; ++i) g_mod_flags[i] = 0x81u;
         ModEntry mod_buf[65]{};
         for (int32_t n = 1; n <= 65; ++n) {
@@ -15446,7 +15474,6 @@ bool RunSimAccelUnitTests() {
         }
         std::memset(g_mod_flags, 0, 128);
         g_cached_db_ptr.store(nullptr, std::memory_order_release);
-        g_cached_dlc_mask.store(0xFFFFFFFFu, std::memory_order_release);
     }
 
     {
@@ -16036,18 +16063,26 @@ bool RunSimAccelUnitTests() {
             return false;
         }
 
-        // B1-BUG-04: db/dlc change invalidates cached g_mod_flags on fast path
+        // B1-BUG-04: db/dlc change invalidates cached g_mod_flags on fast path, while req_dlc==0 makes 0 DLC calls
         alignas(64) uint8_t db_a[8 * 0x78]{};
         alignas(64) uint8_t db_b[8 * 0x78]{};
+        *reinterpret_cast<uint32_t*>(db_a + 2 * 0x78 + 0x68) = 0x02u; // DLC-gated mod in db_a
         *reinterpret_cast<uint32_t*>(db_b + 1 * 0x78 + 0x60) = (1u << 4); // clamp enabled in db_b
         const uint8_t* cur_db_p = db_a;
-        FnGetDlcMask cur_dlc_fn = &FakeDlcMaskFn;
+        static uint32_t s_b1_dlc = 0x05u;
+        static uint32_t s_b1_dlc_calls = 0u;
+        s_b1_dlc = 0x05u;
+        s_b1_dlc_calls = 0u;
+        FnGetDlcMask cur_dlc_fn = +[]() noexcept -> uint32_t {
+            ++s_b1_dlc_calls;
+            return s_b1_dlc;
+        };
         const auto saved_db_s = g_mod_def_db_slot;
         const auto saved_dl_s = g_dlc_mask_fn_slot;
         g_mod_def_db_slot  = &cur_db_p;
         g_dlc_mask_fn_slot = &cur_dlc_fn;
-        ModEntry me[1]{{1u, 0u, 250000LL}};
-        CModifierView mv{me, 1, 1};
+        ModEntry me[2]{{1u, 0u, 250000LL}, {2u, 0u, 77777LL}};
+        CModifierView mv{me, 2, 2};
         int64_t mv_out = 0;
         DetourModifierGetValue(&mv, &mv_out, 1u);
         if (mv_out != 250000LL) {
@@ -16055,8 +16090,29 @@ bool RunSimAccelUnitTests() {
             printf("[FAIL] B1-BUG-04 initial db_a eval mismatch\n");
             return false;
         }
+        DetourModifierGetValue(&mv, &mv_out, 1u);
+        if (mv_out != 250000LL || s_b1_dlc_calls != 0u) {
+            g_mod_def_db_slot = saved_db_s; g_dlc_mask_fn_slot = saved_dl_s;
+            printf("[FAIL] B1-BUG-04 req_dlc==0 fast path unexpectedly called dlc_fn (%u calls)\n", s_b1_dlc_calls);
+            return false;
+        }
+        DetourModifierGetValue(&mv, &mv_out, 2u);
+        if (mv_out != 0LL) {
+            g_mod_def_db_slot = saved_db_s; g_dlc_mask_fn_slot = saved_dl_s;
+            printf("[FAIL] B1-BUG-04 dlc-gated mod initially allowed\n");
+            return false;
+        }
+        s_b1_dlc = 0x07u;
+        DetourModifierGetValue(&mv, &mv_out, 2u);
+        if (mv_out != 77777LL) {
+            g_mod_def_db_slot = saved_db_s; g_dlc_mask_fn_slot = saved_dl_s;
+            printf("[FAIL] B1-BUG-04 dynamic dlc change not observed\n");
+            return false;
+        }
         cur_db_p = db_b;
         DetourModifierGetValue(&mv, &mv_out, 1u);
+        std::memset(g_mod_flags, 0, 8);
+        g_cached_db_ptr.store(nullptr, std::memory_order_release);
         g_mod_def_db_slot  = saved_db_s;
         g_dlc_mask_fn_slot = saved_dl_s;
         if (mv_out != 100000LL) {
