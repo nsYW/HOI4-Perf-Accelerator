@@ -32,35 +32,78 @@ struct alignas(64) MdStatShard {
 static_assert(sizeof(MdStatShard) == 64u);
 
 alignas(64) MdStatShard   g_md_stat_shards[kMdStatShards]{};
-std::atomic<uint32_t>     g_md_next_stat_shard{0u};
-thread_local MdStatShard* t_md_shard = nullptr;
+alignas(64) MdStatShard   g_md_overflow_shard{};
+std::atomic<uint64_t>     g_md_shard_mask[2]{ {0ULL}, {0ULL} };
 
-// Non-atomic telemetry counters updated by serial mid-function W^X near-stubs (zero LOCK prefix).
-alignas(64) uint64_t      g_naval_spot_skips_raw = 0u;
-alignas(64) uint64_t      g_army_loop_uaf_rescues_raw = 0u;
+struct TlsMdShardHandle {
+    MdStatShard* shard       = nullptr;
+    int32_t      slot_idx    = -1;
+    bool         is_overflow = false;
+
+    ~TlsMdShardHandle() noexcept {
+        if (slot_idx >= 0) {
+            const uint32_t word = static_cast<uint32_t>(slot_idx) >> 6u;
+            const uint64_t bit  = 1ULL << (static_cast<uint32_t>(slot_idx) & 63u);
+            g_md_shard_mask[word].fetch_and(~bit, std::memory_order_release);
+            slot_idx = -1;
+            shard    = nullptr;
+        }
+    }
+};
+thread_local TlsMdShardHandle t_md_shard_handle{};
+
+// Atomic telemetry counters updated by near-stubs (LOCK INC) or parallel workers.
+alignas(64) std::atomic<uint64_t> g_naval_spot_skips{0u};
+alignas(64) std::atomic<uint64_t> g_army_loop_uaf_rescues{0u};
+static_assert(std::atomic<uint64_t>::is_always_lock_free && sizeof(std::atomic<uint64_t>) == 8u);
 
 std::atomic<uint32_t>     g_md_hooks_installed{0u};
 std::atomic<uint32_t>     g_md_hooks_failed{0u};
 alignas(64) std::atomic<uint32_t> g_md_session_epoch{1u};
 
-__declspec(noinline) MdStatShard* InitLocalStatsSlow() noexcept {
-    const uint32_t id =
-        g_md_next_stat_shard.fetch_add(1u, std::memory_order_relaxed) & (kMdStatShards - 1u);
-    MdStatShard* const shard = &g_md_stat_shards[id];
-    t_md_shard = shard;
-    return shard;
-}
-
-__forceinline MdStatShard& LocalStats() noexcept {
-    MdStatShard* shard = t_md_shard;
-    if (shard == nullptr) {
-        shard = InitLocalStatsSlow();
+__declspec(noinline) TlsMdShardHandle& InitLocalStatsSlow() noexcept {
+    for (uint32_t w = 0u; w < 2u; ++w) {
+        uint64_t cur = g_md_shard_mask[w].load(std::memory_order_acquire);
+        while (~cur != 0ULL) {
+            unsigned long bit_idx = 0u;
+            _BitScanForward64(&bit_idx, ~cur);
+            const uint64_t desired = cur | (1ULL << bit_idx);
+            if (g_md_shard_mask[w].compare_exchange_weak(
+                    cur, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                const uint32_t id = (w << 6u) + static_cast<uint32_t>(bit_idx);
+                t_md_shard_handle.shard       = &g_md_stat_shards[id];
+                t_md_shard_handle.slot_idx    = static_cast<int32_t>(id);
+                t_md_shard_handle.is_overflow = false;
+                return t_md_shard_handle;
+            }
+        }
     }
-    return *shard;
+    t_md_shard_handle.shard       = &g_md_overflow_shard;
+    t_md_shard_handle.slot_idx    = -1;
+    t_md_shard_handle.is_overflow = true;
+    return t_md_shard_handle;
 }
 
-__forceinline void IncStat(std::atomic<uint64_t>& counter) noexcept {
-    counter.store(counter.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+__forceinline TlsMdShardHandle& LocalStatsHandle() noexcept {
+    if (t_md_shard_handle.shard == nullptr) {
+        return InitLocalStatsSlow();
+    }
+    return t_md_shard_handle;
+}
+
+__forceinline void AddStat(const TlsMdShardHandle& h,
+                           std::atomic<uint64_t> MdStatShard::* field,
+                           uint64_t delta) noexcept {
+    std::atomic<uint64_t>& counter = h.shard->*field;
+    if (h.is_overflow) {
+        counter.fetch_add(delta, std::memory_order_relaxed);
+    } else {
+        counter.store(counter.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+    }
+}
+
+__forceinline void IncStatField(std::atomic<uint64_t> MdStatShard::* field) noexcept {
+    AddStat(LocalStatsHandle(), field, 1u);
 }
 
 __forceinline bool InstallOneInlineHook(uintptr_t base,
@@ -97,7 +140,7 @@ __forceinline bool MemEquals(const uint8_t* p, const uint8_t* pat, size_t n) noe
 }
 
 __forceinline bool EquipPoolDataAllZeroSse2(const uint8_t* data, int32_t n) noexcept {
-    if (n <= 0) {
+    if (n <= 0 || data == nullptr) {
         return true;
     }
     if (*reinterpret_cast<const int64_t*>(data + 8) != 0LL) {
@@ -139,12 +182,6 @@ using FnIsTmplUsable        = uint8_t(__fastcall*)(void* validator, void* tmpl, 
 using FnRoleEntryAllowed    = uint8_t(__fastcall*)(void* entry, void* ctry_tag);
 using FnRoleEntryScoreFp    = int64_t*(__fastcall*)(void* entry, int64_t* out, void* arg);
 
-struct RoleEntryCache {
-    uint8_t state;
-    double  d1;
-    double  d3;
-};
-
 FnAiRoleTemplateScore g_orig_ai_role_template_score = nullptr;
 FnPtrToPtr            g_fn_ai_get_tag               = nullptr;
 FnPtrToU8Ptr          g_fn_ai_get_country           = nullptr;
@@ -182,15 +219,25 @@ void* ScoreAiRoleTemplatesLazy(uint8_t* const* templates,
                                double* out_template_score,
                                const AiRoleScoringCallbacks& cb,
                                uint64_t* out_cache_hits) noexcept {
-    if (template_cnt <= 0) {
+    if (template_cnt <= 0 || role_entry_cnt <= 0) {
         return nullptr;
     }
 
     constexpr int32_t kStackCacheCap = 256;
-    RoleEntryCache stack_cache[kStackCacheCap];
-    thread_local std::vector<RoleEntryCache> tls_cache;
-    thread_local bool t_role_tls_busy = false;
-    std::vector<RoleEntryCache> fallback_cache;
+    uint8_t stack_states[kStackCacheCap];
+    double  stack_d1[kStackCacheCap];
+    double  stack_d3[kStackCacheCap];
+
+    struct RoleCacheTls {
+        std::vector<uint8_t> states;
+        std::vector<double>  d1;
+        std::vector<double>  d3;
+        bool                 busy = false;
+    };
+    thread_local RoleCacheTls tls_cache;
+    std::vector<uint8_t> fallback_states;
+    std::vector<double>  fallback_d1;
+    std::vector<double>  fallback_d3;
 
     struct TlsBusyGuard {
         bool* flag = nullptr;
@@ -201,36 +248,56 @@ void* ScoreAiRoleTemplatesLazy(uint8_t* const* templates,
         }
     } tls_guard{};
 
-    RoleEntryCache* cache = nullptr;
-    if (role_entry_cnt > 0) {
-        if (role_entry_cnt <= kStackCacheCap) {
-            cache = stack_cache;
-        } else if (!t_role_tls_busy) {
-            t_role_tls_busy = true;
-            tls_guard.flag = &t_role_tls_busy;
-            if (tls_cache.size() < static_cast<size_t>(role_entry_cnt)) {
-                tls_cache.resize(static_cast<size_t>(role_entry_cnt));
-            }
-            cache = tls_cache.data();
-        } else {
-            fallback_cache.resize(static_cast<size_t>(role_entry_cnt));
-            cache = fallback_cache.data();
+    uint8_t* states = nullptr;
+    double*  d1_arr = nullptr;
+    double*  d3_arr = nullptr;
+    if (role_entry_cnt <= kStackCacheCap) {
+        states = stack_states;
+        d1_arr = stack_d1;
+        d3_arr = stack_d3;
+    } else if (!tls_cache.busy) {
+        tls_cache.busy = true;
+        tls_guard.flag = &tls_cache.busy;
+        const size_t need = static_cast<size_t>(role_entry_cnt);
+        if (tls_cache.states.size() < need) {
+            tls_cache.states.resize(need);
+            tls_cache.d1.resize(need);
+            tls_cache.d3.resize(need);
         }
-        std::memset(cache, 0, static_cast<size_t>(role_entry_cnt) * sizeof(RoleEntryCache));
+        states = tls_cache.states.data();
+        d1_arr = tls_cache.d1.data();
+        d3_arr = tls_cache.d3.data();
+    } else {
+        const size_t need = static_cast<size_t>(role_entry_cnt);
+        fallback_states.resize(need);
+        fallback_d1.resize(need);
+        fallback_d3.resize(need);
+        states = fallback_states.data();
+        d1_arr = fallback_d1.data();
+        d3_arr = fallback_d3.data();
     }
+    std::memset(states, 0, static_cast<size_t>(role_entry_cnt));
 
     uint64_t local_hits = 0u;
     uint8_t bl = ignore_role_tags;
+    uint64_t tested_mask[4]{};
 
     for (;;) {
         void* best_tmpl = nullptr;
         double best_score = 0.0;
 
         for (int32_t ti = 0; ti < template_cnt; ++ti) {
+            if (bl != 0u && ti < 256 &&
+                (tested_mask[ti >> 6] & (1ULL << (ti & 63))) != 0ULL) {
+                continue;
+            }
             uint8_t* const tmpl = templates[ti];
             if (bl == 0u) {
                 if (cb.has_tag_overlap(tmpl, role_tags, role_tag_cnt, cb.ctx) == 0u) {
                     continue;
+                }
+                if (ti < 256) {
+                    tested_mask[ti >> 6] |= (1ULL << (ti & 63));
                 }
             }
             if (cb.is_tmpl_usable(tmpl_validator, tmpl, cb.ctx) == 0u) {
@@ -242,29 +309,29 @@ void* ScoreAiRoleTemplatesLazy(uint8_t* const* templates,
 
             for (int32_t ki = 0; ki < role_entry_cnt; ++ki) {
                 uint8_t* const entry = role_entries[ki];
-                RoleEntryCache& slot = cache[ki];
+                uint8_t st = states[ki];
 
-                if (slot.state == 0u) {
+                if (st == 0u) {
                     if (cb.v9_enabled(entry, cb.ctx) == 0u ||
                         cb.is_allowed(entry, ctry_tag, cb.ctx) == 0u) {
-                        slot.state = 1u;
+                        states[ki] = 1u;
                         continue;
                     }
                     const int64_t raw1 = cb.ctry_weight(entry, ctry_tag, cb.ctx);
                     const float f1 = static_cast<float>(raw1) / fp_scale;
                     const double d1 = static_cast<double>(f1);
                     if (d1 <= 0.0) {
-                        slot.state = 1u;
+                        states[ki] = 1u;
                         continue;
                     }
                     const int64_t raw3 = *reinterpret_cast<const int64_t*>(entry + 0x230);
                     const float f3 = static_cast<float>(raw3) / fp_scale;
-                    slot.d1 = d1;
-                    slot.d3 = static_cast<double>(f3);
-                    slot.state = 2u;
+                    d1_arr[ki] = d1;
+                    d3_arr[ki] = static_cast<double>(f3);
+                    states[ki] = 2u;
                 } else {
                     ++local_hits;
-                    if (slot.state == 1u) {
+                    if (st == 1u) {
                         continue;
                     }
                 }
@@ -276,7 +343,7 @@ void* ScoreAiRoleTemplatesLazy(uint8_t* const* templates,
                     continue;
                 }
 
-                const double score = (d2 * slot.d1) * slot.d3;
+                const double score = (d2 * d1_arr[ki]) * d3_arr[ki];
                 if (score > best_score || best_tmpl == nullptr) {
                     best_score = score;
                     best_tmpl = tmpl;
@@ -366,9 +433,7 @@ void* __fastcall DetourAiRoleTemplateScore(uint8_t* self,
     uint8_t* const ctry = g_fn_ai_get_country(ctry_tag);
     void* const tmpl_validator = *reinterpret_cast<void**>(ctry + 0xF68);
 
-    void* const* owner_vtbl2 = *reinterpret_cast<void* const* const*>(owner);
-    void* const obj2 = reinterpret_cast<FnVtbl0RetPtr>(owner_vtbl2[1])(owner);
-    void* const owner_sub = g_fn_ai_get_owner_sub(obj2);
+    void* const owner_sub = g_fn_ai_get_owner_sub(obj1);
     uint8_t* const dlc_state = g_fn_ai_get_dlc_state(owner_sub);
     if (!dlc_state || *reinterpret_cast<const uint64_t*>(dlc_state + g_off_ai_dlc_flag) == 0ULL) {
         return g_orig_ai_role_template_score(
@@ -399,13 +464,28 @@ void* __fastcall DetourAiRoleTemplateScore(uint8_t* self,
         g_ai_role_fp_scale, ignore_role_tags, g_off_ai_tmpl_flag,
         out_best_score, out_template_score, kLiveCb, &hits);
     if (hits != 0u) {
-        auto& st = LocalStats().ai_role_cache_hits;
-        st.store(st.load(std::memory_order_relaxed) + hits, std::memory_order_relaxed);
+        AddStat(LocalStatsHandle(), &MdStatShard::ai_role_cache_hits, hits);
     }
     return res;
 }
 
-bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
+struct AiRoleScorerBindings {
+    uint32_t           off_dlc_flag        = 0u;
+    uint32_t           off_tmpl_flag       = 0u;
+    float              fp_scale            = 100000.0f;
+    FnPtrToPtr         fn_get_tag          = nullptr;
+    FnPtrToU8Ptr       fn_get_country      = nullptr;
+    FnPtrToPtr         fn_get_owner_sub    = nullptr;
+    FnPtrToU8Ptr       fn_get_dlc_state    = nullptr;
+    FnPtrToU8Ptr       fn_get_tmpl_tags    = nullptr;
+    FnIsTmplUsable     fn_is_tmpl_usable   = nullptr;
+    FnRoleEntryAllowed fn_role_allowed     = nullptr;
+    FnRoleEntryScoreFp fn_role_ctry_weight = nullptr;
+    FnRoleEntryScoreFp fn_role_tmpl_score  = nullptr;
+};
+
+bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva, AiRoleScorerBindings& out) noexcept {
+    out = AiRoleScorerBindings{};
     if (!fn_rva) return false;
     uint8_t code[0x360]{};
     if (!eng::patch::SafeReadBytes(base + fn_rva, code, sizeof(code))) {
@@ -420,14 +500,39 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     uint32_t dec_tmpl_flag = 0u;
     bool seen_cvtsi230 = false;
     uint32_t dec_dlc_flag = 0u;
+    bool seen_ctry_f68 = false;
+    bool seen_self_370 = false;
+    bool seen_self_370_lea = false;
+    bool seen_self_37c = false;
+    bool seen_role_1a8 = false;
+    bool seen_role_1a8_lea = false;
+    bool seen_role_1b4 = false;
 
     size_t off = 0u;
     while (off < sizeof(code)) {
+        if (code[off] == 0xCCu && (off + 1u >= sizeof(code) || code[off + 1u] == 0xCCu)) {
+            break;
+        }
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + off, sizeof(code) - off);
         if (ins.len == 0u || off + ins.len > sizeof(code)) {
             break;
         }
         const uint8_t* p = code + off;
+        if (ins.disp_size == 4u) {
+            if (ins.disp32 == 0xF68) {
+                seen_ctry_f68 = true;
+            } else if (ins.disp32 == 0x370) {
+                seen_self_370 = true;
+                if (p[ins.opcode_off] == 0x8Du) seen_self_370_lea = true;
+            } else if (ins.disp32 == 0x37C) {
+                seen_self_37c = true;
+            } else if (ins.disp32 == 0x1A8) {
+                seen_role_1a8 = true;
+                if (p[ins.opcode_off] == 0x8Du) seen_role_1a8_lea = true;
+            } else if (ins.disp32 == 0x1B4) {
+                seen_role_1b4 = true;
+            }
+        }
         // cmp qword ptr [rax+disp32], r12 -> 4C 39 A0 <disp32> right after calls[3] (dlc_state)
         if (!dec_dlc_flag && call_n == 4u && ins.len == 7u &&
             p[0] == 0x4Cu && p[1] == 0x39u && p[2] == 0xA0u &&
@@ -463,6 +568,10 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     if (call_n < 9u || !fp_const_rva || !seen_v9_call || !dec_tmpl_flag || !seen_cvtsi230 || !dec_dlc_flag) {
         return false;
     }
+    if (!seen_ctry_f68 || !seen_self_370 || !(seen_self_37c || seen_self_370_lea) ||
+        !seen_role_1a8 || !(seen_role_1b4 || seen_role_1a8_lea)) {
+        return false;
+    }
     if (!(call_offs[5] < call_offs[6] && call_offs[6] < call_offs[7] && call_offs[7] < call_offs[8])) {
         return false;
     }
@@ -473,19 +582,34 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         return false;
     }
 
-    g_off_ai_dlc_flag        = dec_dlc_flag;
-    g_off_ai_tmpl_flag       = dec_tmpl_flag;
-    g_ai_role_fp_scale       = scale_val;
-    g_fn_ai_get_tag          = reinterpret_cast<FnPtrToPtr>(base + calls[0]);
-    g_fn_ai_get_country      = reinterpret_cast<FnPtrToU8Ptr>(base + calls[1]);
-    g_fn_ai_get_owner_sub    = reinterpret_cast<FnPtrToPtr>(base + calls[2]);
-    g_fn_ai_get_dlc_state    = reinterpret_cast<FnPtrToU8Ptr>(base + calls[3]);
-    g_fn_ai_get_tmpl_tags    = reinterpret_cast<FnPtrToU8Ptr>(base + calls[4]);
-    g_fn_ai_is_tmpl_usable   = reinterpret_cast<FnIsTmplUsable>(base + calls[5]);
-    g_fn_ai_role_allowed     = reinterpret_cast<FnRoleEntryAllowed>(base + calls[6]);
-    g_fn_ai_role_ctry_weight = reinterpret_cast<FnRoleEntryScoreFp>(base + calls[7]);
-    g_fn_ai_role_tmpl_score  = reinterpret_cast<FnRoleEntryScoreFp>(base + calls[8]);
+    out.off_dlc_flag        = dec_dlc_flag;
+    out.off_tmpl_flag       = dec_tmpl_flag;
+    out.fp_scale            = scale_val;
+    out.fn_get_tag          = reinterpret_cast<FnPtrToPtr>(base + calls[0]);
+    out.fn_get_country      = reinterpret_cast<FnPtrToU8Ptr>(base + calls[1]);
+    out.fn_get_owner_sub    = reinterpret_cast<FnPtrToPtr>(base + calls[2]);
+    out.fn_get_dlc_state    = reinterpret_cast<FnPtrToU8Ptr>(base + calls[3]);
+    out.fn_get_tmpl_tags    = reinterpret_cast<FnPtrToU8Ptr>(base + calls[4]);
+    out.fn_is_tmpl_usable   = reinterpret_cast<FnIsTmplUsable>(base + calls[5]);
+    out.fn_role_allowed     = reinterpret_cast<FnRoleEntryAllowed>(base + calls[6]);
+    out.fn_role_ctry_weight = reinterpret_cast<FnRoleEntryScoreFp>(base + calls[7]);
+    out.fn_role_tmpl_score  = reinterpret_cast<FnRoleEntryScoreFp>(base + calls[8]);
     return true;
+}
+
+void CommitAiRoleScorerBindings(const AiRoleScorerBindings& b) noexcept {
+    g_off_ai_dlc_flag        = b.off_dlc_flag;
+    g_off_ai_tmpl_flag       = b.off_tmpl_flag;
+    g_ai_role_fp_scale       = b.fp_scale;
+    g_fn_ai_get_tag          = b.fn_get_tag;
+    g_fn_ai_get_country      = b.fn_get_country;
+    g_fn_ai_get_owner_sub    = b.fn_get_owner_sub;
+    g_fn_ai_get_dlc_state    = b.fn_get_dlc_state;
+    g_fn_ai_get_tmpl_tags    = b.fn_get_tmpl_tags;
+    g_fn_ai_is_tmpl_usable   = b.fn_is_tmpl_usable;
+    g_fn_ai_role_allowed     = b.fn_role_allowed;
+    g_fn_ai_role_ctry_weight = b.fn_role_ctry_weight;
+    g_fn_ai_role_tmpl_score  = b.fn_role_tmpl_score;
 }
 
 using FnScriptedDiploV34 = uint8_t(__fastcall*)(const uint8_t* action);
@@ -508,9 +632,12 @@ uint32_t g_diplo_v60_off_cp   = 0u;
 uint32_t g_diplo_v60_off_cnt  = 0u;
 
 uint8_t __fastcall DetourScriptedDiploV34(const uint8_t* action) noexcept {
+    if (action == nullptr) {
+        return g_orig_diplo_v34(action);
+    }
     const uint8_t* const def = *reinterpret_cast<const uint8_t* const*>(action + g_diplo_v34_off_def);
-    if (*reinterpret_cast<const int32_t*>(def + g_diplo_v34_off_cnt) == 0) {
-        IncStat(LocalStats().diplo_empty_skips);
+    if (def != nullptr && *reinterpret_cast<const int32_t*>(def + g_diplo_v34_off_cnt) == 0) {
+        IncStatField(&MdStatShard::diplo_empty_skips);
         return 1u;
     }
     return g_orig_diplo_v34(action);
@@ -520,22 +647,28 @@ uint8_t __fastcall DetourScriptedDiploV39(const uint8_t* action,
                                           void* tooltip,
                                           void* a3,
                                           void* a4) noexcept {
+    if (action == nullptr || tooltip != nullptr) {
+        return g_orig_diplo_v39(action, tooltip, a3, a4);
+    }
     const uint8_t* const def = *reinterpret_cast<const uint8_t* const*>(action + g_diplo_v39_off_def);
-    if (*reinterpret_cast<const int32_t*>(def + g_diplo_v39_off_cnt) == 0) {
-        IncStat(LocalStats().diplo_empty_skips);
+    if (def != nullptr && *reinterpret_cast<const int32_t*>(def + g_diplo_v39_off_cnt) == 0) {
+        IncStatField(&MdStatShard::diplo_empty_skips);
         return 1u;
     }
     return g_orig_diplo_v39(action, tooltip, a3, a4);
 }
 
 uint8_t __fastcall DetourScriptedDiploV60(const uint8_t* action) noexcept {
+    if (action == nullptr) {
+        return g_orig_diplo_v60(action);
+    }
     const uint8_t* const def = *reinterpret_cast<const uint8_t* const*>(action + g_diplo_v60_off_def);
-    if (*reinterpret_cast<const int32_t*>(def + g_diplo_v60_off_cnt) == 0) {
+    if (def != nullptr && *reinterpret_cast<const int32_t*>(def + g_diplo_v60_off_cnt) == 0) {
         const uint8_t* const cost_sv = def + g_diplo_v60_off_cost;
         const uint8_t* const cp_sv   = def + g_diplo_v60_off_cp;
         if (cost_sv[9] != 0u && *reinterpret_cast<const int64_t*>(cost_sv + 0x40) <= 0LL &&
             cp_sv[9]   != 0u && *reinterpret_cast<const int64_t*>(cp_sv   + 0x40) <= 0LL) {
-            IncStat(LocalStats().diplo_empty_skips);
+            IncStatField(&MdStatShard::diplo_empty_skips);
             return 1u;
         }
     }
@@ -549,17 +682,34 @@ bool ExtractDiploDefAndCnt(uintptr_t base,
                            uint32_t& out_off_cnt) noexcept {
     out_off_def = 0u;
     out_off_cnt = 0u;
-    if (!fn_rva || scan_len > 0x500u) return false;
+    if (!fn_rva || scan_len == 0u || scan_len > 0x500u) return false;
+
+    DWORD64 img_base = 0u;
+    if (const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(base + fn_rva, &img_base, nullptr)) {
+        const uintptr_t fn_end = static_cast<uintptr_t>(img_base) + rf->EndAddress;
+        if (fn_end > base + fn_rva) {
+            const size_t pdata_len = static_cast<size_t>(fn_end - (base + fn_rva));
+            if (pdata_len < scan_len) {
+                scan_len = pdata_len;
+            }
+        }
+    }
+
     uint8_t code[0x500]{};
     if (!eng::patch::SafeReadBytes(base + fn_rva, code, scan_len)) {
         return false;
     }
 
     size_t off = 0u;
+    bool saw_ret = false;
     while (off < scan_len) {
+        if (code[off] == 0xCCu) break;
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + off, scan_len - off);
         if (ins.len == 0u || off + ins.len > scan_len) break;
         const uint8_t* p = code + off;
+        if (p[0] == 0xC3u || p[0] == 0xC2u) {
+            saw_ret = true;
+        }
         if (p[0] == 0x48u && p[1] == 0x8Bu && (p[2] == 0x4Bu || p[2] == 0x8Bu) && ins.disp32 > 0) {
             const size_t next_off = off + ins.len;
             if (next_off < scan_len) {
@@ -567,9 +717,17 @@ bool ExtractDiploDefAndCnt(uintptr_t base,
                 const uint8_t* q = code + next_off;
                 if (ins2.len > 0u && q[0] == 0x83u && (q[1] == 0x79u || q[1] == 0xB9u) &&
                     ins2.imm_size == 1u && q[ins2.imm_off] == 0x00u && ins2.disp32 > 0) {
-                    out_off_def = static_cast<uint32_t>(ins.disp32);
-                    out_off_cnt = static_cast<uint32_t>(ins2.disp32);
-                    return true;
+                    const size_t jcc_off = next_off + ins2.len;
+                    const bool has_jcc = (jcc_off < scan_len) &&
+                        (code[jcc_off] == 0x74u || code[jcc_off] == 0x75u ||
+                         (jcc_off + 1u < scan_len && code[jcc_off] == 0x0Fu &&
+                          (code[jcc_off + 1u] == 0x84u || code[jcc_off + 1u] == 0x85u)));
+                    if (has_jcc && !saw_ret) {
+                        out_off_def = static_cast<uint32_t>(ins.disp32);
+                        out_off_cnt = static_cast<uint32_t>(ins2.disp32);
+                        return true;
+                    }
+                    return false;
                 }
             }
         }
@@ -707,6 +865,8 @@ const uint8_t* const* g_reinf_gamestate_slot  = nullptr;
 const int64_t*        g_reinf_max_dur_ptr     = nullptr;
 const int64_t*        g_reinf_step_ptr        = nullptr;
 const uint8_t*        g_reinf_assert_enabled  = nullptr;
+uint32_t              g_off_reinf_req_tick    = 0xA0u;
+uint32_t              g_off_reinf_gs_tick     = 0x468u;
 bool                  g_reinf_mp_skip_verified = false;
 
 struct ManpowerEntry {
@@ -753,7 +913,7 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
         return;
     }
 
-    IncStat(LocalStats().reinf_fast_calls);
+    IncStatField(&MdStatShard::reinf_fast_calls);
 
     uint8_t* const rdi = self + 0x10;
     const int32_t req_cnt = *reinterpret_cast<const int32_t*>(self + 0x44);
@@ -772,10 +932,10 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
 
     uint8_t delivered_any = 0u;
 
-    if (req_cnt != 0) {
+    if (req_cnt > 0) {
         uint8_t* const arr_hdr = rdi + 0x28;
-        int32_t n = *reinterpret_cast<int32_t*>(arr_hdr + 0x0C);
-        if (n > 0) {
+        const int32_t init_n = *reinterpret_cast<const int32_t*>(arr_hdr + 0x0C);
+        if (init_n > 0) {
             uint8_t** const init_data = *reinterpret_cast<uint8_t***>(arr_hdr);
             if (init_data != nullptr && init_data[0] != nullptr) {
                 const uint8_t* const p0 = init_data[0];
@@ -796,12 +956,19 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
         }
 
         const uint8_t* const gs = *g_reinf_gamestate_slot;
-        const int32_t cur_tick = *reinterpret_cast<const int32_t*>(gs + 0x468);
+        const int32_t cur_tick = *reinterpret_cast<const int32_t*>(gs + g_off_reinf_gs_tick);
         void* logistics = nullptr;
 
-        for (int32_t i = 0; i < n; ++i) {
-            uint8_t** data = *reinterpret_cast<uint8_t***>(arr_hdr);
-            if (i + 1 < n) {
+        for (int32_t i = 0;; ++i) {
+            const int32_t cur_n = *reinterpret_cast<const int32_t*>(arr_hdr + 0x0C);
+            if (i >= cur_n) {
+                break;
+            }
+            uint8_t** const data = *reinterpret_cast<uint8_t***>(arr_hdr);
+            if (data == nullptr) {
+                break;
+            }
+            if (i + 1 < cur_n) {
                 const uint8_t* const p1 = data[i + 1];
                 if (p1 != nullptr) {
                     _mm_prefetch(reinterpret_cast<const char*>(p1 + 0x80), _MM_HINT_T0);
@@ -812,7 +979,7 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
                     }
                 }
             }
-            if (i + 2 < n) {
+            if (i + 2 < cur_n) {
                 const uint8_t* const p2 = data[i + 2];
                 if (p2 != nullptr) {
                     _mm_prefetch(reinterpret_cast<const char*>(p2), _MM_HINT_T0);
@@ -828,7 +995,7 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
             } else {
                 const int32_t state = *reinterpret_cast<const int32_t*>(req + 0x20);
                 if (state == 0) {
-                    if (cur_tick >= *reinterpret_cast<const int32_t*>(req + 0xA0)) {
+                    if (cur_tick >= *reinterpret_cast<const int32_t*>(req + g_off_reinf_req_tick)) {
                         const int32_t staged_n = *reinterpret_cast<const int32_t*>(req + 0x38 + 0x14);
                         const int32_t need_n   = *reinterpret_cast<const int32_t*>(req + 0x78 + 0x14);
                         if (staged_n > 0 && need_n > 0) {
@@ -884,14 +1051,13 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
             }
 
             if (remove_req) {
-                int32_t cur_sz = *reinterpret_cast<int32_t*>(arr_hdr + 0x0C);
-                uint8_t** cur_data = *reinterpret_cast<uint8_t***>(arr_hdr);
-                cur_data[i] = cur_data[cur_sz - 1];
-                if (cur_sz != 0) {
+                const int32_t cur_sz = *reinterpret_cast<const int32_t*>(arr_hdr + 0x0C);
+                uint8_t** const cur_data = *reinterpret_cast<uint8_t***>(arr_hdr);
+                if (cur_sz > 0 && i >= 0 && i < cur_sz && cur_data != nullptr) {
+                    cur_data[i] = cur_data[cur_sz - 1];
                     *reinterpret_cast<int32_t*>(arr_hdr + 0x0C) = cur_sz - 1;
+                    --i;
                 }
-                --i;
-                --n;
                 if (req != nullptr) {
                     void* const* vtbl = *reinterpret_cast<void* const* const*>(req);
                     reinterpret_cast<FnScalarDtor>(vtbl[0])(req, 1u);
@@ -914,7 +1080,7 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
 
     uint8_t upg_delivered = 0u;
     const int32_t cur_upg_cnt = *reinterpret_cast<const int32_t*>(self + 0xC4);
-    if (cur_upg_cnt != 0) {
+    if (cur_upg_cnt > 0) {
         const int64_t max_dur = *g_reinf_max_dur_ptr;
         const int64_t step = *g_reinf_step_ptr;
         const uint8_t* const upg_unit = *reinterpret_cast<const uint8_t* const*>(self + 0x90);
@@ -926,7 +1092,17 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
         }
 
         for (intptr_t idx = static_cast<intptr_t>(cur_upg_cnt - 1); idx >= 0; --idx) {
+            const int32_t live_upg_cnt = *reinterpret_cast<const int32_t*>(self + 0xC4);
+            if (live_upg_cnt <= 0) {
+                break;
+            }
+            if (idx >= static_cast<intptr_t>(live_upg_cnt)) {
+                idx = static_cast<intptr_t>(live_upg_cnt - 1);
+            }
             uint8_t** const upg_data = *reinterpret_cast<uint8_t***>(self + 0xB8);
+            if (upg_data == nullptr) {
+                break;
+            }
             if (idx >= 2) {
                 uint8_t* const p2 = upg_data[idx - 2];
                 if (p2 != nullptr) {
@@ -934,6 +1110,9 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
                 }
             }
             uint8_t* const item = upg_data[idx];
+            if (item == nullptr) {
+                continue;
+            }
             const int32_t st = *reinterpret_cast<const int32_t*>(item + 8);
             if (st == 1) {
                 *reinterpret_cast<int64_t*>(item + 0x18) = upg_dur;
@@ -946,10 +1125,10 @@ void __fastcall DetourReinforceHourlyUpdate(uint8_t* self) noexcept {
             } else if (st == 2) {
                 upg_delivered = 1u;
                 g_fn_reinf_deliver_upg(*reinterpret_cast<void**>(self + 0x90), item + 0x20, 0u);
-                const int32_t cur_sz = *reinterpret_cast<int32_t*>(self + 0xC4);
+                const int32_t cur_sz = *reinterpret_cast<const int32_t*>(self + 0xC4);
                 uint8_t** const cur_data = *reinterpret_cast<uint8_t***>(self + 0xB8);
-                cur_data[idx] = cur_data[cur_sz - 1];
-                if (cur_sz != 0) {
+                if (cur_sz > 0 && idx >= 0 && idx < static_cast<intptr_t>(cur_sz) && cur_data != nullptr) {
+                    cur_data[idx] = cur_data[cur_sz - 1];
                     *reinterpret_cast<int32_t*>(self + 0xC4) = cur_sz - 1;
                 }
                 void* const* vtbl = *reinterpret_cast<void* const* const*>(item);
@@ -1113,6 +1292,8 @@ bool ExtractReinforceHelpers(uintptr_t base,
 
     uint32_t assert_rva = 0u;
     uint32_t gs_rva = 0u;
+    uint32_t off_req_tick = 0u;
+    uint32_t off_gs_tick = 0u;
     uint32_t ratio_rva = 0u;
     uint32_t deliver_logi_rva = 0u;
     uint32_t deliver_unit_rva = 0u;
@@ -1132,7 +1313,15 @@ bool ExtractReinforceHelpers(uintptr_t base,
             p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x05u && eoff + 20u < sizeof(eq_code)) {
             const uint8_t* q = eq_code + eoff + 7u;
             if (q[0] == 0x8Bu && q[1] == 0x8Eu && q[6] == 0x39u && q[7] == 0x88u) {
-                sig_x64::ExtractRipRelTarget(p, ins.len, upd_equip_rva + static_cast<uint32_t>(eoff), gs_rva);
+                uint32_t d1 = 0u, d2 = 0u;
+                std::memcpy(&d1, q + 2u, 4u);
+                std::memcpy(&d2, q + 8u, 4u);
+                if (d1 >= 0x80u && d1 <= 0x200u && (d1 & 3u) == 0u &&
+                    d2 >= 0x200u && d2 <= 0x1000u && (d2 & 3u) == 0u) {
+                    sig_x64::ExtractRipRelTarget(p, ins.len, upd_equip_rva + static_cast<uint32_t>(eoff), gs_rva);
+                    off_req_tick = d1;
+                    off_gs_tick  = d2;
+                }
             }
         }
 
@@ -1167,7 +1356,8 @@ bool ExtractReinforceHelpers(uintptr_t base,
         eoff += ins.len;
     }
 
-    if (!assert_rva || !gs_rva || !ratio_rva || !deliver_logi_rva || !deliver_unit_rva || !reset_req_rva) {
+    if (!assert_rva || !gs_rva || !off_req_tick || !off_gs_tick ||
+        !ratio_rva || !deliver_logi_rva || !deliver_unit_rva || !reset_req_rva) {
         return false;
     }
     if (sigs.rva_gamestate_ptr != 0u && sigs.rva_gamestate_ptr != gs_rva) {
@@ -1193,6 +1383,8 @@ bool ExtractReinforceHelpers(uintptr_t base,
     g_reinf_step_ptr         = reinterpret_cast<const int64_t*>(base + step_rva);
     g_reinf_gamestate_slot   = reinterpret_cast<const uint8_t* const*>(base + gs_rva);
     g_reinf_assert_enabled   = reinterpret_cast<const uint8_t*>(base + assert_rva);
+    g_off_reinf_req_tick     = off_req_tick;
+    g_off_reinf_gs_tick      = off_gs_tick;
     g_reinf_mp_skip_verified = VerifyManpowerPoolLayout(base, calls[6]);
     return true;
 }
@@ -1238,17 +1430,22 @@ uint32_t              g_attr_off_players_ptr         = 0xF8u;
 uint32_t              g_attr_off_player_tag          = 0x70u;
 uint32_t              g_attr_player_stride           = 0xA0u;
 
-__forceinline int32_t TagGetIndexInline(const uint8_t* gs, int32_t raw_tag) noexcept {
+__forceinline int32_t TagGetIndexInline(const uint8_t* gs, int32_t raw_tag, bool& out_oob) noexcept {
+    out_oob = false;
     if (raw_tag == 0) {
         return 0;
     }
     if (gs == nullptr) {
-        return raw_tag;
+        out_oob = true;
+        return 0;
     }
     const int32_t* const tag_map =
         *reinterpret_cast<const int32_t* const*>(gs + g_attr_off_tag_map);
-    if (tag_map == nullptr) {
-        return raw_tag;
+    const int32_t tag_cnt =
+        *reinterpret_cast<const int32_t*>(gs + g_attr_off_tag_map + 0x0Cu);
+    if (tag_map == nullptr || raw_tag < 0 || raw_tag >= tag_cnt) {
+        out_oob = true;
+        return 0;
     }
     return tag_map[static_cast<intptr_t>(raw_tag)];
 }
@@ -1256,8 +1453,14 @@ __forceinline int32_t TagGetIndexInline(const uint8_t* gs, int32_t raw_tag) noex
 __forceinline bool IsPlayerCountryInline(const uint8_t* gs,
                                          int32_t query_tag,
                                          int32_t& out_cidx,
-                                         bool& out_cidx_valid) noexcept {
+                                         bool& out_cidx_valid,
+                                         bool& out_oob) noexcept {
     out_cidx_valid = false;
+    out_oob = false;
+    if (gs == nullptr) {
+        out_oob = true;
+        return false;
+    }
     const int32_t player_cnt = *reinterpret_cast<const int32_t*>(gs + g_attr_off_player_cnt);
     if (player_cnt <= 0) {
         return false;
@@ -1268,6 +1471,7 @@ __forceinline bool IsPlayerCountryInline(const uint8_t* gs,
         return false;
     }
     const int32_t* tag_map = nullptr;
+    int32_t tag_cnt = 0;
     int32_t query_idx = 0;
 
     for (int32_t i = 0; i < player_cnt; ++i) {
@@ -1281,12 +1485,18 @@ __forceinline bool IsPlayerCountryInline(const uint8_t* gs,
         if (entry_tag != 0 && query_tag != 0) {
             if (tag_map == nullptr) {
                 tag_map = *reinterpret_cast<const int32_t* const*>(gs + g_attr_off_tag_map);
-                if (tag_map == nullptr) {
-                    continue;
+                tag_cnt = *reinterpret_cast<const int32_t*>(gs + g_attr_off_tag_map + 0x0Cu);
+                if (tag_map == nullptr || query_tag < 0 || query_tag >= tag_cnt) {
+                    out_oob = true;
+                    return false;
                 }
                 query_idx = tag_map[static_cast<intptr_t>(query_tag)];
                 out_cidx = query_idx;
                 out_cidx_valid = true;
+            }
+            if (entry_tag < 0 || entry_tag >= tag_cnt) {
+                out_oob = true;
+                return false;
             }
             if (tag_map[static_cast<intptr_t>(entry_tag)] == query_idx) {
                 return true;
@@ -1450,8 +1660,8 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
         return;
     }
 
-    MdStatShard& stats = LocalStats();
-    IncStat(stats.attrition_fast_calls);
+    const TlsMdShardHandle& stats_h = LocalStatsHandle();
+    AddStat(stats_h, &MdStatShard::attrition_fast_calls, 1u);
 
     const int64_t attr_mult = (*reinterpret_cast<const int32_t*>(army + 0x20C) > 0)
         ? *g_attr_mult_global
@@ -1473,28 +1683,41 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
         const uint8_t* const tag_ptr = (*reinterpret_cast<const int32_t*>(army + 0x1DC) > 0)
             ? (army + 0x1DC)
             : (army + 0x1D8);
-        const uint8_t* const gs = *g_attr_gamestate_slot;
-        const bool all_tracked = (*reinterpret_cast<const int32_t*>(gs + 0x520) <= 0);
-        if (g_attr_inline_tag_ok) {
-            const int32_t raw_tag = *reinterpret_cast<const int32_t*>(tag_ptr);
+        const uint8_t* const gs = g_attr_gamestate_slot ? *g_attr_gamestate_slot : nullptr;
+        if (gs != nullptr) {
+            const bool all_tracked = (*reinterpret_cast<const int32_t*>(gs + 0x520) <= 0);
+            uint8_t* const* const mgrs = *reinterpret_cast<uint8_t* const* const*>(gs + 0x880);
+            bool need_tracker = all_tracked;
             int32_t cidx = 0;
             bool cidx_valid = false;
-            if (all_tracked || IsPlayerCountryInline(gs, raw_tag, cidx, cidx_valid)) {
-                if (!cidx_valid) {
-                    cidx = TagGetIndexInline(gs, raw_tag);
+            bool inline_oob = false;
+            if (g_attr_inline_tag_ok) {
+                const int32_t raw_tag = *reinterpret_cast<const int32_t*>(tag_ptr);
+                if (!need_tracker) {
+                    need_tracker = IsPlayerCountryInline(gs, raw_tag, cidx, cidx_valid, inline_oob);
+                    if (inline_oob) {
+                        need_tracker = (g_fn_attr_tag_check(tag_ptr) != 0u);
+                        cidx_valid = false;
+                    }
                 }
-                uint8_t* const mgr = (*reinterpret_cast<uint8_t* const* const*>(gs + 0x880))[cidx];
+                if (need_tracker && !cidx_valid) {
+                    bool idx_oob = false;
+                    cidx = TagGetIndexInline(gs, raw_tag, idx_oob);
+                    if (idx_oob) {
+                        cidx = (raw_tag == 0) ? 0 : g_fn_attr_tag_get_index(tag_ptr);
+                    }
+                }
+            } else if (all_tracked || g_fn_attr_tag_check(tag_ptr) != 0u) {
+                need_tracker = true;
+                cidx = (*reinterpret_cast<const int32_t*>(tag_ptr) == 0)
+                    ? 0
+                    : g_fn_attr_tag_get_index(tag_ptr);
+            }
+            if (need_tracker && mgrs != nullptr && cidx >= 0) {
+                uint8_t* const mgr = mgrs[cidx];
                 if (mgr != nullptr) {
                     tracker = LookupTrackerFast(mgr, theatre);
                 }
-            }
-        } else if (all_tracked || g_fn_attr_tag_check(tag_ptr) != 0u) {
-            const int32_t cidx = (*reinterpret_cast<const int32_t*>(tag_ptr) == 0)
-                ? 0
-                : g_fn_attr_tag_get_index(tag_ptr);
-            uint8_t* const mgr = (*reinterpret_cast<uint8_t* const* const*>(gs + 0x880))[cidx];
-            if (mgr != nullptr) {
-                tracker = LookupTrackerFast(mgr, theatre);
             }
         }
     }
@@ -1515,14 +1738,11 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
         for (int32_t i = 0; i < equip_cnt; ++i) {
             const int64_t amt_fp = *reinterpret_cast<const int64_t*>(
                 eq_vec + static_cast<size_t>(i) * 16u + 8u);
-            if (amt_fp >= 100000LL) {
-                ++active_slots;
-            }
+            active_slots += static_cast<uint32_t>(amt_fp >= 100000LL);
         }
         if (active_slots != 0u) {
             *g_attr_rand_count_ptr = rand_cnt + active_slots;
-            auto& st = stats.attrition_prng_skips;
-            st.store(st.load(std::memory_order_relaxed) + active_slots, std::memory_order_relaxed);
+            AddStat(stats_h, &MdStatShard::attrition_prng_skips, active_slots);
         }
         return;
     }
@@ -1533,6 +1753,12 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
     int32_t loss_type = 1;
     bool loss_type_computed = false;
     uint64_t local_prng_skips = 0u;
+
+    constexpr int32_t kCombatLogStackCap = 16;
+    void* combat_logs_cache[kCombatLogStackCap]{};
+    int32_t cached_c_cnt = 0;
+    uint8_t* const* cached_c_ptr = nullptr;
+    bool combat_logs_valid = false;
 
     for (int32_t i = 0; i < equip_cnt; ++i) {
         if (i + 2 < equip_cnt) {
@@ -1609,8 +1835,8 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
                 per_combat = static_cast<int64_t>(static_cast<uint64_t>(lost_fp) * 100000ULL) / denom;
             }
 
-            for (int32_t ci = 0; ci < c_cnt; ++ci) {
-                uint8_t* const combat = (*reinterpret_cast<uint8_t***>(army + 0x1A8))[ci];
+            uint8_t* const* const combats = *reinterpret_cast<uint8_t* const* const*>(army + 0x1A8);
+            auto resolve_combat_log = [&](uint8_t* combat) noexcept -> void* {
                 void* const side28 = *reinterpret_cast<void**>(combat + 0x28);
                 const uint8_t* const side_arr = g_fn_attr_get_combat_side(side28);
                 const int32_t side_n = *reinterpret_cast<const int32_t*>(side_arr + 0x0C);
@@ -1627,8 +1853,26 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
                 void* const side_obj = in_side28
                     ? *reinterpret_cast<void**>(combat + 0x28)
                     : *reinterpret_cast<void**>(combat + 0x30);
-                void* const combat_log = g_fn_attr_get_combat_log(side_obj);
-                g_fn_attr_record_combat_loss(combat_log, equip_type, loss_type, per_combat);
+                return g_fn_attr_get_combat_log(side_obj);
+            };
+
+            if (c_cnt <= kCombatLogStackCap && combats != nullptr) {
+                if (!combat_logs_valid || cached_c_cnt != c_cnt || cached_c_ptr != combats) {
+                    for (int32_t ci = 0; ci < c_cnt; ++ci) {
+                        combat_logs_cache[ci] = resolve_combat_log(combats[ci]);
+                    }
+                    cached_c_cnt = c_cnt;
+                    cached_c_ptr = combats;
+                    combat_logs_valid = true;
+                }
+                for (int32_t ci = 0; ci < c_cnt; ++ci) {
+                    g_fn_attr_record_combat_loss(combat_logs_cache[ci], equip_type, loss_type, per_combat);
+                }
+            } else if (combats != nullptr) {
+                for (int32_t ci = 0; ci < c_cnt; ++ci) {
+                    void* const combat_log = resolve_combat_log(combats[ci]);
+                    g_fn_attr_record_combat_loss(combat_log, equip_type, loss_type, per_combat);
+                }
             }
         }
 
@@ -1637,8 +1881,7 @@ void __fastcall DetourArmyApplyAttrition(uint8_t* army) noexcept {
 
     *g_attr_rand_count_ptr = rand_cnt;
     if (local_prng_skips != 0u) {
-        auto& st = stats.attrition_prng_skips;
-        st.store(st.load(std::memory_order_relaxed) + local_prng_skips, std::memory_order_relaxed);
+        AddStat(stats_h, &MdStatShard::attrition_prng_skips, local_prng_skips);
     }
 }
 
@@ -1800,6 +2043,8 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     uint32_t in_combat_rva = 0u;
     uint32_t check_type_rva = 0u;
     uint32_t lambda_rva = 0u;
+    bool seen_gs_520 = false;
+    bool seen_gs_880 = false;
 
     size_t off = 0u;
     while (off < sizeof(code)) {
@@ -1829,6 +2074,10 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
             p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x2Du) {
             sig_x64::ExtractRipRelTarget(p, ins.len, fn_rva + static_cast<uint32_t>(off), gs_rva);
         }
+        if (gs_rva && ins.disp_size == 4u) {
+            if (ins.disp32 == 0x520) seen_gs_520 = true;
+            if (ins.disp32 == 0x880) seen_gs_880 = true;
+        }
         if (gs_rva && ins.is_direct_call_rel32) {
             uint32_t tgt = 0u;
             if (sig_x64::ExtractCallRel32Target(p, ins.len, fn_rva + static_cast<uint32_t>(off), tgt)) {
@@ -1844,6 +2093,7 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     }
 
     if (!mult_rva || !decay_rva || !log_flag_rva || !assert_rva || !gs_rva ||
+        !seen_gs_520 || !seen_gs_880 ||
         !tag_check_rva || !tag_idx_rva || !get_tracker_rva || !in_combat_rva ||
         !check_type_rva || !lambda_rva) {
         return false;
@@ -1892,8 +2142,6 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     if (lam_n < 7u || !eq_rel_off || !sub138_rel_off) {
         return false;
     }
-    g_off_attr_equip_rel  = eq_rel_off;
-    g_off_attr_sub138_rel = sub138_rel_off;
     const uint32_t prng_rva = lam_calls[0];
     const uint32_t calc_loss_rva = lam_calls[1];
 
@@ -1974,6 +2222,8 @@ bool ExtractAttritionHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         return false;
     }
 
+    g_off_attr_equip_rel         = eq_rel_off;
+    g_off_attr_sub138_rel        = sub138_rel_off;
     g_attr_mult_global           = reinterpret_cast<const int64_t*>(base + mult_rva);
     g_attr_decay_global          = reinterpret_cast<const int64_t*>(base + decay_rva);
     g_attr_loss_coeff_ptr        = reinterpret_cast<const int64_t*>(base + loss_coeff_rva);
@@ -2180,8 +2430,8 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
     p += 2u;
 
     uint8_t* const lbl_doskip = p;
-    emit_mov_rax_imm64(reinterpret_cast<uintptr_t>(&g_naval_spot_skips_raw));
-    p[0] = 0x48u; p[1] = 0xFFu; p[2] = 0x00u; p += 3u;
+    emit_mov_rax_imm64(reinterpret_cast<uintptr_t>(&g_naval_spot_skips));
+    p[0] = 0xF0u; p[1] = 0x48u; p[2] = 0xFFu; p[3] = 0x00u; p += 4u;
     static constexpr uint8_t kSetSkipRegs[14] = {
         0x49, 0xBD, 0x09, 0xE1, 0xD1, 0xC6, 0x11, 0x6B, 0xF1, 0x29,
         0x31, 0xFF,
@@ -2263,9 +2513,9 @@ bool InstallNavalSpotSkipStubs(uintptr_t base,
                     uint8_t* const j_noskip_mid = mp;
                     mp += 2u;
 
-                    const uintptr_t cnt_addr = reinterpret_cast<uintptr_t>(&g_naval_spot_skips_raw);
+                    const uintptr_t cnt_addr = reinterpret_cast<uintptr_t>(&g_naval_spot_skips);
                     mp[0] = 0x48u; mp[1] = 0xB8u; std::memcpy(mp + 2, &cnt_addr, 8u); mp += 10u;
-                    mp[0] = 0x48u; mp[1] = 0xFFu; mp[2] = 0x00u; mp += 3u;
+                    mp[0] = 0xF0u; mp[1] = 0x48u; mp[2] = 0xFFu; mp[3] = 0x00u; mp += 4u;
                     mp[0] = 0x31u; mp[1] = 0xD2u; mp += 2u;
                     const int64_t m_rel_skip = static_cast<int64_t>(skip_dst) -
                                                static_cast<int64_t>(reinterpret_cast<uintptr_t>(mp) + 5u);
@@ -2328,11 +2578,37 @@ __forceinline void CompSubtractInPlace(CompEntry* scratch,
                                        int32_t lhs_n,
                                        const CompEntry* rhs_data,
                                        int32_t rhs_n) noexcept {
+    if (lhs_n <= 0 || rhs_n <= 0 || scratch == nullptr || rhs_data == nullptr) {
+        return;
+    }
+    bool lhs_sorted = true;
+    for (int32_t i = 1; i < lhs_n; ++i) {
+        if (scratch[i].f0 < scratch[i - 1].f0) {
+            lhs_sorted = false;
+            break;
+        }
+    }
+    int32_t l_cursor = 0;
+    int32_t prev_rf0 = rhs_data[0].f0;
+    bool rhs_sorted = true;
     for (int32_t ri = 0; ri < rhs_n; ++ri) {
         const CompEntry& r = rhs_data[ri];
+        if (r.f0 < prev_rf0) {
+            rhs_sorted = false;
+        }
+        prev_rf0 = r.f0;
+
+        int32_t li = 0;
+        if (lhs_sorted && rhs_sorted) {
+            while (l_cursor < lhs_n && scratch[l_cursor].f0 < r.f0) {
+                ++l_cursor;
+            }
+            li = l_cursor;
+        }
         int32_t consumed = 0;
-        for (int32_t li = 0; li < lhs_n; ++li) {
+        for (; li < lhs_n; ++li) {
             CompEntry& s = scratch[li];
+            if (lhs_sorted && s.f0 > r.f0) break;
             if (r.f0 != s.f0) continue;
             if (r.f8 != -1 && s.f4 != r.f8) continue;
             if (r.f4 != 0 && s.f4 != 0 && r.f4 != s.f4) continue;
@@ -2349,7 +2625,15 @@ __forceinline bool HasAnySubtractRemainingStack(const CompEntry* lhs_data,
                                                 int32_t lhs_n,
                                                 const CompEntry* rhs_data,
                                                 int32_t rhs_n) noexcept {
-    if (lhs_n <= 0) {
+    if (lhs_n <= 0 || lhs_data == nullptr) {
+        return false;
+    }
+    if (rhs_n <= 0 || rhs_data == nullptr) {
+        for (int32_t i = 0; i < lhs_n; ++i) {
+            if (lhs_data[i].count > 0) {
+                return true;
+            }
+        }
         return false;
     }
     CompEntry scratch[kCompStackCap];
@@ -2478,7 +2762,7 @@ uint8_t* __fastcall DetourTfCompSubtract(const uint8_t* lhs, uint8_t* out, const
         return g_orig_tf_comp_subtract(lhs, out, rhs);
     }
 
-    IncStat(LocalStats().comp_zero_alloc_hits);
+    IncStatField(&MdStatShard::comp_zero_alloc_hits);
 
     CompEntry scratch[kCompStackCap];
     if (lhs_n > 0) {
@@ -2523,7 +2807,7 @@ void __fastcall DetourTfCheckComp(uint8_t* mission) noexcept {
         const int32_t rhs_n = *reinterpret_cast<const int32_t*>(rhs + 0x14);
         const CompEntry* const rhs_data = *reinterpret_cast<const CompEntry* const*>(rhs + 0x08);
         if (!HasAnySubtractRemainingStack(lhs_data, lhs_n, rhs_data, rhs_n)) {
-            IncStat(LocalStats().comp_zero_alloc_hits);
+            IncStatField(&MdStatShard::comp_zero_alloc_hits);
             return;
         }
     }
@@ -2562,7 +2846,9 @@ __forceinline void PushPtrToPdxArr(uint8_t* arr, void* val) noexcept {
             std::memcpy(new_buf, old_buf, static_cast<size_t>(sz) * 8u);
         }
         *reinterpret_cast<int32_t*>(arr + 0x0C) = 0;
-        reinterpret_cast<FnPdxAllocFree>(vtbl[2])(alloc, old_buf);
+        if (old_buf != nullptr) {
+            reinterpret_cast<FnPdxAllocFree>(vtbl[2])(alloc, old_buf);
+        }
         *reinterpret_cast<void***>(arr) = new_buf;
         *reinterpret_cast<int32_t*>(arr + 0x08) = new_cap;
         *reinterpret_cast<int32_t*>(arr + 0x0C) = sz + 1;
@@ -2585,6 +2871,9 @@ void* __fastcall DetourFindReinfTf(uint8_t* out_arr,
     const uint8_t* const avail_comp = g_fn_frt_tf_get_comp(src_tf) + 0x70;
     const CompEntry* const avail_data = *reinterpret_cast<const CompEntry* const*>(avail_comp + 0x08);
     const int32_t avail_n = *reinterpret_cast<const int32_t*>(avail_comp + 0x14);
+    if (avail_n <= 0 || avail_data == nullptr) {
+        return out_arr;
+    }
 
     void* const* const fleets = *reinterpret_cast<void* const* const*>(fleets_arr);
     const int32_t fleet_cnt = *reinterpret_cast<const int32_t*>(fleets_arr + 0x0C);
@@ -2641,8 +2930,7 @@ void* __fastcall DetourFindReinfTf(uint8_t* out_arr,
     }
 
     if (zero_alloc_hits != 0u) {
-        auto& st = LocalStats().comp_zero_alloc_hits;
-        st.store(st.load(std::memory_order_relaxed) + zero_alloc_hits, std::memory_order_relaxed);
+        AddStat(LocalStatsHandle(), &MdStatShard::comp_zero_alloc_hits, zero_alloc_hits);
     }
     return out_arr;
 }
@@ -2698,10 +2986,21 @@ bool ExtractTfCheckCompHelpers(uintptr_t base, uint32_t fn_rva, uint32_t expecte
 
     uint32_t get_comp_rva = 0u;
     uint32_t sub_rva = 0u;
+    bool seen_tf_4a4 = false;
+    bool seen_off70  = false;
+    bool seen_off08  = false;
     size_t off = 0u;
     while (off < sizeof(code)) {
+        if (code[off] == 0xCCu && (off + 1u >= sizeof(code) || code[off + 1u] == 0xCCu)) break;
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + off, sizeof(code) - off);
         if (ins.len == 0u || off + ins.len > sizeof(code)) break;
+        if (!get_comp_rva && ins.disp_size == 4u && ins.disp32 == 0x4A4) {
+            seen_tf_4a4 = true;
+        }
+        if (get_comp_rva && ins.disp_size == 1u) {
+            if (ins.disp32 == 0x70) seen_off70 = true;
+            if (ins.disp32 == 0x08) seen_off08 = true;
+        }
         if (ins.is_direct_call_rel32) {
             uint32_t tgt = 0u;
             if (sig_x64::ExtractCallRel32Target(code + off, ins.len, fn_rva + static_cast<uint32_t>(off), tgt)) {
@@ -2712,7 +3011,7 @@ bool ExtractTfCheckCompHelpers(uintptr_t base, uint32_t fn_rva, uint32_t expecte
         off += ins.len;
     }
 
-    if (!get_comp_rva || !sub_rva) return false;
+    if (!seen_tf_4a4 || !seen_off70 || !seen_off08 || !get_comp_rva || !sub_rva) return false;
     if (expected_sub_rva != 0u && sub_rva != expected_sub_rva) return false;
 
     g_fn_check_tf_get_comp = reinterpret_cast<FnTfGetCompHolder>(base + get_comp_rva);
@@ -2735,9 +3034,13 @@ bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     uint32_t get_orders_rva = 0u;
     uint32_t overlap_rva = 0u;
     uint32_t is_empty_rva = 0u;
+    bool seen_tf_374_load = false;
+    size_t tf_374_off = 0u;
+    bool seen_tf_type_cmp8 = false;
 
     size_t off = 0u;
     while (off < sizeof(code)) {
+        if (code[off] == 0xCCu && (off + 1u >= sizeof(code) || code[off + 1u] == 0xCCu)) break;
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + off, sizeof(code) - off);
         if (ins.len == 0u || off + ins.len > sizeof(code)) break;
         const uint8_t* p = code + off;
@@ -2745,6 +3048,21 @@ bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         if (fleet_tfs_rva && !assert_rva && ins.len == 7u && ins.has_rip_rel &&
             p[0] == 0x80u && p[1] == 0x3Du && p[6] == 0x00u) {
             sig_x64::ExtractRipRelTarget(p, ins.len, fn_rva + static_cast<uint32_t>(off), assert_rva);
+        }
+        if (fleet_tfs_rva && !seen_tf_type_cmp8) {
+            if (ins.disp_size == 4u && ins.disp32 == 0x374) {
+                if ((ins.imm_size == 1u && p[ins.imm_off] == 0x08u) ||
+                    (ins.imm_size == 4u && sig_x64::ReadS32(p + ins.imm_off) == 8)) {
+                    seen_tf_type_cmp8 = true;
+                } else {
+                    seen_tf_374_load = true;
+                    tf_374_off = off;
+                }
+            } else if (seen_tf_374_load && off <= tf_374_off + 16u &&
+                       ((ins.imm_size == 1u && p[ins.imm_off] == 0x08u) ||
+                        (ins.imm_size == 4u && sig_x64::ReadS32(p + ins.imm_off) == 8))) {
+                seen_tf_type_cmp8 = true;
+            }
         }
         if (ins.is_direct_call_rel32) {
             uint32_t tgt = 0u;
@@ -2757,7 +3075,7 @@ bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
                     fleet_dis_rva = tgt;
                 } else if (!fleet_tfs_rva) {
                     fleet_tfs_rva = tgt;
-                } else if (off >= 0x180u) {
+                } else if (seen_tf_type_cmp8) {
                     if (!auto_reinf_rva) {
                         auto_reinf_rva = tgt;
                     } else if (!get_orders_rva) {
@@ -2774,7 +3092,7 @@ bool ExtractFindReinfTfHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         off += ins.len;
     }
 
-    if (!arr_init_rva || !get_comp_rva || !fleet_dis_rva || !fleet_tfs_rva ||
+    if (!seen_tf_type_cmp8 || !arr_init_rva || !get_comp_rva || !fleet_dis_rva || !fleet_tfs_rva ||
         !assert_rva || !auto_reinf_rva || !get_orders_rva || !overlap_rva || !is_empty_rva) {
         return false;
     }
@@ -2948,7 +3266,7 @@ void __fastcall SafeCountryArmyHourlyLoop(uint8_t* country) noexcept {
         }
         if (data != initial_data && !rescued_this_call) {
             rescued_this_call = true;
-            ++g_army_loop_uaf_rescues_raw;
+            g_army_loop_uaf_rescues.fetch_add(1u, std::memory_order_relaxed);
         }
         uint8_t* const unit = data[i];
         if (unit == nullptr) {
@@ -3024,7 +3342,7 @@ bool InstallArmyLoopUafShieldStub(uintptr_t base,
     const uintptr_t resume_dst = site + resume_off;
 
     bool is_near = false;
-    auto* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 32u, &is_near));
+    auto* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 48u, &is_near));
     if (!stub || !is_near) {
         eng::patch::SealNearPool();
         return false;
@@ -3044,6 +3362,14 @@ bool InstallArmyLoopUafShieldStub(uintptr_t base,
     g_fn_army_loop_in_combat   = reinterpret_cast<FnUnitIsInCombat>(base + in_combat_rva);
 
     uint8_t* p = stub;
+    // Inline fast-skip for zero-army countries (D2-OPT-06):
+    // cmp dword ptr [rbx + off_size_s], 0; jle lbl_resume (+15 bytes over mov/movabs/call)
+    p[0] = 0x83u; p[1] = 0xBBu;
+    std::memcpy(p + 2u, &off_size_s, 4u);
+    p[6] = 0x00u;
+    p += 7u;
+    p[0] = 0x7Eu; p[1] = 0x0Fu; p += 2u;
+
     p[0] = 0x48u; p[1] = 0x89u; p[2] = 0xD9u; p += 3u;
     const uintptr_t helper_va = reinterpret_cast<uintptr_t>(&SafeCountryArmyHourlyLoop);
     p[0] = 0x48u; p[1] = 0xB8u; std::memcpy(p + 2, &helper_va, 8u); p += 10u;
@@ -3304,9 +3630,7 @@ bool TestCounterPrngAndAttrition() noexcept {
         if (!(amt_fp < 100000LL)) return false;
         if (static_cast<int32_t>(amt_fp / 100000LL) >= 1) return false;
     }
-    if (static_cast<int32_t>(100000LL / 100000LL) != 1) {
-        return false;
-    }
+    static_assert(static_cast<int32_t>(100000LL / 100000LL) == 1, "Fixed-point unit scale check");
     return true;
 }
 
@@ -3376,6 +3700,9 @@ bool TestCompSubtractAndOverlap() noexcept {
         {{{1, 2, -1, -2}, {1, 2, -1, 5}}, {{1, 2, -1, 3}}},
         {{{1, 2, -1, 0}, {2, 0, -1, 1}}, {{1, 2, -1, 5}, {2, 0, -1, 1}}},
         {{{1, 2, -1, 10}, {2, 3, -1, 2}}, {{1, 2, -1, 10}, {2, 4, -1, 5}}},
+        // Unsorted lhs/rhs fallback parity tests (D2-OPT-03)
+        {{{5, 1, -1, 4}, {2, 0, -1, 3}, {5, 2, -1, 2}}, {{5, 0, -1, 5}, {2, 0, -1, 2}}},
+        {{{1, 1, -1, 4}, {3, 2, -1, 5}, {5, 0, -1, 3}}, {{5, 0, -1, 2}, {1, 1, -1, 4}, {3, 2, -1, 1}}},
     };
 
     for (const auto& [lhs, rhs] : sub_cases) {
@@ -3565,9 +3892,22 @@ bool TestRoleEntryCacheLazyHoist() noexcept {
         if (std::memcmp(&got_best, &ref_best, sizeof(double)) != 0) return false;
         if (std::memcmp(&got_tscore, &ref_tscore, sizeof(double)) != 0) return false;
         if (ctx.eval_calls != num_entries) return false;
-        if (cache_hits != static_cast<uint64_t>(num_entries) * 2u) return false;
+        // Pass-1 evaluates ti=0 (all misses); Pass-2 skips ti=0 via tested_mask and evaluates ti=3 (1x hits).
+        if (cache_hits != static_cast<uint64_t>(num_entries)) return false;
         return true;
     };
+
+    // Also verify role_entry_cnt == 0 early exit (D2-OPT-04)
+    {
+        double best = -1.0, tscore = -1.0;
+        uint64_t hits = 0u;
+        AiRoleScoringCallbacks dummy_cb{};
+        if (ScoreAiRoleTemplatesLazy(nullptr, 4, nullptr, 0, nullptr, 0,
+                                     nullptr, nullptr, 100000.0f, 0u, 0x42Cu,
+                                     &best, &tscore, dummy_cb, &hits) != nullptr) {
+            return false;
+        }
+    }
 
     return run_case(16, 0x424u) && run_case(16, 0x42Cu) && run_case(300, 0x42Cu);
 }
@@ -3599,6 +3939,9 @@ bool TestEquipPoolIsAllZeroSse2() noexcept {
             if (EquipPoolDataAllZeroSse2(ptr, sz)) return false;
             items[static_cast<size_t>(pos)].amount = 0LL;
         }
+    }
+    if (!EquipPoolDataAllZeroSse2(nullptr, 4)) {
+        return false;
     }
     return true;
 }
@@ -3655,14 +3998,14 @@ bool TestArmyLoopUafShield() noexcept {
     const uint32_t saved_v = g_army_loop_off_v18;
     const uint32_t saved_c = g_army_loop_off_combat_cnt;
     const FnUnitIsInCombat saved_fn = g_fn_army_loop_in_combat;
-    const uint64_t saved_rescues = g_army_loop_uaf_rescues_raw;
+    const uint64_t saved_rescues = g_army_loop_uaf_rescues.load(std::memory_order_relaxed);
 
     g_army_loop_off_data        = 0x290u;
     g_army_loop_off_size        = 0x29Cu;
     g_army_loop_off_v18         = 0x90u;
     g_army_loop_off_combat_cnt  = 0x1328u;
     g_fn_army_loop_in_combat    = static_cast<FnUnitIsInCombat>(in_combat_fn);
-    g_army_loop_uaf_rescues_raw = 0u;
+    g_army_loop_uaf_rescues.store(0u, std::memory_order_relaxed);
 
     FakeCountry ctry{};
     FakeUnit units[6]{};
@@ -3682,7 +4025,7 @@ bool TestArmyLoopUafShield() noexcept {
 
     SafeCountryArmyHourlyLoop(reinterpret_cast<uint8_t*>(&ctry));
 
-    bool ok = (ctry.combat_cnt == 3) && (g_army_loop_uaf_rescues_raw == 1u);
+    bool ok = (ctry.combat_cnt == 3) && (g_army_loop_uaf_rescues.load(std::memory_order_relaxed) == 1u);
     for (int32_t i = 0; i < 6; ++i) {
         if (units[i].calls != 1) {
             ok = false;
@@ -3697,7 +4040,7 @@ bool TestArmyLoopUafShield() noexcept {
     g_army_loop_off_v18         = saved_v;
     g_army_loop_off_combat_cnt  = saved_c;
     g_fn_army_loop_in_combat    = saved_fn;
-    g_army_loop_uaf_rescues_raw = saved_rescues;
+    g_army_loop_uaf_rescues.store(saved_rescues, std::memory_order_relaxed);
     return ok;
 }
 
@@ -3708,7 +4051,9 @@ void InstallUnitAiAccelHooks(uintptr_t base,
                             uint32_t& hooks_installed,
                             uint32_t& hooks_failed) noexcept {
     if (sigs.rva_ai_role_template_score != 0u && sigs.near_ai_role_template_score >= 5u) {
-        if (ExtractAiRoleScorerHelpers(base, sigs.rva_ai_role_template_score)) {
+        AiRoleScorerBindings ai_bindings{};
+        if (ExtractAiRoleScorerHelpers(base, sigs.rva_ai_role_template_score, ai_bindings)) {
+            CommitAiRoleScorerBindings(ai_bindings);
             InstallOneInlineHook(
                 base, "HOI4_AiRoleTemplateScore",
                 sigs.rva_ai_role_template_score, sigs.near_ai_role_template_score,
@@ -3818,18 +4163,21 @@ void GetUnitAiAccelStats(UnitAiAccelStats& out) noexcept {
     out = UnitAiAccelStats{};
     out.hooks_installed = g_md_hooks_installed.load(std::memory_order_relaxed);
     out.hooks_failed    = g_md_hooks_failed.load(std::memory_order_relaxed);
-    for (uint32_t i = 0u; i < kMdStatShards; ++i) {
-        const MdStatShard& s = g_md_stat_shards[i];
+    auto accum_shard = [&](const MdStatShard& s) noexcept {
         out.ai_role_cache_hits   += s.ai_role_cache_hits.load(std::memory_order_relaxed);
         out.diplo_empty_skips    += s.diplo_empty_skips.load(std::memory_order_relaxed);
         out.reinf_fast_calls     += s.reinf_fast_calls.load(std::memory_order_relaxed);
         out.attrition_fast_calls += s.attrition_fast_calls.load(std::memory_order_relaxed);
         out.attrition_prng_skips += s.attrition_prng_skips.load(std::memory_order_relaxed);
         out.comp_zero_alloc_hits += s.comp_zero_alloc_hits.load(std::memory_order_relaxed);
+    };
+    for (uint32_t i = 0u; i < kMdStatShards; ++i) {
+        accum_shard(g_md_stat_shards[i]);
     }
-    out.naval_spot_skips      = std::atomic_ref<uint64_t>(g_naval_spot_skips_raw).load(std::memory_order_relaxed);
+    accum_shard(g_md_overflow_shard);
+    out.naval_spot_skips      = g_naval_spot_skips.load(std::memory_order_relaxed);
     out.tf_mod_weather_skips  = 0u;
-    out.army_loop_uaf_rescues = std::atomic_ref<uint64_t>(g_army_loop_uaf_rescues_raw).load(std::memory_order_relaxed);
+    out.army_loop_uaf_rescues = g_army_loop_uaf_rescues.load(std::memory_order_relaxed);
 }
 
 bool VerifyAiRoleScorerOffsetsOffline(uintptr_t base,
@@ -3838,11 +4186,12 @@ bool VerifyAiRoleScorerOffsetsOffline(uintptr_t base,
                                       uint32_t& out_tmpl_flag_off) noexcept {
     out_dlc_flag_off  = 0u;
     out_tmpl_flag_off = 0u;
-    if (!ExtractAiRoleScorerHelpers(base, fn_rva)) {
+    AiRoleScorerBindings bindings{};
+    if (!ExtractAiRoleScorerHelpers(base, fn_rva, bindings)) {
         return false;
     }
-    out_dlc_flag_off  = g_off_ai_dlc_flag;
-    out_tmpl_flag_off = g_off_ai_tmpl_flag;
+    out_dlc_flag_off  = bindings.off_dlc_flag;
+    out_tmpl_flag_off = bindings.off_tmpl_flag;
     return true;
 }
 

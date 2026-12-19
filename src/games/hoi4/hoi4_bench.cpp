@@ -26,9 +26,9 @@
 #include "zlib_ng_bridge.h"
 #include <algorithm>
 #include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
-#include <vector>
 
 namespace hoi4_bench {
 
@@ -56,8 +56,12 @@ int      g_day_hour_cnt    = 0;
 double   g_day_work_ms     = 0.0;
 double   g_day_start_ms    = 0.0;
 uint64_t g_total_days      = 0;
-std::vector<double> g_day_wall_samples;
-std::vector<double> g_day_work_samples;
+constexpr size_t kMaxDaySamples = 20000u;
+double   g_day_wall_samples[kMaxDaySamples]{};
+double   g_day_work_samples[kMaxDaySamples]{};
+std::atomic<size_t> g_day_sample_count{0};
+std::atomic<bool>   g_summary_written{false};
+char     g_summary_buf[16384]{};
 
 void __fastcall DetourHourlyTick(void* game_state) {
     eng::fpu::EnsureDeterministicMxcsr();
@@ -98,9 +102,11 @@ void __fastcall DetourHourlyTick(void* game_state) {
     if (g_day_hour_cnt >= 24) {
         ++g_total_days;
         const double day_wall_ms = (t1 > g_day_start_ms) ? (t1 - g_day_start_ms) : g_day_work_ms;
-        if (g_day_wall_samples.size() < 20000) {
-            g_day_wall_samples.push_back(day_wall_ms);
-            g_day_work_samples.push_back(g_day_work_ms);
+        const size_t n = g_day_sample_count.load(std::memory_order_relaxed);
+        if (n < kMaxDaySamples) {
+            g_day_wall_samples[n] = day_wall_ms;
+            g_day_work_samples[n] = g_day_work_ms;
+            g_day_sample_count.store(n + 1u, std::memory_order_release);
         }
         if (g_log_bench && g_csv_ch != eng::log::kInvalidChannel) {
             char line[128];
@@ -114,22 +120,54 @@ void __fastcall DetourHourlyTick(void* game_state) {
     }
 
     if (g_auto_exit_hours > 0 && hrs >= g_auto_exit_hours) {
-        WriteSummaryReport(g_dll_dir, "auto_exit_hours reached");
+        hoi4_save::FlushSaveSpoolBarrier();
+        WriteSummaryReport(g_dll_dir, "auto_exit_hours reached", false);
         eng::log::FlushAll();
         ExitProcess(0);
     }
 }
 
-double Percentile(std::vector<double> vals, double p) {
-    if (vals.empty()) return 0.0;
-    std::sort(vals.begin(), vals.end());
-    const size_t idx = static_cast<size_t>(p * static_cast<double>(vals.size() - 1));
-    return vals[std::min(idx, vals.size() - 1)];
+void ComputeP50P95InPlace(double* vals, size_t n, double& out_p50, double& out_p95) noexcept {
+    if (!vals || n == 0u) {
+        out_p50 = 0.0;
+        out_p95 = 0.0;
+        return;
+    }
+    const size_t idx95 = (std::min)(static_cast<size_t>(0.95 * static_cast<double>(n - 1u)), n - 1u);
+    const size_t idx50 = (std::min)(static_cast<size_t>(0.50 * static_cast<double>(n - 1u)), idx95);
+    std::nth_element(vals, vals + idx95, vals + n);
+    out_p95 = vals[idx95];
+    if (idx50 < idx95) {
+        std::nth_element(vals, vals + idx50, vals + idx95);
+    }
+    out_p50 = vals[idx50];
 }
+
+struct SummaryWriter {
+    char*  buf = nullptr;
+    size_t cap = 0u;
+    size_t pos = 0u;
+
+    void AppendFmt(const char* fmt, ...) noexcept {
+        if (!buf || pos + 1u >= cap) return;
+        va_list ap;
+        va_start(ap, fmt);
+        const int n = _vsnprintf_s(buf + pos, cap - pos, _TRUNCATE, fmt, ap);
+        va_end(ap);
+        if (n > 0) {
+            pos += static_cast<size_t>(n);
+        } else if (n < 0) {
+            pos = cap - 1u;
+            buf[pos] = '\0';
+        }
+    }
+};
 
 }
 
 bool InitHourlyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_init_ms) {
+    g_summary_written.store(false, std::memory_order_relaxed);
+    g_day_sample_count.store(0u, std::memory_order_relaxed);
     g_log_bench       = cfg.log_bench;
     g_auto_exit_hours = cfg.auto_exit_hours;
     g_plugin_init_ms  = plugin_init_ms;
@@ -164,13 +202,13 @@ bool InitHourlyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_
     return true;
 }
 
-void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
+void WriteSummaryReport(const char* dll_dir, const char* pe_summary, bool process_terminating) {
     if (!dll_dir || !dll_dir[0]) return;
+    if (g_summary_written.exchange(true, std::memory_order_acq_rel)) return;
     char path[MAX_PATH]{};
     _snprintf_s(path, sizeof(path), _TRUNCATE, "%shoi4_perf_accel_summary.txt", dll_dir);
 
-    FILE* fp = nullptr;
-    if (fopen_s(&fp, path, "w") != 0 || !fp) return;
+    SummaryWriter out{g_summary_buf, sizeof(g_summary_buf), 0u};
 
     const auto slab = eng::slab::GetSlabStats();
     const auto tp   = hoi4_tp::GetThreadPoolStats();
@@ -184,31 +222,33 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
     const double sim_wall_s = (g_last_tick_ms > g_first_tick_ms)
         ? (g_last_tick_ms - g_first_tick_ms) / 1000.0 : 0.0;
 
-    fprintf(fp, "=== %s v%s Summary ===\n", HOI4_PERF_PRODUCT_NAME, HOI4_PERF_VERSION_STR);
-    fprintf(fp, "PE        : %s (ts=0x%08X img=0x%X, sig_solve=%.2fms%s)\n",
+    out.AppendFmt("=== %s v%s Summary ===\r\n", HOI4_PERF_PRODUCT_NAME, HOI4_PERF_VERSION_STR);
+    out.AppendFmt("PE        : %s (ts=0x%08X img=0x%X, sig_solve=%.2fms%s)\r\n",
             pe_summary ? pe_summary : "hoi4.exe",
             s.pe_timestamp, s.pe_size_of_image, s.solve_ms,
             s.from_disk_cache ? " [disk_cache]" : " [cold_0rva]");
-    fprintf(fp, "Topology  : %s\n", topo.summary);
-    fprintf(fp, "Startup   : %.2fs (DLL attach -> first HourlyTick)\n", startup_s);
-    fprintf(fp, "Sim Hours : %llu hours (%llu days) in %.2fs wall (%.2f days/sec, %.2f ms/hr work, max=%.2f ms)\n",
+    out.AppendFmt("Topology  : %s\r\n", topo.summary);
+    out.AppendFmt("Startup   : %.2fs (DLL attach -> first HourlyTick)\r\n", startup_s);
+    out.AppendFmt("Sim Hours : %llu hours (%llu days) in %.2fs wall (%.2f days/sec, %.2f ms/hr work, max=%.2f ms)\r\n",
             static_cast<unsigned long long>(hrs),
             static_cast<unsigned long long>(g_total_days),
             sim_wall_s,
             (sim_wall_s > 0.01) ? (static_cast<double>(g_total_days) / sim_wall_s) : 0.0,
             (hrs > 0) ? (g_total_tick_work_ms / static_cast<double>(hrs)) : 0.0,
             g_max_hour_ms);
-    if (!g_day_wall_samples.empty()) {
-        fprintf(fp, "Day Wall  : p50=%.2fms | p95=%.2fms | work_p50=%.2fms | work_p95=%.2fms\n",
-                Percentile(g_day_wall_samples, 0.50),
-                Percentile(g_day_wall_samples, 0.95),
-                Percentile(g_day_work_samples, 0.50),
-                Percentile(g_day_work_samples, 0.95));
+    const size_t sample_cnt = (std::min)(g_day_sample_count.load(std::memory_order_acquire), kMaxDaySamples);
+    if (sample_cnt > 0u) {
+        double wall_p50 = 0.0, wall_p95 = 0.0;
+        double work_p50 = 0.0, work_p95 = 0.0;
+        ComputeP50P95InPlace(g_day_wall_samples, sample_cnt, wall_p50, wall_p95);
+        ComputeP50P95InPlace(g_day_work_samples, sample_cnt, work_p50, work_p95);
+        out.AppendFmt("Day Wall  : p50=%.2fms | p95=%.2fms | work_p50=%.2fms | work_p95=%.2fms\r\n",
+                wall_p50, wall_p95, work_p50, work_p95);
     }
-    fprintf(fp, "Slab/mi   : active=%d peak_commit=%lluMB\n",
+    out.AppendFmt("Slab/mi   : active=%d peak_commit=%lluMB\r\n",
             slab.active ? 1 : 0,
             static_cast<unsigned long long>(slab.peak_commit_mb));
-    fprintf(fp, "ThreadPool: wait_hook=%d init_hook=%d worker_hook=%d scout_hook=%d hw_stub=%d | normal %d->%d low %d->%d | pin(P=%u E=%u)\n",
+    out.AppendFmt("ThreadPool: wait_hook=%d init_hook=%d worker_hook=%d scout_hook=%d hw_stub=%d | normal %d->%d low %d->%d | pin(P=%u E=%u)\r\n",
             tp.task_wait_hooked ? 1 : 0,
             tp.task_init_hooked ? 1 : 0,
             tp.worker_entry_hooked ? 1 : 0,
@@ -217,7 +257,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             tp.init_normal_orig, tp.init_normal_clamped,
             tp.init_low_orig, tp.init_low_clamped,
             tp.workers_pinned_perf, tp.workers_pinned_eff);
-    fprintf(fp, "TaskWait  : calls=%llu fast=%llu spin=%llu yields=%llu | waitpkg=%d(spins=%llu) fast_pop=%d(hits=%llu)\n",
+    out.AppendFmt("TaskWait  : calls=%llu fast=%llu spin=%llu yields=%llu | waitpkg=%d(spins=%llu) fast_pop=%d(hits=%llu)\r\n",
             static_cast<unsigned long long>(tp.wait_calls),
             static_cast<unsigned long long>(tp.wait_fast_hits),
             static_cast<unsigned long long>(tp.wait_spin_hits),
@@ -226,7 +266,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(tp.waitpkg_spins),
             tp.fast_pop_enabled ? 1 : 0,
             static_cast<unsigned long long>(tp.fast_pop_hits));
-    fprintf(fp, "FrameGov  : render_hook=%d gmap_hook=%d anim_hook=%d sgui_hook=%d present_hook=%d | renders=%llu skip_fg=%llu skip_bg=%llu | gmap=%llu skip=%llu anim_skip=%llu sgui=%llu(skip=%llu) | presents=%llu vsync_skip=%llu\n",
+    out.AppendFmt("FrameGov  : render_hook=%d gmap_hook=%d anim_hook=%d sgui_hook=%d present_hook=%d | renders=%llu skip_fg=%llu skip_bg=%llu | gmap=%llu skip=%llu anim_skip=%llu sgui=%llu(skip=%llu) | presents=%llu vsync_skip=%llu\r\n",
             fg.render_hooked ? 1 : 0,
             fg.gmap_hooked ? 1 : 0,
             fg.anim_hooked ? 1 : 0,
@@ -243,10 +283,10 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(fg.present_calls),
             static_cast<unsigned long long>(fg.present_vsync_skipped));
     const auto zng  = ckit::zng::GetZlibBridgeStats();
-    const auto st   = hoi4_startup::GetStartupAccelStats();
+    const auto st   = hoi4_startup::GetStartupAccelStats(process_terminating);
     const auto sv   = hoi4_save::GetSaveAccelStats();
-    const auto mp   = hoi4_mp::GetMpAccelStats();
-    fprintf(fp, "Startup   : vfs_neg=%llu(attr=%llu ff_neg=%llu ff_ex=%llu dirs=%u) | shd_lk=%d(hits=%llu) | tex_neg=%d(hits=%llu) | shader_cache=%d(hit=%llu miss=%llu) | physfs_clamp=%d(calls=%llu saved=%.1fMB) | prefetch(files=%llu bytes=%.1fMB time=%.1fms)\n",
+    const auto mp   = hoi4_mp::GetMpAccelStats(process_terminating);
+    out.AppendFmt("Startup   : vfs_neg=%llu(attr=%llu ff_neg=%llu ff_ex=%llu dirs=%u) | shd_lk=%d(hits=%llu) | tex_neg=%d(hits=%llu) | shader_cache=%d(hit=%llu miss=%llu) | physfs_clamp=%d(calls=%llu saved=%.1fMB) | prefetch(files=%llu bytes=%.1fMB time=%.1fms)\r\n",
             static_cast<unsigned long long>(st.vfs_neg_create_hits),
             static_cast<unsigned long long>(st.vfs_getattr_hits),
             static_cast<unsigned long long>(st.vfs_findfirst_neg_hits),
@@ -265,7 +305,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(st.prefetch_files_warmed),
             static_cast<double>(st.prefetch_bytes_warmed) / (1024.0 * 1024.0),
             static_cast<double>(st.prefetch_elapsed_us) / 1000.0);
-    fprintf(fp, "SaveSpool : active=%d hooks=%u | commits=%llu ok=%llu fail=%llu | last(raw=%.1fMB handoff=%.2fms disk=%.1fms) | barriers=%llu\n",
+    out.AppendFmt("SaveSpool : active=%d hooks=%u | commits=%llu ok=%llu fail=%llu | last(raw=%.1fMB handoff=%.2fms disk=%.1fms) | barriers=%llu\r\n",
             sv.active ? 1 : 0,
             sv.hooks_installed,
             static_cast<unsigned long long>(sv.commits_submitted),
@@ -275,7 +315,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<double>(sv.last_handoff_us) / 1000.0,
             static_cast<double>(sv.last_disk_commit_us) / 1000.0,
             static_cast<unsigned long long>(sv.barrier_flushes));
-    fprintf(fp, "MpTransfer: active=%d hooks=%u max_win=%u | xfers(start=%llu done=%llu) | chunks=%llu ack_refill=%llu retx=%llu bp=%llu pace=%llu steam_pkt=%llu\n",
+    out.AppendFmt("MpTransfer: active=%d hooks=%u max_win=%u | xfers(start=%llu done=%llu) | chunks=%llu ack_refill=%llu retx=%llu bp=%llu pace=%llu steam_pkt=%llu\r\n",
             mp.active ? 1 : 0,
             mp.hooks_installed,
             mp.configured_max_window,
@@ -287,7 +327,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(mp.backpressure_pauses),
             static_cast<unsigned long long>(mp.pacing_defers),
             static_cast<unsigned long long>(mp.steam_packets_sent));
-    fprintf(fp, "SimAccel  : mod=%d arr8=%u varmap=%d/%d/%d sift=%d+%d air=%d sparse=%d leaf=%u frustum=%d script=%d trade=%d gauss=%u sup=%u w6=%u w7=%u w9=%u w10=%u w11=%u w12=%u w14=%u w15=%u w16_17=%u erms=%u w18_19=%u stubs=%u w20=%u w22=%u w23=%u w25=%u w26=%u w27=%u late=%u gui_null_rescued=%llu resets=%llu (0-atomic)\n",
+    out.AppendFmt("SimAccel  : mod=%d arr8=%u varmap=%d/%d/%d sift=%d+%d air=%d sparse=%d leaf=%u frustum=%d script=%d trade=%d gauss=%u sup=%u w6=%u w7=%u w9=%u w10=%u w11=%u w12=%u w14=%u w15=%u w16_17=%u erms=%u w18_19=%u stubs=%u w20=%u w22=%u w23=%u w25=%u w26=%u w27=%u late=%u gui_null_rescued=%llu resets=%llu (0-atomic)\r\n",
             sim.mod_get_hooked ? 1 : 0,
             sim.array_insert_hooked,
             sim.varmap_find_hooked ? 1 : 0,
@@ -324,7 +364,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             sim.late_game_hooked,
             static_cast<unsigned long long>(sim.cgui_null_rescued),
             static_cast<unsigned long long>(sim.lifecycle_world_resets));
-    fprintf(fp, "JIT/Par   : formula_jit=%d (compiled=%llu) | bool_trig_jit=%u (compiled=%llu) | par_render_sort=%d | peace_area_saved=%llu\n",
+    out.AppendFmt("JIT/Par   : formula_jit=%d (compiled=%llu) | bool_trig_jit=%u (compiled=%llu) | par_render_sort=%d | peace_area_saved=%llu\r\n",
             sim.formula_jit_hooked ? 1 : 0,
             static_cast<unsigned long long>(sim.formula_jit_count),
             sim.bool_trig_jit_hooked,
@@ -341,7 +381,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
     hoi4_accel::GetJzmcAccelStats(jzm);
     hoi4_accel::GetUnitAiAccelStats(uai);
     hoi4_accel::GetRenderAccelStats(rnd);
-    fprintf(fp, "SupplyPWCH: hooks=%u | dijk(hit=%llu miss=%llu) rail_skip=%llu nav_skip=%llu tls_memo=%llu hub_hoist=%llu sparse_ret=%llu/%llu\n",
+    out.AppendFmt("SupplyPWCH: hooks=%u | dijk(hit=%llu miss=%llu) rail_skip=%llu nav_skip=%llu tls_memo=%llu hub_hoist=%llu sparse_ret=%llu/%llu\r\n",
             sim.supply_pwch_hooked,
             static_cast<unsigned long long>(spw.dijkstra_hits),
             static_cast<unsigned long long>(spw.dijkstra_misses),
@@ -351,7 +391,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(spw.hub_hoist_hits),
             static_cast<unsigned long long>(spw.sparse_retain_resets),
             static_cast<unsigned long long>(spw.sparse_retain_reuses));
-    fprintf(fp, "KSWI/L2JIT: hooks=%u | l2(hit=%llu comp=%llu inl=%llu) flag(hit=%llu miss=%llu) idea_sse2=%llu trade_coal=%llu(fl=%llu) meta_skip=%llu\n",
+    out.AppendFmt("KSWI/L2JIT: hooks=%u | l2(hit=%llu comp=%llu inl=%llu) flag(hit=%llu miss=%llu) idea_sse2=%llu trade_coal=%llu(fl=%llu) meta_skip=%llu\r\n",
             sim.kswi_jit_hooked,
             static_cast<unsigned long long>(ksw.l2_jit_hits),
             static_cast<unsigned long long>(ksw.l2_jit_compiled),
@@ -362,7 +402,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(ksw.trade_coalesce_saved),
             static_cast<unsigned long long>(ksw.trade_coalesce_flushes),
             static_cast<unsigned long long>(ksw.meta_scope_bypasses));
-    fprintf(fp, "JZMC/Var  : hooks=%u | shadow(hit=%llu zero=%llu) rng_rej=%llu sse2=%llu dyn_skip=%llu sv(gc=%llu clr=%llu ext=%llu) strh=%llu trd=%llu\n",
+    out.AppendFmt("JZMC/Var  : hooks=%u | shadow(hit=%llu zero=%llu) rng_rej=%llu sse2=%llu dyn_skip=%llu sv(gc=%llu clr=%llu ext=%llu) strh=%llu trd=%llu\r\n",
             sim.jzmc_accel_hooked,
             static_cast<unsigned long long>(jzm.jzmc_shadow_hits),
             static_cast<unsigned long long>(jzm.jzmc_zero_rejects),
@@ -374,7 +414,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(jzm.sv_eval_ext_hits),
             static_cast<unsigned long long>(jzm.strhash_cache_hits),
             static_cast<unsigned long long>(jzm.trade_scan_fast_hits));
-    fprintf(fp, "UnitAiFast: hooks=%u | ai_role=%llu diplo_skip=%llu reinf=%llu attr=%llu(prng_skip=%llu) nav_spot=%llu comp0=%llu tf_wx=%llu uaf_fix=%llu\n",
+    out.AppendFmt("UnitAiFast: hooks=%u | ai_role=%llu diplo_skip=%llu reinf=%llu attr=%llu(prng_skip=%llu) nav_spot=%llu comp0=%llu tf_wx=%llu uaf_fix=%llu\r\n",
             sim.unit_ai_accel_hooked,
             static_cast<unsigned long long>(uai.ai_role_cache_hits),
             static_cast<unsigned long long>(uai.diplo_empty_skips),
@@ -385,7 +425,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(uai.comp_zero_alloc_hits),
             static_cast<unsigned long long>(uai.tf_mod_weather_skips),
             static_cast<unsigned long long>(uai.army_loop_uaf_rescues));
-    fprintf(fp, "RenderFast: hooks=%u | r2d=%llu(leaf_skip=%llu) qt_skip=%llu att_node_hit=%llu dec_bkt=%llu loc_h=%llu ovl=%llu bdr(arg3=%llu hl=%llu)\n",
+    out.AppendFmt("RenderFast: hooks=%u | r2d=%llu(leaf_skip=%llu) qt_skip=%llu att_node_hit=%llu dec_bkt=%llu loc_h=%llu ovl=%llu bdr(arg3=%llu hl=%llu)\r\n",
             sim.render_accel_hooked,
             static_cast<unsigned long long>(rnd.render2d_calls),
             static_cast<unsigned long long>(rnd.render2d_leaf_skips),
@@ -398,7 +438,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(rnd.bdr_hl_fast));
     const auto lat = hoi4_sim::GetLateAccelStats();
     const auto lpt = hoi4_sim::GetLptSchedStats();
-    fprintf(fp, "LateSim   : hooks=%u | sup(l6=%llu l4=%llu lrst=%llu) scope_noop=%llu mct_static=%llu | lxd_army=%llu lxd_air=%llu trade_lpt=%llu land_astar_fast=%llu\n",
+    out.AppendFmt("LateSim   : hooks=%u | sup(l6=%llu l4=%llu lrst=%llu) scope_noop=%llu mct_static=%llu | lxd_army=%llu lxd_air=%llu trade_lpt=%llu land_astar_fast=%llu\r\n",
             lat.hooks_installed,
             static_cast<unsigned long long>(lat.sup_l6_batches),
             static_cast<unsigned long long>(lat.sup_l4_batches),
@@ -409,7 +449,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(lat.lxd_air_batches),
             static_cast<unsigned long long>(lpt.trade_lpt_dispatches),
             static_cast<unsigned long long>(lat.land_astar_fast));
-    fprintf(fp, "Combat/Sup: org_scope_skip=%llu frt_dbg_skip=%llu refptr=%u/2 openlist=%u/5 sup_ctry2=%llu eq_chain=%llu str_ratio=%llu\n",
+    out.AppendFmt("Combat/Sup: org_scope_skip=%llu frt_dbg_skip=%llu refptr=%u/2 openlist=%u/5 sup_ctry2=%llu eq_chain=%llu str_ratio=%llu\r\n",
             static_cast<unsigned long long>(lat.org_scope_skip),
             static_cast<unsigned long long>(lat.frt_dbg_skip),
             lat.refptr_patched,
@@ -417,7 +457,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(lat.sup_ctry2_fast),
             static_cast<unsigned long long>(lat.eq_chain_fast),
             static_cast<unsigned long long>(lat.str_ratio_fast));
-    fprintf(fp, "Path/Prod : rvm_fast=%llu log_skip=%llu(buf=%llu) sp_comp=%llu sp_tgt=%llu sp_memo=%llu wake_fix=%llu np_pre=%llu sts_fast=%llu prod_memo=%llu(vtc=%llu) sfc=%llu arena_z=%llu\n",
+    out.AppendFmt("Path/Prod : rvm_fast=%llu log_skip=%llu(buf=%llu) sp_comp=%llu sp_tgt=%llu sp_memo=%llu wake_fix=%llu np_pre=%llu sts_fast=%llu prod_memo=%llu(vtc=%llu) sfc=%llu arena_z=%llu\r\n",
             static_cast<unsigned long long>(jzm.rvm_fast_hits),
             static_cast<unsigned long long>(st.log_flush_skipped),
             static_cast<unsigned long long>(st.log_buf_applied),
@@ -431,7 +471,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(lat.prod_vtc_hits),
             static_cast<unsigned long long>(lat.supply_flow_fast),
             static_cast<unsigned long long>(lat.arena_zero_fast));
-    fprintf(fp, "Trade/Nav : trade_bm=%llu(n=%u) t48_empty=%llu wake0=%llu(casc=%llu) sup_lam=%llu score_fast=%llu sp_neg=%llu nav_memo=%llu nav_reg=%llu d2_lut=%llu can_prod=%llu\n",
+    out.AppendFmt("Trade/Nav : trade_bm=%llu(n=%u) t48_empty=%llu wake0=%llu(casc=%llu) sup_lam=%llu score_fast=%llu sp_neg=%llu nav_memo=%llu nav_reg=%llu d2_lut=%llu can_prod=%llu\r\n",
             static_cast<unsigned long long>(jzm.trade_bm_hits),
             jzm.trade_bm_last_n,
             static_cast<unsigned long long>(sim.e4_t48_empty_hits),
@@ -444,7 +484,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(sim.e4_nav_reg_rejects),
             static_cast<unsigned long long>(sim.e4_d2_lut_hits),
             static_cast<unsigned long long>(lat.e4_can_produce_fast));
-    fprintf(fp, "Mod/Air   : hooks=%u | mod_add=%d(batch=%llu keys=%llu sgl=%llu copy_sc=%d:%llu) memcmp=%d | rmv=%llu str_cap=%llu ab_met=%llu air_sc=%llu col_w=%llu\n",
+    out.AppendFmt("Mod/Air   : hooks=%u | mod_add=%d(batch=%llu keys=%llu sgl=%llu copy_sc=%d:%llu) memcmp=%d | rmv=%llu str_cap=%llu ab_met=%llu air_sc=%llu col_w=%llu\r\n",
             lat.e5_hooks_installed + (jzm.e5_mod_add_hooked ? 1u : 0u) + (jzm.e6_mod_copy_scaled_hooked ? 1u : 0u),
             jzm.e5_mod_add_hooked ? 1 : 0,
             static_cast<unsigned long long>(jzm.e5_mod_add_batch_hits),
@@ -458,7 +498,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(lat.e5_airbase_metric_fast),
             static_cast<unsigned long long>(lat.e5_calc_air_score_fast),
             static_cast<unsigned long long>(lat.e5_collect_wings_fast));
-    fprintf(fp, "zlib-ng   : hooks=%u (def=%d inf=%d crc32=%d adler32=%d) | def_inits=%llu inf_inits=%llu\n",
+    out.AppendFmt("zlib-ng   : hooks=%u (def=%d inf=%d crc32=%d adler32=%d) | def_inits=%llu inf_inits=%llu\r\n",
             zng.hooks_installed,
             zng.deflate_active ? 1 : 0,
             zng.inflate_active ? 1 : 0,
@@ -466,7 +506,16 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             zng.adler32_active ? 1 : 0,
             static_cast<unsigned long long>(zng.deflate_inits),
             static_cast<unsigned long long>(zng.inflate_inits));
-    fclose(fp);
+
+    HANDLE hf = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD written = 0u;
+        if (out.pos > 0u) {
+            (void)WriteFile(hf, out.buf, static_cast<DWORD>(out.pos), &written, nullptr);
+        }
+        CloseHandle(hf);
+    }
 }
 
 }

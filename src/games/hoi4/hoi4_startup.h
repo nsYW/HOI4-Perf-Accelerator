@@ -57,6 +57,6 @@ void OnFirstGameplayTick() noexcept;
 
 void ShutdownStartupAccel(bool process_terminating) noexcept;
 
-StartupAccelStats GetStartupAccelStats() noexcept;
+StartupAccelStats GetStartupAccelStats(bool process_terminating = false) noexcept;
 
 }

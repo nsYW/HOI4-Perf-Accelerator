@@ -12,6 +12,6 @@ struct BenchConfig {
 
 bool InitHourlyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_init_ms);
 
-void WriteSummaryReport(const char* dll_dir, const char* pe_summary);
+void WriteSummaryReport(const char* dll_dir, const char* pe_summary, bool process_terminating = false);
 
 }

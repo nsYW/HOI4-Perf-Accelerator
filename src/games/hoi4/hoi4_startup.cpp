@@ -222,6 +222,11 @@ inline bool NormalizeTexPathStack(std::string_view src, char (&dst)[512], size_t
         dst[n++] = static_cast<char>(b);
     }
     dst[n] = '\0';
+    const std::string_view norm_sv(dst, n);
+    if (norm_sv.find("cache/") != std::string_view::npos ||
+        norm_sv.find("flagfiles") != std::string_view::npos) {
+        return false;
+    }
     out_len = n;
     return true;
 }
@@ -284,6 +289,42 @@ std::vector<std::wstring>      g_pending_paths;
 std::atomic<bool>              g_prefetch_armed{false};
 std::atomic<bool>              g_prefetch_learning{false};
 std::atomic<bool>              g_prefetch_finalized{false};
+std::atomic<bool>              g_shutdown_started{false};
+SRWLOCK                        g_bg_finalize_lock = SRWLOCK_INIT;
+HANDLE                         g_bg_finalize_thread = nullptr;
+std::atomic<uint64_t>          g_cached_prefetch_files{0};
+std::atomic<uint64_t>          g_cached_prefetch_bytes{0};
+std::atomic<uint64_t>          g_cached_prefetch_elapsed_us{0};
+std::atomic<uint64_t>          g_cached_vfs_neg_create{0};
+std::atomic<uint64_t>          g_cached_vfs_getattr{0};
+std::atomic<uint64_t>          g_cached_vfs_ff_neg{0};
+std::atomic<uint64_t>          g_cached_vfs_ff_upg{0};
+std::atomic<uint32_t>          g_cached_vfs_dirs{0};
+std::atomic<uint64_t>          g_cached_shader_hits{0};
+std::atomic<uint64_t>          g_cached_shader_misses{0};
+
+void SnapshotPrefetchStatsLockedSafe() noexcept {
+    const auto pst = g_prefetch_engine.stats();
+    if (pst.files_prefetched > 0u || pst.bytes_prefetched > 0u || pst.elapsed_us > 0u) {
+        g_cached_prefetch_files.store(pst.files_prefetched, std::memory_order_relaxed);
+        g_cached_prefetch_bytes.store(pst.bytes_prefetched, std::memory_order_relaxed);
+        g_cached_prefetch_elapsed_us.store(pst.elapsed_us, std::memory_order_relaxed);
+    }
+}
+
+DWORD WINAPI BgFinalizePrefetchProc(LPVOID param) {
+    try {
+        const bool do_save = (param != nullptr);
+        if (do_save) {
+            g_prefetch_engine.save_manifest(g_manifest_path, g_playset_hash);
+        } else {
+            g_prefetch_engine.cancel_and_join();
+            SnapshotPrefetchStatsLockedSafe();
+        }
+    } catch (...) {
+    }
+    return 0u;
+}
 
 uint64_t ComputeHoi4PlaysetHash(const char* host_exe_dir, uint32_t pe_ts, uint32_t pe_img) {
     uint64_t h = 14695981039346656037ULL;
@@ -450,88 +491,94 @@ void __fastcall DetourFileLoggerFlush(void* logger) {
         ~LoggerMutexGuard() noexcept {
             if (mtx) g_fn_unlock_logger_mutex(mtx);
         }
+        LoggerMutexGuard(const LoggerMutexGuard&) = delete;
+        LoggerMutexGuard& operator=(const LoggerMutexGuard&) = delete;
     };
-    LoggerMutexGuard logger_guard;
 
-    void* physfs_file = nullptr;
-    const uint8_t* const archive_file = *reinterpret_cast<const uint8_t* const*>(lg + 0x48);
-    if (archive_file != nullptr && g_vfile_physfs_vtbl != 0u) {
-        const uint8_t* const vfile = *reinterpret_cast<const uint8_t* const*>(archive_file + 0x08);
-        if (vfile != nullptr && *reinterpret_cast<const uintptr_t*>(vfile) == g_vfile_physfs_vtbl) {
-            void* const pf = *reinterpret_cast<void* const*>(vfile + 0x10);
-            if (pf != nullptr && !hoi4_save::IsSpoolHandle(pf)) {
-                const uint8_t for_reading = *reinterpret_cast<const uint8_t*>(
-                    reinterpret_cast<const uint8_t*>(pf) + 8u);
-                if (for_reading == 0u) {
-                    physfs_file = pf;
+    bool should_call_orig = false;
+    {
+        LoggerMutexGuard logger_guard;
+
+        void* physfs_file = nullptr;
+        const uint8_t* const archive_file = *reinterpret_cast<const uint8_t* const*>(lg + 0x48);
+        if (archive_file != nullptr && g_vfile_physfs_vtbl != 0u) {
+            const uint8_t* const vfile = *reinterpret_cast<const uint8_t* const*>(archive_file + 0x08);
+            if (vfile != nullptr && *reinterpret_cast<const uintptr_t*>(vfile) == g_vfile_physfs_vtbl) {
+                void* const pf = *reinterpret_cast<void* const*>(vfile + 0x10);
+                if (pf != nullptr && !hoi4_save::IsSpoolHandle(pf)) {
+                    const uint8_t for_reading = *reinterpret_cast<const uint8_t*>(
+                        reinterpret_cast<const uint8_t*>(pf) + 8u);
+                    if (for_reading == 0u) {
+                        physfs_file = pf;
+                    }
                 }
+            }
+        }
+
+        if (physfs_file == nullptr) {
+            should_call_orig = true;
+        } else {
+            LARGE_INTEGER now_li{};
+            QueryPerformanceCounter(&now_li);
+            const int64_t now_qpc = now_li.QuadPart;
+
+            bool need_set_buf = false;
+            bool skip_flush   = false;
+
+            AcquireSRWLockExclusive(&g_log_buf_lock);
+            size_t found_idx  = kLogBufSlots;
+            size_t empty_idx  = kLogBufSlots;
+            size_t oldest_idx = 0u;
+            int64_t oldest_ts = g_log_buf_slots[0].last_flush_qpc;
+            for (size_t i = 0u; i < kLogBufSlots; ++i) {
+                if (g_log_buf_slots[i].logger == logger) {
+                    found_idx = i;
+                    break;
+                }
+                if (empty_idx == kLogBufSlots && g_log_buf_slots[i].logger == nullptr) {
+                    empty_idx = i;
+                }
+                if (g_log_buf_slots[i].last_flush_qpc < oldest_ts) {
+                    oldest_ts = g_log_buf_slots[i].last_flush_qpc;
+                    oldest_idx = i;
+                }
+            }
+            const size_t slot_idx = (found_idx < kLogBufSlots) ? found_idx
+                                  : ((empty_idx < kLogBufSlots) ? empty_idx : oldest_idx);
+            LogBufSlot& slot = g_log_buf_slots[slot_idx];
+            if (slot.logger != logger || slot.physfs_file != physfs_file) {
+                slot.logger         = logger;
+                slot.physfs_file    = physfs_file;
+                slot.last_flush_qpc = now_qpc;
+                need_set_buf        = true;
+            } else if (g_log_flush_interval_qpc > 0 &&
+                       now_qpc >= slot.last_flush_qpc &&
+                       (now_qpc - slot.last_flush_qpc) < g_log_flush_interval_qpc) {
+                skip_flush = true;
+            } else {
+                slot.last_flush_qpc = now_qpc;
+            }
+            ReleaseSRWLockExclusive(&g_log_buf_lock);
+
+            if (need_set_buf) {
+                const FnPhysfsSetBuffer setbuf_fn = g_orig_physfs_set_buffer ? g_orig_physfs_set_buffer : g_raw_physfs_set_buffer;
+                if (setbuf_fn) {
+                    setbuf_fn(physfs_file, 65536ULL);
+                    g_log_buf_applied.fetch_add(1u, std::memory_order_relaxed);
+                }
+                should_call_orig = true;
+            } else if (skip_flush) {
+                g_log_flush_skipped.fetch_add(1u, std::memory_order_relaxed);
+                should_call_orig = false;
+            } else {
+                should_call_orig = true;
             }
         }
     }
 
-    if (physfs_file == nullptr) {
+    if (should_call_orig) {
         g_orig_file_logger_flush(logger);
-        return;
     }
-
-    LARGE_INTEGER now_li{};
-    QueryPerformanceCounter(&now_li);
-    const int64_t now_qpc = now_li.QuadPart;
-
-    bool need_set_buf = false;
-    bool skip_flush   = false;
-
-    AcquireSRWLockExclusive(&g_log_buf_lock);
-    size_t found_idx  = kLogBufSlots;
-    size_t empty_idx  = kLogBufSlots;
-    size_t oldest_idx = 0u;
-    int64_t oldest_ts = g_log_buf_slots[0].last_flush_qpc;
-    for (size_t i = 0u; i < kLogBufSlots; ++i) {
-        if (g_log_buf_slots[i].logger == logger) {
-            found_idx = i;
-            break;
-        }
-        if (empty_idx == kLogBufSlots && g_log_buf_slots[i].logger == nullptr) {
-            empty_idx = i;
-        }
-        if (g_log_buf_slots[i].last_flush_qpc < oldest_ts) {
-            oldest_ts = g_log_buf_slots[i].last_flush_qpc;
-            oldest_idx = i;
-        }
-    }
-    const size_t slot_idx = (found_idx < kLogBufSlots) ? found_idx
-                          : ((empty_idx < kLogBufSlots) ? empty_idx : oldest_idx);
-    LogBufSlot& slot = g_log_buf_slots[slot_idx];
-    if (slot.logger != logger || slot.physfs_file != physfs_file) {
-        slot.logger         = logger;
-        slot.physfs_file    = physfs_file;
-        slot.last_flush_qpc = now_qpc;
-        need_set_buf        = true;
-    } else if (g_log_flush_interval_qpc > 0 &&
-               now_qpc >= slot.last_flush_qpc &&
-               (now_qpc - slot.last_flush_qpc) < g_log_flush_interval_qpc) {
-        skip_flush = true;
-    } else {
-        slot.last_flush_qpc = now_qpc;
-    }
-    ReleaseSRWLockExclusive(&g_log_buf_lock);
-
-    if (need_set_buf) {
-        const FnPhysfsSetBuffer setbuf_fn = g_orig_physfs_set_buffer ? g_orig_physfs_set_buffer : g_raw_physfs_set_buffer;
-        if (setbuf_fn) {
-            setbuf_fn(physfs_file, 65536ULL);
-            g_log_buf_applied.fetch_add(1u, std::memory_order_relaxed);
-        }
-        g_orig_file_logger_flush(logger);
-        return;
-    }
-
-    if (skip_flush) {
-        g_log_flush_skipped.fetch_add(1u, std::memory_order_relaxed);
-        return;
-    }
-
-    g_orig_file_logger_flush(logger);
 }
 
 }
@@ -703,7 +750,9 @@ void OnFirstGameplayTick() noexcept {
         g_vfs_peak_dirs.store(g_vfs_cache_ref->CachedDirCount(), std::memory_order_relaxed);
     }
     ckit::vfs::SetStartupReadObserver(nullptr);
-    g_prefetch_armed.store(false, std::memory_order_release);
+    if (g_prefetch_armed.exchange(false, std::memory_order_acq_rel)) {
+        std::vector<std::wstring>().swap(g_pending_paths);
+    }
 
     if (g_shader_lk_active.exchange(false, std::memory_order_acq_rel)) {
         AcquireSRWLockExclusive(&g_shader_lk_lock);
@@ -718,22 +767,75 @@ void OnFirstGameplayTick() noexcept {
         }
     }
 
+    auto spawn_bg = [](bool do_save) noexcept -> bool {
+        AcquireSRWLockExclusive(&g_bg_finalize_lock);
+        if (g_shutdown_started.load(std::memory_order_acquire) || g_bg_finalize_thread != nullptr) {
+            ReleaseSRWLockExclusive(&g_bg_finalize_lock);
+            return false;
+        }
+        HANDLE th = CreateThread(nullptr, 0u, &BgFinalizePrefetchProc,
+                                 do_save ? reinterpret_cast<LPVOID>(1) : nullptr, 0u, nullptr);
+        g_bg_finalize_thread = th;
+        ReleaseSRWLockExclusive(&g_bg_finalize_lock);
+        return th != nullptr;
+    };
+
     if (g_prefetch_learning.exchange(false, std::memory_order_acq_rel)) {
         g_prefetch_engine.stop_recording();
         if (!g_manifest_path.empty() && g_prefetch_engine.recorded_count() >= 64u) {
-            g_prefetch_engine.save_manifest(g_manifest_path, g_playset_hash);
+            if (!spawn_bg(true)) {
+                try {
+                    g_prefetch_engine.save_manifest(g_manifest_path, g_playset_hash);
+                } catch (...) {
+                }
+            }
         }
     } else {
-        g_prefetch_engine.wait_complete();
+        if (!spawn_bg(false)) {
+            try {
+                g_prefetch_engine.cancel_and_join();
+            } catch (...) {
+            }
+            SnapshotPrefetchStatsLockedSafe();
+        }
     }
 }
 
 void ShutdownStartupAccel(bool process_terminating) noexcept {
+    g_shutdown_started.store(true, std::memory_order_release);
     ckit::vfs::SetStartupReadObserver(nullptr);
-    g_prefetch_armed.store(false, std::memory_order_release);
+    const bool claimed_pending = g_prefetch_armed.exchange(false, std::memory_order_acq_rel);
     g_prefetch_learning.store(false, std::memory_order_release);
     g_shader_lk_active.store(false, std::memory_order_release);
     g_tex_neg_active.store(false, std::memory_order_release);
+
+    if (g_vfs_cache_ref) {
+        g_cached_vfs_neg_create.store(g_vfs_cache_ref->CreateFileNegHits(), std::memory_order_relaxed);
+        g_cached_vfs_getattr.store(g_vfs_cache_ref->GetAttrCacheHits(), std::memory_order_relaxed);
+        g_cached_vfs_ff_neg.store(g_vfs_cache_ref->FindFirstNegHits(), std::memory_order_relaxed);
+        g_cached_vfs_ff_upg.store(g_vfs_cache_ref->FindFirstUpgraded(), std::memory_order_relaxed);
+        g_cached_vfs_dirs.store(g_vfs_cache_ref->PeakCachedDirCount(), std::memory_order_relaxed);
+    }
+    const auto sst = eng::gfx::GetD3DShaderCacheStats();
+    g_cached_shader_hits.store(sst.cache_hits, std::memory_order_relaxed);
+    g_cached_shader_misses.store(sst.cache_misses, std::memory_order_relaxed);
+
+    if (!process_terminating) {
+        HANDLE th = nullptr;
+        AcquireSRWLockExclusive(&g_bg_finalize_lock);
+        th = g_bg_finalize_thread;
+        g_bg_finalize_thread = nullptr;
+        ReleaseSRWLockExclusive(&g_bg_finalize_lock);
+        if (th) {
+            WaitForSingleObject(th, INFINITE);
+            CloseHandle(th);
+        }
+        SnapshotPrefetchStatsLockedSafe();
+        if (claimed_pending) {
+            std::vector<std::wstring>().swap(g_pending_paths);
+        }
+    }
+
     g_prefetch_engine.shutdown(process_terminating);
     if (!process_terminating) {
         AcquireSRWLockExclusive(&g_shader_lk_lock);
@@ -749,7 +851,7 @@ void ShutdownStartupAccel(bool process_terminating) noexcept {
     }
 }
 
-StartupAccelStats GetStartupAccelStats() noexcept {
+StartupAccelStats GetStartupAccelStats(bool process_terminating) noexcept {
     StartupAccelStats st{};
     st.shader_cache_active   = g_shader_active.load(std::memory_order_acquire);
     st.shader_lookup_hooked  = g_shader_lk_hooked.load(std::memory_order_acquire);
@@ -770,14 +872,26 @@ StartupAccelStats GetStartupAccelStats() noexcept {
         st.vfs_findfirst_neg_hits = g_vfs_cache_ref->FindFirstNegHits();
         st.vfs_findfirst_upgraded = g_vfs_cache_ref->FindFirstUpgraded();
         st.vfs_cached_dirs        = g_vfs_cache_ref->PeakCachedDirCount();
+    } else {
+        st.vfs_neg_create_hits    = g_cached_vfs_neg_create.load(std::memory_order_relaxed);
+        st.vfs_getattr_hits       = g_cached_vfs_getattr.load(std::memory_order_relaxed);
+        st.vfs_findfirst_neg_hits = g_cached_vfs_ff_neg.load(std::memory_order_relaxed);
+        st.vfs_findfirst_upgraded = g_cached_vfs_ff_upg.load(std::memory_order_relaxed);
+        st.vfs_cached_dirs        = g_cached_vfs_dirs.load(std::memory_order_relaxed);
     }
-    const auto pst = g_prefetch_engine.stats();
-    st.prefetch_files_warmed = pst.files_prefetched;
-    st.prefetch_bytes_warmed = pst.bytes_prefetched;
-    st.prefetch_elapsed_us   = pst.elapsed_us;
+    if (!process_terminating && !g_shutdown_started.load(std::memory_order_acquire)) {
+        const auto pst = g_prefetch_engine.stats();
+        st.prefetch_files_warmed = pst.files_prefetched;
+        st.prefetch_bytes_warmed = pst.bytes_prefetched;
+        st.prefetch_elapsed_us   = pst.elapsed_us;
+    } else {
+        st.prefetch_files_warmed = g_cached_prefetch_files.load(std::memory_order_relaxed);
+        st.prefetch_bytes_warmed = g_cached_prefetch_bytes.load(std::memory_order_relaxed);
+        st.prefetch_elapsed_us   = g_cached_prefetch_elapsed_us.load(std::memory_order_relaxed);
+    }
     const auto sst = eng::gfx::GetD3DShaderCacheStats();
-    st.shader_hits   = sst.cache_hits;
-    st.shader_misses = sst.cache_misses;
+    st.shader_hits   = sst.cache_hits ? sst.cache_hits : g_cached_shader_hits.load(std::memory_order_relaxed);
+    st.shader_misses = sst.cache_misses ? sst.cache_misses : g_cached_shader_misses.load(std::memory_order_relaxed);
     return st;
 }
 

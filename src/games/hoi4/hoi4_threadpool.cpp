@@ -33,16 +33,29 @@ struct alignas(64) PaddedAtomic {
 static_assert(sizeof(PaddedAtomic<uint64_t>) == 64u, "PaddedAtomic<uint64_t> must be 64B");
 static_assert(sizeof(PaddedAtomic<uint32_t>) == 64u, "PaddedAtomic<uint32_t> must be 64B");
 
-alignas(64) uint32_t g_off_task_impl               = 0u;
-uint32_t             g_off_task_state              = 0u;
-uint32_t             g_off_worker_prio             = 0u;
-uint32_t             g_perf_normal_slots           = 7u;
-uint64_t             g_tsc_per_us                  = 3500ULL;
-uint64_t             g_spin_hold_perf_tsc          = 0ULL;
-uint64_t             g_spin_hold_eff_tsc           = 0ULL;
-uint64_t             g_recent_work_window_tsc      = 0ULL;
-uint64_t             g_last_work_update_stride_tsc = 0ULL;
-bool                 g_has_waitpkg                 = false;
+alignas(64) uint32_t              g_off_task_impl               = 0u;
+uint32_t                          g_off_task_state              = 0u;
+uint32_t                          g_off_worker_prio             = 0u;
+std::atomic<uint32_t>             g_perf_normal_slots{7u};
+uint64_t                          g_tsc_per_us                  = 3500ULL;
+uint64_t                          g_spin_hold_perf_tsc          = 0ULL;
+uint64_t                          g_spin_hold_eff_tsc           = 0ULL;
+uint64_t                          g_recent_work_window_tsc      = 0ULL;
+uint64_t                          g_last_work_update_stride_tsc = 0ULL;
+bool                              g_has_waitpkg                 = false;
+
+alignas(64) std::atomic<const uint8_t*> g_lane_slots_ptr[3]{ nullptr, nullptr, nullptr };
+alignas(64) std::atomic<uint64_t>       g_lane_pcore_mask[3]{ 0ULL, 0ULL, 0ULL };
+
+inline uint64_t LookupLanePcoreMask(const uint8_t* slots) noexcept {
+    if (!slots) return 0ULL;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (g_lane_slots_ptr[i].load(std::memory_order_acquire) == slots) {
+            return g_lane_pcore_mask[i].load(std::memory_order_relaxed);
+        }
+    }
+    return 0ULL;
+}
 
 using FnTaskWait      = void(__fastcall*)(const void* task);
 using FnTaskMgrInit   = void*(__fastcall*)(void* mgr, void* name_str, int32_t num_normal, int32_t num_low);
@@ -79,12 +92,16 @@ PaddedAtomic<uint64_t> g_last_work_tsc{0};
 alignas(64) std::atomic<int32_t> g_lane_holding[3 * 16]{};
 
 struct LaneHoldGuard {
-    std::atomic<int32_t>& counter;
-    explicit LaneHoldGuard(std::atomic<int32_t>& c) noexcept : counter(c) {
-        counter.fetch_add(1, std::memory_order_acq_rel);
+    std::atomic<int32_t>* counter;
+    explicit LaneHoldGuard(std::atomic<int32_t>* c) noexcept : counter(c) {
+        if (counter) {
+            counter->fetch_add(1, std::memory_order_acq_rel);
+        }
     }
     ~LaneHoldGuard() noexcept {
-        counter.fetch_sub(1, std::memory_order_release);
+        if (counter) {
+            counter->fetch_sub(1, std::memory_order_release);
+        }
     }
     LaneHoldGuard(const LaneHoldGuard&) = delete;
     LaneHoldGuard& operator=(const LaneHoldGuard&) = delete;
@@ -160,25 +177,38 @@ inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
 
 int32_t WakeWorkerMode0Bounded(uint8_t* slots,
                                int32_t num_slots,
-                               FnWorkerWakeSlot wake_fn) noexcept {
+                               FnWorkerWakeSlot wake_fn,
+                               uint64_t pcore_mask = 0ULL) noexcept {
     if (!slots || num_slots <= 0 || !wake_fn) return 0;
     bool has_notified = false;
-    int32_t first_active = -1;
+    int32_t first_sleep_other = -1;
+    int32_t first_active_p = -1;
+    int32_t first_active_other = -1;
 
     for (int32_t i = 0; i < num_slots; ++i) {
         uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
         const uint8_t st = *reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
+        const bool is_p = (pcore_mask != 0ULL) && (i < 64) && ((pcore_mask & (1ULL << i)) != 0ULL);
         if (st == 1u) {
-            wake_fn(slot);
-            return 1;
-        }
-        if (st == 2u) {
+            if (pcore_mask == 0ULL || is_p) {
+                wake_fn(slot);
+                return 1;
+            }
+            if (first_sleep_other < 0) first_sleep_other = i;
+        } else if (st == 2u) {
             has_notified = true;
-        } else if (st == 0u && first_active < 0) {
-            first_active = i;
+        } else if (st == 0u) {
+            if (is_p && first_active_p < 0) first_active_p = i;
+            else if (first_active_other < 0) first_active_other = i;
         }
     }
 
+    if (first_sleep_other >= 0) {
+        wake_fn(slots + static_cast<size_t>(first_sleep_other) * 0xA0u);
+        return 1;
+    }
+
+    const int32_t first_active = (first_active_p >= 0) ? first_active_p : first_active_other;
     if (!has_notified && first_active >= 0) {
         wake_fn(slots + static_cast<size_t>(first_active) * 0xA0u);
         return 1;
@@ -189,32 +219,69 @@ int32_t WakeWorkerMode0Bounded(uint8_t* slots,
 int32_t CascadeWakeDemandBounded(uint8_t* slots,
                                  int32_t num_slots,
                                  int32_t rem,
-                                 FnWorkerWakeSlot wake_fn) noexcept {
+                                 FnWorkerWakeSlot wake_fn,
+                                 uint64_t pcore_mask = 0ULL) noexcept {
     if (!slots || num_slots <= 0 || rem <= 0 || !wake_fn) return 0;
     int32_t notified = 0;
-    uint8_t* sleep_ptrs[2]{ nullptr, nullptr };
-    int32_t sleep_cnt = 0;
+    uint8_t* sleep_p[2]{ nullptr, nullptr };
+    int32_t sleep_p_cnt = 0;
+    uint8_t* sleep_other[2]{ nullptr, nullptr };
+    int32_t sleep_other_cnt = 0;
+    uint8_t* active_p = nullptr;
+    uint8_t* active_other = nullptr;
 
     for (int32_t i = 0; i < num_slots; ++i) {
         uint8_t* const slot = slots + static_cast<size_t>(i) * 0xA0u;
         const uint8_t st = *reinterpret_cast<const volatile uint8_t*>(slot + 0x98u);
+        const bool is_p = (pcore_mask != 0ULL) && (i < 64) && ((pcore_mask & (1ULL << i)) != 0ULL);
         if (st == 2u) {
             ++notified;
             if (notified >= rem) {
                 return 0;
             }
-        } else if (st == 1u && sleep_cnt < 2) {
-            sleep_ptrs[sleep_cnt++] = slot;
+        } else if (st == 1u) {
+            if (is_p) {
+                if (sleep_p_cnt < 2) sleep_p[sleep_p_cnt++] = slot;
+            } else {
+                if (sleep_other_cnt < 2) sleep_other[sleep_other_cnt++] = slot;
+            }
+        } else if (st == 0u) {
+            if (is_p) {
+                if (!active_p) active_p = slot;
+            } else {
+                if (!active_other) active_other = slot;
+            }
         }
     }
 
     const int32_t need = rem - notified;
-    if (need <= 0 || sleep_cnt == 0) return 0;
-    const int32_t to_wake = (need < sleep_cnt) ? need : sleep_cnt;
-    for (int32_t k = 0; k < to_wake; ++k) {
-        wake_fn(sleep_ptrs[k]);
+    if (need <= 0) return 0;
+
+    uint8_t* sleep_ptrs[2]{ nullptr, nullptr };
+    int32_t sleep_cnt = 0;
+    for (int32_t k = 0; k < sleep_p_cnt && sleep_cnt < 2; ++k) {
+        sleep_ptrs[sleep_cnt++] = sleep_p[k];
     }
-    return to_wake;
+    for (int32_t k = 0; k < sleep_other_cnt && sleep_cnt < 2; ++k) {
+        sleep_ptrs[sleep_cnt++] = sleep_other[k];
+    }
+
+    if (sleep_cnt > 0) {
+        const int32_t to_wake = (need < sleep_cnt) ? need : sleep_cnt;
+        for (int32_t k = 0; k < to_wake; ++k) {
+            wake_fn(sleep_ptrs[k]);
+        }
+        return to_wake;
+    }
+
+    // TOCTOU defense matching WakeWorkerMode0Bounded / WakeWorkerSlotsBounded Pass 2:
+    // if no slots are notified or sleeping yet, wake 1 active slot transitioning to sleep.
+    uint8_t* const active_fallback = active_p ? active_p : active_other;
+    if (notified == 0 && active_fallback != nullptr) {
+        wake_fn(active_fallback);
+        return 1;
+    }
+    return 0;
 }
 
 void __fastcall DetourWorkerWake(void* lane_ptr, int32_t mode) {
@@ -230,22 +297,46 @@ void __fastcall DetourWorkerWake(void* lane_ptr, int32_t mode) {
     if (!slots) return;
 
     IncTlsBatched<&g_worker_wake0_fixed>();
-    (void)WakeWorkerMode0Bounded(slots, num_slots, g_fn_worker_wake_slot);
+    (void)WakeWorkerMode0Bounded(slots, num_slots, g_fn_worker_wake_slot, LookupLanePcoreMask(slots));
 }
 
 int32_t WakeWorkerSlotsBounded(uint8_t* slots,
                                int32_t num_slots,
                                int32_t count,
-                               FnWorkerWakeSlot wake_fn) noexcept {
+                               FnWorkerWakeSlot wake_fn,
+                               uint64_t pcore_mask = 0ULL) noexcept {
     if (!slots || num_slots <= 0 || count <= 0 || !wake_fn) return 0;
     const int32_t target = (count >= num_slots) ? num_slots : count;
     int32_t woken = 0;
 
+    if (pcore_mask != 0ULL) {
+        for (int32_t i = 0; i < num_slots && i < 64 && woken < target; ++i) {
+            if ((pcore_mask & (1ULL << i)) == 0ULL) continue;
+            uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
+            if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) == 1u) {
+                wake_fn(slot);
+                ++woken;
+            }
+        }
+    }
+
     for (int32_t i = 0; i < num_slots && woken < target; ++i) {
+        if (pcore_mask != 0ULL && i < 64 && (pcore_mask & (1ULL << i)) != 0ULL) continue;
         uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
         if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) == 1u) {
             wake_fn(slot);
             ++woken;
+        }
+    }
+
+    if (woken < target && pcore_mask != 0ULL) {
+        for (int32_t i = 0; i < num_slots && i < 64 && woken < target; ++i) {
+            if ((pcore_mask & (1ULL << i)) == 0ULL) continue;
+            uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
+            if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) != 2u) {
+                wake_fn(slot);
+                ++woken;
+            }
         }
     }
 
@@ -284,8 +375,10 @@ void __fastcall DetourWorkerWakeN(void* lane_ptr, int32_t count) {
 
     IncTlsBatched<&g_worker_wake_n_fixed>();
     const int32_t wake_count = ComputeMainWakeCap(
-        count, num_slots, g_perf_normal_slots, g_cfg.worker_wake_cascade && g_scout_hooked);
-    (void)WakeWorkerSlotsBounded(slots, num_slots, wake_count, g_fn_worker_wake_slot);
+        count, num_slots, g_perf_normal_slots.load(std::memory_order_relaxed),
+        g_cfg.worker_wake_cascade && g_scout_hooked);
+    (void)WakeWorkerSlotsBounded(
+        slots, num_slots, wake_count, g_fn_worker_wake_slot, LookupLanePcoreMask(slots));
 }
 
 uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
@@ -322,7 +415,9 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 
         if (g_cfg.worker_wake_cascade && g_fn_worker_wake_slot) {
             uint8_t* const slots = *reinterpret_cast<uint8_t* const volatile*>(lane);
-            const int32_t woke = slots ? CascadeWakeDemandBounded(slots, count, rem, g_fn_worker_wake_slot) : 0;
+            const int32_t woke = slots
+                ? CascadeWakeDemandBounded(slots, count, rem, g_fn_worker_wake_slot, LookupLanePcoreMask(slots))
+                : 0;
             if (woke > 0) {
                 IncTlsBatched<&g_worker_cascade_wakes>(static_cast<uint32_t>(woke));
             }
@@ -356,10 +451,11 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         return true;
     };
 
-    if (try_fast_pop()) {
+    if (*stop_flag != 2u && try_fast_pop()) {
         return 1u;
     }
 
+    const bool track_hold = !(g_cfg.worker_wake_cascade && g_fn_worker_wake_slot);
     const uint64_t hold_tsc = (!t_is_ecore_worker && prio >= 1) ? g_spin_hold_perf_tsc : g_spin_hold_eff_tsc;
     if (hold_tsc > 0ULL && *stop_flag != 2u) {
         const uint64_t now = __rdtsc();
@@ -379,7 +475,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                 : static_cast<const volatile void*>(loc_head);
             bool woke = false;
             {
-                LaneHoldGuard hold_guard(g_lane_holding[idx * 16u]);
+                LaneHoldGuard hold_guard(track_hold ? &g_lane_holding[idx * 16u] : nullptr);
                 woke = eng::waitpkg::SpinHoldWithWaitpkg(
                     watch,
                     deadline,
@@ -415,7 +511,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                 : static_cast<const volatile void*>(loc_head);
             bool woke = false;
             {
-                LaneHoldGuard hold_guard(g_lane_holding[idx * 16u]);
+                LaneHoldGuard hold_guard(track_hold ? &g_lane_holding[idx * 16u] : nullptr);
                 woke = eng::waitpkg::SpinHoldWithWaitpkg(
                     watch,
                     dl,
@@ -461,56 +557,10 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
     if (use_waitpkg) {
         IncTlsBatched<&g_waitpkg_spins>();
     }
-    const uint64_t tpu      = (g_tsc_per_us >= 500ULL && g_tsc_per_us <= 20000ULL) ? g_tsc_per_us : 3500ULL;
-    const uint64_t t0       = __rdtsc();
-    const uint64_t p1_end   = t0 + (active ? (120ULL * tpu) : (32ULL * tpu));
-    const uint64_t p2_end   = t0 + (active ? (400ULL * tpu) : (96ULL * tpu));
-    const uint64_t chunk25  = 25ULL * tpu;
-    const uint64_t chunk100 = 100ULL * tpu;
-
-    if (eng::waitpkg::SpinHoldWithWaitpkg(
-            state_ptr, p1_end, chunk25, use_waitpkg, 1u  ,
-            [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
-        IncTlsBatched<&g_wait_spin_hits>();
-        return;
-    }
-
-    while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
-        IncTlsBatched<&g_wait_yield_loops>();
-        SwitchToThread();
-        if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
-        const uint64_t now = __rdtsc();
-        if (static_cast<int64_t>(now - p2_end) >= 0) break;
-        if (use_waitpkg) {
-            _umonitor(const_cast<uint8_t*>(state_ptr));
-            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
-            const uint64_t next_chunk = now + chunk25;
-            const uint64_t dl = (static_cast<int64_t>(next_chunk - p2_end) >= 0) ? p2_end : next_chunk;
-            (void)_umwait(1u, dl);
-        } else {
-            for (int i = 0; i < 16; ++i) {
-                _mm_pause();
-                if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
-            }
-        }
-    }
-
-    uint32_t rounds = 0u;
-    while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
-        if (use_waitpkg) {
-            _umonitor(const_cast<uint8_t*>(state_ptr));
-            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
-            (void)_umwait(0u  , __rdtsc() + chunk100);
-            if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
-            if ((++rounds & 3u) == 0u) {
-                IncTlsBatched<&g_wait_yield_loops>();
-                SwitchToThread();
-            }
-        } else {
-            IncTlsBatched<&g_wait_yield_loops>();
-            SwitchToThread();
-        }
-    }
+    const uint64_t tpu = (g_tsc_per_us >= 500ULL && g_tsc_per_us <= 20000ULL) ? g_tsc_per_us : 3500ULL;
+    eng::waitpkg::WaitByteRangeV2(
+        state_ptr, 2u, 1u, tpu, active, use_waitpkg,
+        &g_wait_fast_hits.val, &g_wait_spin_hits.val, &g_wait_yield_loops.val);
 }
 
 void __fastcall DetourTaskWait(const void* task) {
@@ -582,6 +632,84 @@ void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
     SwitchToThread();
 }
 
+bool VerifyHourlyWaitTaskRegIsRbxBytes(const uint8_t* back_buf,
+                                       size_t back_len,
+                                       uint32_t off_impl,
+                                       uint32_t off_state) noexcept {
+    if (!back_buf || back_len < 12u || off_impl == 0u || off_state == 0u) return false;
+
+    size_t chk_pos = back_len;
+    for (size_t k = back_len - 6u; ; --k) {
+        if (back_buf[k] == 0x2Cu && back_buf[k + 1u] == 0x02u &&
+            back_buf[k + 2u] == 0x3Cu && back_buf[k + 3u] == 0x01u &&
+            back_buf[k + 4u] == 0x0Fu && back_buf[k + 5u] == 0x86u) {
+            chk_pos = k;
+            break;
+        }
+        if (k == 0u) break;
+    }
+    if (chk_pos == back_len || chk_pos < 4u) return false;
+
+    const size_t min_k = (chk_pos > 0x80u) ? (chk_pos - 0x80u) : 0u;
+    for (size_t k = chk_pos - 4u; ; --k) {
+        const sig_x64::InsnInfo ins1 = sig_x64::DecodeInsn(back_buf + k, chk_pos - k);
+        if (ins1.len > 0u && !ins1.has_rip_rel && ins1.modrm_off > ins1.opcode_off &&
+            ins1.base_reg != 0xFFu && ins1.opcode_off >= 1u &&
+            back_buf[k + ins1.opcode_off] == 0x8Bu) {
+            const uint8_t prev_b = back_buf[k + ins1.opcode_off - 1u];
+            if ((prev_b & 0xF8u) == 0x48u) { // REX.W set (not 0x0F escape)
+                const uint8_t modrm1 = back_buf[k + ins1.modrm_off];
+                const int32_t disp1  = (ins1.disp_size > 0u) ? ins1.disp32 : 0;
+                if (((modrm1 >> 6) & 3u) != 3u && disp1 == static_cast<int32_t>(off_impl)) {
+                    const uint8_t impl_reg = static_cast<uint8_t>(
+                        ((modrm1 >> 3) & 7u) | ((prev_b & 0x04u) ? 8u : 0u));
+                    const uint8_t task_reg = ins1.base_reg;
+
+                    size_t pos = k + ins1.len;
+                    bool seen_state_load = false;
+                    while (pos < chk_pos) {
+                        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(back_buf + pos, chk_pos - pos);
+                        if (ins.len == 0u || pos + ins.len > chk_pos) {
+                            pos = chk_pos + 1u;
+                            break;
+                        }
+                        const uint8_t op = back_buf[pos + ins.opcode_off];
+                        const bool is_mov_r8 = (op == 0x8Au) &&
+                            (ins.opcode_off == 0u || back_buf[pos + ins.opcode_off - 1u] != 0x0Fu);
+                        const bool is_movzx_r8 = (op == 0xB6u) &&
+                            (ins.opcode_off >= 1u && back_buf[pos + ins.opcode_off - 1u] == 0x0Fu);
+                        if ((is_mov_r8 || is_movzx_r8) && !ins.has_rip_rel &&
+                            ins.modrm_off > ins.opcode_off && ins.base_reg == impl_reg) {
+                            const int32_t disp = (ins.disp_size > 0u) ? ins.disp32 : 0;
+                            if (disp == static_cast<int32_t>(off_state)) {
+                                seen_state_load = true;
+                            }
+                        }
+                        pos += ins.len;
+                    }
+                    if (pos == chk_pos && seen_state_load) {
+                        return (task_reg == 3u); // Must be rbx
+                    }
+                }
+            }
+        }
+        if (k == min_k) break;
+    }
+    return false;
+}
+
+bool VerifyHourlyWaitTaskRegIsRbx(uintptr_t site_addr,
+                                  uint32_t off_impl,
+                                  uint32_t off_state) noexcept {
+    constexpr size_t kBackSpan = 0x140u;
+    if (site_addr < kBackSpan) return false;
+    uint8_t back_buf[kBackSpan]{};
+    if (!eng::patch::SafeReadBytes(site_addr - kBackSpan, back_buf, kBackSpan)) {
+        return false;
+    }
+    return VerifyHourlyWaitTaskRegIsRbxBytes(back_buf, kBackSpan, off_impl, off_state);
+}
+
 bool InstallHourlyWaitSpinStub(uintptr_t host_base,
                                uint32_t rva_yield_call,
                                uint32_t rva_switch_thunk,
@@ -590,6 +718,9 @@ bool InstallHourlyWaitSpinStub(uintptr_t host_base,
     if (!rva_yield_call || !rva_switch_thunk || off_impl == 0u || off_state == 0u) return false;
 
     const uintptr_t site_addr = host_base + rva_yield_call;
+    if (!VerifyHourlyWaitTaskRegIsRbx(site_addr, off_impl, off_state)) {
+        return false;
+    }
     const uintptr_t expected_callee = host_base + rva_switch_thunk;
     uint8_t orig_bytes[5]{};
     if (eng::patch::SafeReadBytes(site_addr, orig_bytes, sizeof(orig_bytes)) && orig_bytes[0] == 0xE8u) {
@@ -641,17 +772,22 @@ bool InstallHourlyWaitSpinStub(uintptr_t host_base,
     return eng::tamer::InstallSpinPauseYieldStub(spec);
 }
 
-int32_t ComputeNormalWorkerCap() {
-    const auto& topo = eng::os::GetTopologyInfo();
-    const int32_t base_perf = eng::os::ComputeSafeNormalWorkerCap(topo);
-    g_perf_normal_slots = static_cast<uint32_t>(std::max<int32_t>(base_perf, 2));
-
+int32_t ComputeNormalWorkerCapReadOnly(const eng::os::CpuTopologyInfo& topo, int32_t& out_base_perf) noexcept {
+    out_base_perf = eng::os::ComputeSafeNormalWorkerCap(topo);
     if (g_cfg.normal_worker_cap < 0) return -1;
     if (g_cfg.normal_worker_cap > 0) return std::clamp(g_cfg.normal_worker_cap, 2, 64);
-    if (topo.is_steam_deck) return base_perf;
+    if (topo.is_steam_deck) return out_base_perf;
 
     const auto rec = eng::os::RecommendOptimalWorkers(topo, 64u, 32u);
     return static_cast<int32_t>(std::max<uint32_t>(rec.normal_workers, 2u));
+}
+
+int32_t ComputeNormalWorkerCap() {
+    const auto& topo = eng::os::GetTopologyInfo();
+    int32_t base_perf = 2;
+    const int32_t cap = ComputeNormalWorkerCapReadOnly(topo, base_perf);
+    g_perf_normal_slots.store(static_cast<uint32_t>(std::max<int32_t>(base_perf, 2)), std::memory_order_relaxed);
+    return cap;
 }
 
 int32_t ComputeLowWorkerCap() {
@@ -677,6 +813,12 @@ void* __fastcall DetourTaskMgrInit(void* mgr, void* name_str, int32_t num_normal
         num_low = low_cap;
     }
 
+    g_normal_worker_seq.store(0u, std::memory_order_relaxed);
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        g_lane_slots_ptr[i].store(nullptr, std::memory_order_release);
+        g_lane_pcore_mask[i].store(0ULL, std::memory_order_relaxed);
+    }
+
     g_init_norm_orig.store(orig_norm, std::memory_order_relaxed);
     g_init_norm_clamped.store(num_normal, std::memory_order_relaxed);
     g_init_low_orig.store(orig_low, std::memory_order_relaxed);
@@ -692,26 +834,87 @@ void* __fastcall DetourTaskMgrInit(void* mgr, void* name_str, int32_t num_normal
     return g_orig_task_init(mgr, name_str, num_normal, num_low);
 }
 
+int32_t DiscoverWorkerSlotIndex(const uint8_t* worker_ctx,
+                                uint32_t lane_idx,
+                                const uint8_t*& out_slots) noexcept {
+    out_slots = nullptr;
+    if (!worker_ctx || lane_idx >= 3u) return -1;
+    const uint8_t* const mgr = *reinterpret_cast<const uint8_t* const*>(worker_ctx);
+    if (!mgr) return -1;
+    const uint8_t* const lane = mgr + 0x100u + static_cast<size_t>(lane_idx) * 0x2C0u;
+    const int32_t num_slots = *reinterpret_cast<const volatile int32_t*>(lane + 0x18u);
+    if (num_slots <= 0 || num_slots > 64) return -1;
+    const uint8_t* const slots = *reinterpret_cast<const uint8_t* const volatile*>(lane);
+    if (!slots) return -1;
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(slots);
+    const uintptr_t end  = base + static_cast<uintptr_t>(num_slots) * 0xA0u;
+    int32_t found = -1;
+    for (size_t off = 8u; off + 8u <= 0x100u; off += 8u) {
+        uintptr_t cand = 0u;
+        std::memcpy(&cand, worker_ctx + off, sizeof(cand));
+        if (cand >= base && cand < end && ((cand - base) % 0xA0u) == 0u) {
+            const int32_t idx = static_cast<int32_t>((cand - base) / 0xA0u);
+            if (found >= 0 && found != idx) {
+                return -1; // Ambiguous pointer match; fail closed.
+            }
+            found = idx;
+        }
+    }
+    if (found >= 0) {
+        out_slots = slots;
+    }
+    return found;
+}
+
 uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
     eng::fpu::EnsureDeterministicMxcsr();
     t_is_ecore_worker = false;
-    if (worker_ctx && g_cfg.pin_hybrid_cores && eng::os::IsAsymmetricTopology()) {
-        const int32_t prio = *reinterpret_cast<const int32_t*>(
-            reinterpret_cast<const uint8_t*>(worker_ctx) + g_off_worker_prio);
+    const auto& topo = eng::os::GetTopologyInfo();
+    if (worker_ctx && g_cfg.pin_hybrid_cores && !topo.is_wine_proton && eng::os::IsAsymmetricTopology()) {
+        const auto* w = reinterpret_cast<const uint8_t*>(worker_ctx);
+        const int32_t prio = *reinterpret_cast<const int32_t*>(w + g_off_worker_prio);
+        const uint32_t lane_idx = (prio == 2) ? 0u : ((prio == 0) ? 2u : 1u);
+        const uint8_t* lane_slots = nullptr;
+        const int32_t slot_idx = (prio >= 0 && prio <= 2)
+            ? DiscoverWorkerSlotIndex(w, lane_idx, lane_slots)
+            : -1;
+
+        const uint32_t perf_slots = g_perf_normal_slots.load(std::memory_order_relaxed);
+        bool is_perf_worker = false;
         if (prio >= 1) {
-            const uint32_t seq = g_normal_worker_seq.fetch_add(1, std::memory_order_relaxed);
-            if (seq < g_perf_normal_slots) {
+            const uint32_t seq = (slot_idx >= 0)
+                ? static_cast<uint32_t>(slot_idx)
+                : g_normal_worker_seq.fetch_add(1, std::memory_order_relaxed);
+            if (seq < perf_slots) {
                 eng::os::SteerSimThreadToPerfCores(true);
                 g_pinned_perf.fetch_add(1, std::memory_order_relaxed);
-            } else {
+                is_perf_worker = true;
+            } else if (eng::os::SteerThreadHandleToEfficiencyCores(nullptr)) {
                 t_is_ecore_worker = true;
-                eng::os::SteerBackgroundThreadToEfficiencyCores();
                 g_pinned_eff.fetch_add(1, std::memory_order_relaxed);
             }
-        } else {
+        } else if (eng::os::SteerThreadHandleToEfficiencyCores(nullptr)) {
             t_is_ecore_worker = true;
-            eng::os::SteerBackgroundThreadToEfficiencyCores();
             g_pinned_eff.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        if (slot_idx >= 0 && slot_idx < 64 && lane_slots != nullptr && lane_idx < 3u) {
+            const uint8_t* prev_slots = g_lane_slots_ptr[lane_idx].load(std::memory_order_acquire);
+            if (prev_slots != lane_slots) {
+                if (g_lane_slots_ptr[lane_idx].compare_exchange_strong(
+                        prev_slots, lane_slots, std::memory_order_acq_rel)) {
+                    g_lane_pcore_mask[lane_idx].store(0ULL, std::memory_order_relaxed);
+                }
+            }
+            if (g_lane_slots_ptr[lane_idx].load(std::memory_order_acquire) == lane_slots) {
+                const uint64_t bit = 1ULL << static_cast<uint32_t>(slot_idx);
+                if (is_perf_worker) {
+                    g_lane_pcore_mask[lane_idx].fetch_or(bit, std::memory_order_relaxed);
+                } else {
+                    g_lane_pcore_mask[lane_idx].fetch_and(~bit, std::memory_order_relaxed);
+                }
+            }
         }
     }
     return g_orig_worker_entry(worker_ctx);
@@ -724,13 +927,24 @@ bool IsCurrentThreadECoreWorker() noexcept {
 }
 
 void GetWorkerPoolSplit(uint32_t& out_p_slots, uint32_t& out_e_slots) noexcept {
+    const auto& topo = eng::os::GetTopologyInfo();
     const int32_t clamped = g_init_norm_clamped.load(std::memory_order_relaxed);
-    const uint32_t total_norm = (clamped > 0)
-        ? static_cast<uint32_t>(clamped)
-        : static_cast<uint32_t>(std::max<int32_t>(ComputeNormalWorkerCap(), 2));
-    const bool hybrid_split = g_cfg.pin_hybrid_cores && eng::os::IsAsymmetricTopology();
+    uint32_t total_norm = 2u;
+    if (clamped > 0) {
+        total_norm = static_cast<uint32_t>(clamped);
+    } else if (g_cfg.normal_worker_cap < 0) {
+        const uint32_t logical = (topo.logical_cpus > 1u) ? (topo.logical_cpus - 1u) : 2u;
+        total_norm = std::clamp<uint32_t>(logical, 2u, 64u);
+    } else {
+        int32_t base_perf = 2;
+        const int32_t cap = ComputeNormalWorkerCapReadOnly(topo, base_perf);
+        total_norm = static_cast<uint32_t>(std::max<int32_t>(cap, 2));
+    }
+    const bool hybrid_split = g_cfg.pin_hybrid_cores && !topo.is_wine_proton &&
+                              eng::os::IsAsymmetricTopology() && (topo.bg_cpu_set_count > 0u);
     if (hybrid_split) {
-        const uint32_t p_workers = std::min<uint32_t>(total_norm, std::max<uint32_t>(g_perf_normal_slots, 1u));
+        const uint32_t perf_slots = g_perf_normal_slots.load(std::memory_order_relaxed);
+        const uint32_t p_workers = std::min<uint32_t>(total_norm, std::max<uint32_t>(perf_slots, 1u));
         const uint32_t e_workers = (total_norm > p_workers) ? (total_norm - p_workers) : 0u;
         out_p_slots = std::clamp<uint32_t>(p_workers + 1u, 1u, 32u);
         out_e_slots = std::min<uint32_t>(e_workers, 32u - out_p_slots);
@@ -750,11 +964,12 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
     g_tsc_per_us                  = (topo.tsc_khz >= 500000ULL && topo.tsc_khz <= 20000000ULL)
                                         ? std::clamp<uint64_t>(topo.tsc_khz / 1000ULL, 1000ULL, 10000ULL)
                                         : 3500ULL;
-    g_has_waitpkg                 = eng::waitpkg::HasWaitpkg();
+    g_has_waitpkg                 = !topo.is_wine_proton && eng::waitpkg::HasWaitpkg();
     g_recent_work_window_tsc      = g_tsc_per_us * 2000ULL;
     g_last_work_update_stride_tsc = g_tsc_per_us * 100ULL;
-    g_perf_normal_slots = static_cast<uint32_t>(
-        std::max<int32_t>(eng::os::ComputeSafeNormalWorkerCap(topo), 2));
+    g_perf_normal_slots.store(
+        static_cast<uint32_t>(std::max<int32_t>(eng::os::ComputeSafeNormalWorkerCap(topo), 2)),
+        std::memory_order_relaxed);
 
     if (cfg.task_wait_backoff && s.rva_task_wait && s.near_task_wait >= 5 &&
         s.off_task_impl != 0 && s.off_task_state != 0) {
@@ -956,6 +1171,10 @@ int32_t WakeWorkerSlotsBoundedForTest(uint8_t* slots,
     return WakeWorkerSlotsBounded(slots, num_slots, count, wake_fn);
 }
 
+void WaitTaskStateSlowForTest(const volatile uint8_t* state_ptr, bool active) noexcept {
+    WaitTaskStateSlow(state_ptr, active);
+}
+
 bool RunThreadPoolUnitTests() {
     constexpr int32_t kW = 6;
     alignas(16) uint8_t slots_mem[kW * 0xA0u]{};
@@ -1093,6 +1312,70 @@ bool RunThreadPoolUnitTests() {
         const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 3, mock_wake);
         if (w != 1 || s_wake_cnt != 1 || s_wake_order[0] != 1) {
             printf("[FAIL] CascadeWake case7f (rem=3,notified=2) w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
+            return false;
+        }
+    }
+
+    {
+        // E-BUG-05: CascadeWakeDemandBounded TOCTOU fallback when all slots are st==0 (transitioning to sleep)
+        const uint8_t init[kW] = { 0u, 0u, 0u, 0u, 0u, 0u };
+        reset_slots(init);
+        const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 2, mock_wake);
+        if (w != 1 || s_wake_cnt != 1 || s_wake_order[0] != 0) {
+            printf("[FAIL] CascadeWake case7g (all active TOCTOU) w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
+            return false;
+        }
+    }
+    {
+        const uint8_t init[kW] = { 0u, 0u, 2u, 0u, 0u, 0u };
+        reset_slots(init);
+        const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 2, mock_wake);
+        if (w != 0 || s_wake_cnt != 0) {
+            printf("[FAIL] CascadeWake case7h (active+notified) w=%d cnt=%d\n", w, s_wake_cnt);
+            return false;
+        }
+    }
+    {
+        // E-OPT-03: P-core slot prioritization in wake scans
+        const uint8_t init[kW] = { 1u, 1u, 1u, 1u, 1u, 1u };
+        const uint64_t pmask = (1ULL << 2) | (1ULL << 5);
+        reset_slots(init);
+        const int32_t w = WakeWorkerSlotsBounded(slots_mem, kW, 3, mock_wake, pmask);
+        if (w != 3 || s_wake_cnt != 3 || s_wake_order[0] != 2 || s_wake_order[1] != 5 || s_wake_order[2] != 0) {
+            printf("[FAIL] WorkerWakeN case9 (P-core mask) w=%d cnt=%d ord=[%d,%d,%d]\n",
+                   w, s_wake_cnt, s_wake_order[0], s_wake_order[1], s_wake_order[2]);
+            return false;
+        }
+        reset_slots(init);
+        const int32_t w0 = WakeWorkerMode0Bounded(slots_mem, kW, mock_wake, pmask);
+        if (w0 != 1 || s_wake_cnt != 1 || s_wake_order[0] != 2) {
+            printf("[FAIL] WorkerWake mode=0 case9b (P-core mask) w=%d ord0=%d\n", w0, s_wake_order[0]);
+            return false;
+        }
+        reset_slots(init);
+        const int32_t wc = CascadeWakeDemandBounded(slots_mem, kW, 2, mock_wake, pmask);
+        if (wc != 2 || s_wake_cnt != 2 || s_wake_order[0] != 2 || s_wake_order[1] != 5) {
+            printf("[FAIL] CascadeWake case9c (P-core mask) w=%d ord=[%d,%d]\n", wc, s_wake_order[0], s_wake_order[1]);
+            return false;
+        }
+    }
+    {
+        // E-BUG-06: VerifyHourlyWaitTaskRegIsRbx accepts rbx and rejects non-rbx (rsi)
+        const uint8_t ok_rbx[] = {
+            0x48u, 0x8Bu, 0x43u, 0x08u,       // mov rax, [rbx+0x08]
+            0x48u, 0x85u, 0xC0u,              // test rax, rax
+            0x74u, 0x0Cu,                     // je +12
+            0x8Au, 0x40u, 0x10u,              // mov al, [rax+0x10]
+            0x2Cu, 0x02u, 0x3Cu, 0x01u, 0x0Fu, 0x86u, 0x20u, 0x00u, 0x00u, 0x00u
+        };
+        const uint8_t bad_rsi[] = {
+            0x48u, 0x8Bu, 0x46u, 0x08u,       // mov rax, [rsi+0x08]
+            0x8Au, 0x40u, 0x10u,              // mov al, [rax+0x10]
+            0x2Cu, 0x02u, 0x3Cu, 0x01u, 0x0Fu, 0x86u, 0x20u, 0x00u, 0x00u, 0x00u
+        };
+        if (!VerifyHourlyWaitTaskRegIsRbxBytes(ok_rbx, sizeof(ok_rbx), 0x08u, 0x10u) ||
+            VerifyHourlyWaitTaskRegIsRbxBytes(bad_rsi, sizeof(bad_rsi), 0x08u, 0x10u)) {
+            printf("[FAIL] VerifyHourlyWaitTaskRegIsRbxBytes mismatch\n");
             return false;
         }
     }

@@ -100,16 +100,19 @@ bool g_meta_eval_guards_installed = false;
 template <typename T>
 struct alignas(64) PaddedAtomic {
     std::atomic<T> val;
-    constexpr explicit PaddedAtomic(T init = T{}) noexcept : val(init) {}
+    constexpr PaddedAtomic() noexcept : val(T{}) {}
+    constexpr explicit PaddedAtomic(T init) noexcept : val(init) {}
     T load(std::memory_order mo = std::memory_order_seq_cst) const noexcept { return val.load(mo); }
     void store(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { val.store(x, mo); }
     T fetch_add(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_add(x, mo); }
+    T fetch_sub(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_sub(x, mo); }
 };
 static_assert(sizeof(PaddedAtomic<uint64_t>) == 64u, "PaddedAtomic<uint64_t> must occupy a full 64B cache line");
 static_assert(sizeof(PaddedAtomic<uint32_t>) == 64u, "PaddedAtomic<uint32_t> must occupy a full 64B cache line");
 
 PaddedAtomic<uint32_t> g_session_epoch{1u};
 PaddedAtomic<uint64_t> g_flag_epoch{1u};
+PaddedAtomic<uint32_t> g_flag_writers{0u};
 
 PaddedAtomic<uint64_t> g_stat_l2_jit_hits{0u};
 PaddedAtomic<uint64_t> g_stat_l2_jit_compiled{0u};
@@ -226,19 +229,21 @@ uint8_t __fastcall ScanPtrArraySse2U8(const void* const* arr, int32_t count, con
     const __m128i needle = _mm_set1_epi64x(static_cast<long long>(key));
     int32_t i = 0;
     for (; i + 4 <= count; i += 4) {
-        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
-        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i + 2));
-        const int m0 = _mm_movemask_epi8(_mm_cmpeq_epi32(v0, needle));
-        const int m1 = _mm_movemask_epi8(_mm_cmpeq_epi32(v1, needle));
-        if ((m0 & 0x00FF) == 0x00FF || (m0 & 0xFF00) == 0xFF00 ||
-            (m1 & 0x00FF) == 0x00FF || (m1 & 0xFF00) == 0xFF00) {
+        const __m128i v0  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
+        const __m128i v1  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i + 2));
+        const __m128i c0  = _mm_cmpeq_epi32(v0, needle);
+        const __m128i c1  = _mm_cmpeq_epi32(v1, needle);
+        const __m128i eq0 = _mm_and_si128(c0, _mm_shuffle_epi32(c0, _MM_SHUFFLE(2, 3, 0, 1)));
+        const __m128i eq1 = _mm_and_si128(c1, _mm_shuffle_epi32(c1, _MM_SHUFFLE(2, 3, 0, 1)));
+        if (_mm_movemask_epi8(_mm_or_si128(eq0, eq1)) != 0) {
             return 1u;
         }
     }
     for (; i + 2 <= count; i += 2) {
-        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
-        const int m = _mm_movemask_epi8(_mm_cmpeq_epi32(v, needle));
-        if ((m & 0x00FF) == 0x00FF || (m & 0xFF00) == 0xFF00) {
+        const __m128i v  = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
+        const __m128i c  = _mm_cmpeq_epi32(v, needle);
+        const __m128i eq = _mm_and_si128(c, _mm_shuffle_epi32(c, _MM_SHUFFLE(2, 3, 0, 1)));
+        if (_mm_movemask_epi8(eq) != 0) {
             return 1u;
         }
     }
@@ -344,7 +349,7 @@ void* CommitL2JitCode(const uint8_t* code_bytes, size_t len, bool is_leaf) {
 using L2Asm = ckit::jit::CompactX64Asm;
 
 bool IsRetFalseStub(uintptr_t fn) noexcept {
-    if (fn == 0u) return false;
+    if (!IsValidHostCodePtr(fn)) return false;
     if (g_addr_trig_ret_false != 0u && fn == g_addr_trig_ret_false) return true;
     const auto* p = reinterpret_cast<const uint8_t*>(fn);
     return ((p[0] == 0x32u || p[0] == 0x30u || p[0] == 0x33u || p[0] == 0x31u) &&
@@ -352,14 +357,14 @@ bool IsRetFalseStub(uintptr_t fn) noexcept {
 }
 
 bool IsReqZeroStub(uintptr_t fn) noexcept {
-    if (fn == 0u) return false;
+    if (!IsValidHostCodePtr(fn)) return false;
     if (g_addr_trig_req_zero != 0u && fn == g_addr_trig_req_zero) return true;
     const auto* p = reinterpret_cast<const uint8_t*>(fn);
     return ((p[0] == 0x33u || p[0] == 0x31u) && p[1] == 0xC0u && p[2] == 0xC3u);
 }
 
 bool IsReqCountryStub(uintptr_t fn) noexcept {
-    if (fn < 0x10000ULL) return false;
+    if (!IsValidHostCodePtr(fn)) return false;
     const auto* p = reinterpret_cast<const uint8_t*>(fn);
     return p[0] == 0xB8u && p[1] == 0x04u && p[2] == 0x00u &&
            p[3] == 0x00u && p[4] == 0x00u && p[5] == 0xC3u;
@@ -727,6 +732,47 @@ struct L2CompileCtx {
     }
 
     __declspec(noinline)
+    bool ScheduleBoolChildrenSampledSlow(int32_t count,
+                                         uint8_t bmode,
+                                         const algo_core::PredicatePurity* purity,
+                                         const uint32_t* weights,
+                                         uint32_t* out_order) const noexcept {
+        const uint64_t* surv_ptr = nullptr;
+        const uint32_t  surv_cnt = (root_sample_count <= algo_core::CorrelatedProfileRing::kRingSize)
+                                       ? root_sample_count
+                                       : algo_core::CorrelatedProfileRing::kRingSize;
+        uint64_t        surv_buf[algo_core::CorrelatedProfileRing::kRingSize]{};
+        if (bmode == 0u) {
+            surv_ptr = root_pass_masks;
+        } else {
+            for (uint32_t t = 0u; t < surv_cnt; ++t) {
+                surv_buf[t] = ~root_pass_masks[t];
+            }
+            surv_ptr = surv_buf;
+        }
+
+        if (!algo_core::ScheduleConjunctionWithPurityLattice(
+                static_cast<uint32_t>(count), purity, nullptr, surv_ptr, surv_cnt, weights, out_order, 4u)) {
+            for (int32_t i = 0; i < count; ++i) out_order[i] = static_cast<uint32_t>(i);
+            return false;
+        }
+
+        uint64_t seen = 0ULL;
+        bool reordered = false;
+        for (int32_t i = 0; i < count; ++i) {
+            const uint32_t idx = out_order[i];
+            if (idx >= static_cast<uint32_t>(count) || ((seen >> idx) & 1ULL) != 0ULL ||
+                (purity[i] != algo_core::PredicatePurity::P0_StrictPure && idx != static_cast<uint32_t>(i))) {
+                for (int32_t j = 0; j < count; ++j) out_order[j] = static_cast<uint32_t>(j);
+                return false;
+            }
+            seen |= (1ULL << idx);
+            if (idx != static_cast<uint32_t>(i)) reordered = true;
+        }
+        return reordered;
+    }
+
+    __declspec(noinline)
     bool ScheduleBoolChildren(const ChildInfo* children,
                               int32_t count,
                               uint8_t bmode,
@@ -753,6 +799,42 @@ struct L2CompileCtx {
         }
 
         const bool has_samples = use_root_samples && root_pass_masks != nullptr && root_sample_count > 0u;
+        if (!has_samples) {
+            // C-PERF-5: Without correlation samples, stably insertion-sort each contiguous
+            // P0_StrictPure segment by static weight in-place (0 DP stack, handles seg_len > 12).
+            bool reordered = false;
+            int32_t pos = 0;
+            while (pos < count) {
+                if (purity[pos] != algo_core::PredicatePurity::P0_StrictPure) {
+                    ++pos;
+                    continue;
+                }
+                int32_t end = pos + 1;
+                while (end < count && purity[end] == algo_core::PredicatePurity::P0_StrictPure) {
+                    ++end;
+                }
+                if ((end - pos) >= 2) {
+                    for (int32_t i = pos + 1; i < end; ++i) {
+                        const uint32_t key_idx = out_order[i];
+                        const uint32_t key_w   = weights[key_idx];
+                        int32_t j = i - 1;
+                        while (j >= pos && weights[out_order[j]] > key_w) {
+                            out_order[j + 1] = out_order[j];
+                            --j;
+                        }
+                        out_order[j + 1] = key_idx;
+                    }
+                    for (int32_t i = pos; i < end; ++i) {
+                        if (out_order[i] != static_cast<uint32_t>(i)) {
+                            reordered = true;
+                        }
+                    }
+                }
+                pos = end;
+            }
+            return reordered;
+        }
+
         bool has_reorderable_seg = false;
         int32_t pos = 0;
         while (pos < count) {
@@ -761,12 +843,10 @@ struct L2CompileCtx {
                 continue;
             }
             int32_t end = pos + 1;
-            bool diff_w = false;
             while (end < count && purity[end] == algo_core::PredicatePurity::P0_StrictPure) {
-                if (weights[end] != weights[pos]) diff_w = true;
                 ++end;
             }
-            if ((end - pos) >= 2 && (has_samples || diff_w)) {
+            if ((end - pos) >= 2) {
                 has_reorderable_seg = true;
                 break;
             }
@@ -776,42 +856,7 @@ struct L2CompileCtx {
             return false;
         }
 
-        const uint64_t* surv_ptr = nullptr;
-        uint32_t        surv_cnt = 0u;
-        uint64_t        surv_buf[algo_core::CorrelatedProfileRing::kRingSize]{};
-        if (has_samples) {
-            surv_cnt = (root_sample_count <= algo_core::CorrelatedProfileRing::kRingSize)
-                           ? root_sample_count
-                           : algo_core::CorrelatedProfileRing::kRingSize;
-            if (bmode == 0u) {
-                surv_ptr = root_pass_masks;
-            } else {
-                for (uint32_t t = 0u; t < surv_cnt; ++t) {
-                    surv_buf[t] = ~root_pass_masks[t];
-                }
-                surv_ptr = surv_buf;
-            }
-        }
-
-        if (!algo_core::ScheduleConjunctionWithPurityLattice(
-                static_cast<uint32_t>(count), purity, nullptr, surv_ptr, surv_cnt, weights, out_order, 4u)) {
-            for (int32_t i = 0; i < count; ++i) out_order[i] = static_cast<uint32_t>(i);
-            return false;
-        }
-
-        uint64_t seen = 0ULL;
-        bool reordered = false;
-        for (int32_t i = 0; i < count; ++i) {
-            const uint32_t idx = out_order[i];
-            if (idx >= static_cast<uint32_t>(count) || ((seen >> idx) & 1ULL) != 0ULL ||
-                (purity[i] != algo_core::PredicatePurity::P0_StrictPure && idx != static_cast<uint32_t>(i))) {
-                for (int32_t j = 0; j < count; ++j) out_order[j] = static_cast<uint32_t>(j);
-                return false;
-            }
-            seen |= (1ULL << idx);
-            if (idx != static_cast<uint32_t>(i)) reordered = true;
-        }
-        return reordered;
+        return ScheduleBoolChildrenSampledSlow(count, bmode, purity, weights, out_order);
     }
 
     uint32_t AddColdV3(uintptr_t child_ptr, uintptr_t v3_fn, uint32_t true_lbl, uint32_t false_lbl) {
@@ -1071,6 +1116,8 @@ struct L2CompileCtx {
             if (!TryResolveStaticTagTarget(leaf, v23, target_tag)) return false;
 
             const uint32_t cold_lbl = AddColdV3(leaf_u, v3, true_lbl, false_lbl);
+            a.B(0x48u, 0x85u, 0xDBu);
+            a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.CmpMem64Zero(L2Asm::RBX, 0x60);
             a.EmitJcc(L2Asm::CC_NE, cold_lbl);
             a.CmpMem64Zero(L2Asm::RBX, 0x50);
@@ -1288,12 +1335,13 @@ struct L2CompileCtx {
                 (*reinterpret_cast<const uint32_t*>(inner + 0x24) & 0x800u) == 0u) {
                 const uint32_t sub_t = (expected == 1u) ? true_lbl : false_lbl;
                 const uint32_t sub_f = (expected == 1u) ? false_lbl : true_lbl;
-                const size_t   snap_code   = a.code.size();
-                const size_t   snap_labels = a.labels.size();
-                const size_t   snap_fixups = a.fixups.size();
-                const size_t   snap_cold   = cold_stubs.size();
-                const uint32_t snap_nodes  = nodes_emitted;
-                const uint32_t snap_leaves = leaves_inlined;
+                const size_t   snap_code      = a.code.size();
+                const size_t   snap_labels    = a.labels.size();
+                const size_t   snap_fixups    = a.fixups.size();
+                const size_t   snap_cold      = cold_stubs.size();
+                const uint32_t snap_nodes     = nodes_emitted;
+                const uint32_t snap_leaves    = leaves_inlined;
+                const uint32_t snap_reordered = nodes_reordered;
                 if (EmitNode(inner, sub_t, sub_f, depth + 1u, false, 0u)) {
                     return true;
                 }
@@ -1301,8 +1349,9 @@ struct L2CompileCtx {
                 a.labels.resize(snap_labels);
                 a.fixups.resize(snap_fixups);
                 cold_stubs.resize(snap_cold);
-                nodes_emitted  = snap_nodes;
-                leaves_inlined = snap_leaves;
+                nodes_emitted   = snap_nodes;
+                leaves_inlined  = snap_leaves;
+                nodes_reordered = snap_reordered;
             }
         }
 
@@ -1324,6 +1373,8 @@ struct L2CompileCtx {
             }
             if (IsReqCountryStub(v14)) {
                 const uint32_t cold_lbl = AddColdV3(reinterpret_cast<uintptr_t>(node), v3, true_lbl, false_lbl);
+                a.B(0x48u, 0x85u, 0xDBu);
+                a.EmitJcc(L2Asm::CC_E, cold_lbl);
                 a.CmpMem32Imm32(L2Asm::RBX, 0x08, 0);
                 a.EmitJcc(L2Asm::CC_LE, cold_lbl);
                 a.MovR64Imm64(L2Asm::RCX, reinterpret_cast<uint64_t>(node));
@@ -1371,6 +1422,7 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
     if (root_fold_ok &&
         (root_folded.kind == ckit::jit::FoldResultKind::kConstTrue ||
          root_folded.kind == ckit::jit::FoldResultKind::kConstFalse)) {
+        ctx.a.B(0xF3u, 0x0Fu, 0x1Eu, 0xFAu); // endbr64 (Intel CET/IBT safe)
         if (root_folded.kind == ckit::jit::FoldResultKind::kConstTrue) {
             ctx.a.B(0xB8u); ctx.a.I32(1);
         } else {
@@ -1386,6 +1438,8 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
 
     if (ctx.needs_country && g_off_gs_tag_to_idx && g_off_gs_countries) {
         const uint32_t skip_ctry = ctx.a.NewLabel();
+        ctx.a.B(0x48u, 0x85u, 0xDBu); // test rbx, rbx
+        ctx.a.EmitJcc(L2Asm::CC_E, skip_ctry);
         ctx.a.MovR64Imm64(L2Asm::RAX, reinterpret_cast<uint64_t>(g_gamestate_slot));
         ctx.a.MovR64Mem(L2Asm::RDI, L2Asm::RAX, 0);
         ctx.a.B(0x48u, 0x85u, 0xFFu);
@@ -1534,13 +1588,181 @@ struct alignas(64) L2StripeLock {
     SRWLOCK lock = SRWLOCK_INIT;
 };
 
-L2JitSet       g_l2_table[kL2Sets]{};
-L2HotFilterMG2 g_l2_hot_filter[kL2Sets]{};
-L2StripeLock g_l2_stripe_locks[kL2StripeCount]{};
+L2JitSet               g_l2_table[kL2Sets]{};
+L2HotFilterMG2         g_l2_hot_filter[kL2Sets]{};
+L2StripeLock           g_l2_stripe_locks[kL2StripeCount]{};
+PaddedAtomic<uint32_t> g_l2_inflight[kL2StripeCount]{};
+PaddedAtomic<uint32_t> g_l2_quiescing{0u};
+std::atomic<uint32_t>  g_l2_next_inflight_stripe{0u};
+thread_local uint32_t  t_l2_inflight_stripe = 0xFFFFFFFFu;
+thread_local uint32_t  t_l2_inflight_depth  = 0u;
+
+struct ScopedL2JitInflight {
+    uint32_t stripe  = 0u;
+    bool     entered = false;
+
+    ScopedL2JitInflight() noexcept {
+        uint32_t s = t_l2_inflight_stripe;
+        if (s >= kL2StripeCount) {
+            s = g_l2_next_inflight_stripe.fetch_add(1u, std::memory_order_relaxed) & kL2StripeMask;
+            t_l2_inflight_stripe = s;
+        }
+        stripe = s;
+        if (t_l2_inflight_depth == 0u) {
+            g_l2_inflight[stripe].fetch_add(1u, std::memory_order_seq_cst);
+        }
+        ++t_l2_inflight_depth;
+        entered = true;
+    }
+
+    ~ScopedL2JitInflight() noexcept {
+        if (entered && --t_l2_inflight_depth == 0u) {
+            g_l2_inflight[stripe].fetch_sub(1u, std::memory_order_release);
+        }
+    }
+
+    ScopedL2JitInflight(const ScopedL2JitInflight&) = delete;
+    ScopedL2JitInflight& operator=(const ScopedL2JitInflight&) = delete;
+};
+
+bool DrainL2JitInflight(uint32_t max_ms) noexcept {
+    if (t_l2_inflight_depth != 0u) {
+        return false;
+    }
+    const ULONGLONG start_tick = GetTickCount64();
+    for (uint32_t iter = 0u; ; ++iter) {
+        uint32_t active = 0u;
+        for (size_t s = 0u; s < kL2StripeCount; ++s) {
+            active += g_l2_inflight[s].load(std::memory_order_seq_cst);
+        }
+        if (active == 0u) {
+            return true;
+        }
+        if (iter < 64u) {
+            _mm_pause();
+        } else if (iter < 256u) {
+            SwitchToThread();
+        } else {
+            if (GetTickCount64() - start_tick >= static_cast<ULONGLONG>(max_ms)) {
+                return false;
+            }
+            Sleep(1u);
+        }
+    }
+}
 
 __forceinline size_t HashL2Set(uintptr_t self_ptr, uint8_t mode) noexcept {
     const uint64_t x = (static_cast<uint64_t>(self_ptr) >> 4) ^ (static_cast<uint64_t>(mode) * 0x517CC1B727220A95ULL);
     return static_cast<size_t>((x * 0x9E3779B97F4A7C15ULL) >> 50) & kL2SetMask;
+}
+
+__forceinline void MixFp64(uint64_t& h, uint64_t v) noexcept {
+    h ^= v;
+    h *= 0x100000001B3ULL;
+}
+
+bool FingerprintTriggerNode(const uint8_t* c,
+                            uintptr_t stack_lo,
+                            uintptr_t stack_hi,
+                            uint32_t depth,
+                            uint32_t& budget,
+                            uint64_t& h) noexcept {
+    if (budget == 0u) return false;
+    --budget;
+    const uintptr_t cu = reinterpret_cast<uintptr_t>(c);
+    if (cu < 0x10000ULL || (cu >= stack_lo && cu < stack_hi)) {
+        return false;
+    }
+    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(c);
+    if (vt < 0x10000ULL) {
+        return false;
+    }
+    const uint64_t p1 = *reinterpret_cast<const uint64_t*>(c + 8u);
+    const uint64_t p2 = *reinterpret_cast<const uint64_t*>(c + 16u);
+    MixFp64(h, static_cast<uint64_t>(cu));
+    MixFp64(h, static_cast<uint64_t>(vt));
+    MixFp64(h, p1);
+    MixFp64(h, p2);
+
+    if (g_addr_trigger_is_valid != 0u) {
+        const uintptr_t v3  = *reinterpret_cast<const uintptr_t*>(vt + 0x18u);
+        const uintptr_t v22 = *reinterpret_cast<const uintptr_t*>(vt + 0xB0u);
+        if (v3 == g_addr_trigger_is_valid && v22 != 0u) {
+            if (v22 == g_addr_and_trig_eval || v22 == g_addr_nor_trig_eval || v22 == g_addr_or_trig_eval) {
+                const uint32_t flags24 = *reinterpret_cast<const uint32_t*>(c + 0x24u);
+                MixFp64(h, static_cast<uint64_t>(flags24));
+                if (depth < L2CompileCtx::kMaxDepth && (flags24 & 0x800u) == 0u) {
+                    const int32_t sub_cnt = *reinterpret_cast<const int32_t*>(c + 0x14u);
+                    const auto* const* sub_arr = *reinterpret_cast<const uint8_t* const* const*>(c + 0x08u);
+                    MixFp64(h, static_cast<uint64_t>(static_cast<uint32_t>(sub_cnt)));
+                    MixFp64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sub_arr)));
+                    if (sub_cnt < 0 || sub_cnt > static_cast<int32_t>(L2CompileCtx::kMaxNodes)) {
+                        return false;
+                    }
+                    if (sub_cnt > 0) {
+                        if (reinterpret_cast<uintptr_t>(sub_arr) < 0x10000ULL) {
+                            return false;
+                        }
+                        for (int32_t i = 0; i < sub_cnt; ++i) {
+                            if (!FingerprintTriggerNode(sub_arr[i], stack_lo, stack_hi, depth + 1u, budget, h)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            } else if (v22 == g_addr_scripted_trig_eval) {
+                const uint8_t expected = *reinterpret_cast<const uint8_t*>(c + 0x58u);
+                const uint8_t* const inner = *reinterpret_cast<const uint8_t* const*>(c + 0x60u);
+                MixFp64(h, static_cast<uint64_t>(expected));
+                MixFp64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(inner)));
+                if (depth < L2CompileCtx::kMaxDepth &&
+                    reinterpret_cast<uintptr_t>(inner) >= 0x10000ULL &&
+                    !(reinterpret_cast<uintptr_t>(inner) >= stack_lo &&
+                      reinterpret_cast<uintptr_t>(inner) < stack_hi)) {
+                    const uint32_t inner_flags24 = *reinterpret_cast<const uint32_t*>(inner + 0x24u);
+                    MixFp64(h, static_cast<uint64_t>(inner_flags24));
+                    if (!FingerprintTriggerNode(inner, stack_lo, stack_hi, depth + 1u, budget, h)) {
+                        return false;
+                    }
+                }
+            } else if (v22 == g_addr_is_major_eval) {
+                MixFp64(h, static_cast<uint64_t>(*reinterpret_cast<const uint8_t*>(c + 0x58u)));
+            } else if (v22 == g_addr_has_gov_eval) {
+                const uint8_t* const ideo = *reinterpret_cast<const uint8_t* const*>(c + 0x58u);
+                MixFp64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ideo)));
+                if (reinterpret_cast<uintptr_t>(ideo) >= 0x10000ULL) {
+                    MixFp64(h, static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(ideo + 0x08u)));
+                }
+            } else if (v22 == g_addr_has_tech_eval) {
+                const uint8_t* const tech = *reinterpret_cast<const uint8_t* const*>(c + 0x68u);
+                MixFp64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tech)));
+                if (reinterpret_cast<uintptr_t>(tech) >= 0x10000ULL) {
+                    MixFp64(h, static_cast<uint64_t>(*reinterpret_cast<const uint8_t*>(tech + 0x40u)));
+                    if (g_off_tech_id != 0u) {
+                        MixFp64(h, static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(tech + g_off_tech_id)));
+                    }
+                }
+            } else if (v22 == g_addr_is_neighbor_eval || v22 == g_addr_has_war_with_eval ||
+                       v22 == g_addr_orig_tag_eval || v22 == g_addr_tag_eval) {
+                const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
+                if (HasStaticTagTargetLayout170(v23)) {
+                    MixFp64(h, static_cast<uint64_t>(*reinterpret_cast<const uint32_t*>(c + 0x170u)));
+                    MixFp64(h, *reinterpret_cast<const uint64_t*>(c + 0x178u));
+                }
+            } else if (v22 == g_addr_has_idea_eval) {
+                uint64_t tok0 = 0ULL;
+                std::memcpy(&tok0, c + 0xA0u, sizeof(tok0));
+                const uint8_t* const idea = *reinterpret_cast<const uint8_t* const*>(c + 0xC8u);
+                MixFp64(h, static_cast<uint64_t>(*reinterpret_cast<const uint8_t*>(c + 0x198u)));
+                MixFp64(h, tok0);
+                MixFp64(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(idea)));
+                if (reinterpret_cast<uintptr_t>(idea) >= 0x10000ULL) {
+                    MixFp64(h, static_cast<uint64_t>(idea[0x38u]));
+                }
+            }
+        }
+    }
+    return true;
 }
 
 __forceinline bool ComputeTriggerChildFingerprint(const uint8_t* const* arr,
@@ -1549,28 +1771,15 @@ __forceinline bool ComputeTriggerChildFingerprint(const uint8_t* const* arr,
     if (!arr || count <= 0 || count > static_cast<int32_t>(L2CompileCtx::kMaxNodes)) {
         return false;
     }
+    const uintptr_t stack_hi = static_cast<uintptr_t>(__readgsqword(0x08));
+    const uintptr_t stack_lo = static_cast<uintptr_t>(__readgsqword(0x10));
     uint64_t h = 0xCBF29CE484222325ULL ^
                  (static_cast<uint64_t>(static_cast<uint32_t>(count)) * 0x9E3779B97F4A7C15ULL);
+    uint32_t budget = 128u;
     for (int32_t i = 0; i < count; ++i) {
-        const uint8_t* const c = arr[i];
-        const uintptr_t cu = reinterpret_cast<uintptr_t>(c);
-        if (cu < 0x10000ULL || IsPointerOnCurrentStack(cu)) {
+        if (!FingerprintTriggerNode(arr[i], stack_lo, stack_hi, 0u, budget, h)) {
             return false;
         }
-        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(c);
-        if (vt < 0x10000ULL) {
-            return false;
-        }
-        const uint64_t p1 = *reinterpret_cast<const uint64_t*>(c + 8u);
-        const uint64_t p2 = *reinterpret_cast<const uint64_t*>(c + 16u);
-        h ^= static_cast<uint64_t>(cu);
-        h *= 0x100000001B3ULL;
-        h ^= static_cast<uint64_t>(vt);
-        h *= 0x100000001B3ULL;
-        h ^= p1;
-        h *= 0x100000001B3ULL;
-        h ^= p2;
-        h *= 0x100000001B3ULL;
     }
     h ^= h >> 30;
     h *= 0xBF58476D1CE4E5B9ULL;
@@ -1624,15 +1833,21 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
             int sentinel_way  = -1;
             int found_way     = -1;
             for (int w = 0; w < static_cast<int>(kL2Ways); ++w) {
-                const uintptr_t cp = set.ways[w].code_ptr.load(std::memory_order_relaxed);
+                L2JitEntry& way = set.ways[w];
+                const uintptr_t cp     = way.code_ptr.load(std::memory_order_relaxed);
+                const uint32_t  w_em   = std::atomic_ref<uint32_t>(way.epoch_and_mode).load(std::memory_order_relaxed);
+                const uintptr_t w_self = std::atomic_ref<uintptr_t>(way.self_ptr).load(std::memory_order_relaxed);
+                const uintptr_t w_arr  = std::atomic_ref<uintptr_t>(way.arr_ptr).load(std::memory_order_relaxed);
+                const uint32_t  w_cnt  = std::atomic_ref<uint32_t>(way.count).load(std::memory_order_relaxed);
+                const uint64_t  w_fp   = std::atomic_ref<uint64_t>(way.child_fp).load(std::memory_order_relaxed);
                 if (cp == 0u) {
                     if (empty_way < 0) empty_way = w;
-                } else if (set.ways[w].epoch_and_mode != em && (set.ways[w].epoch_and_mode >> 2) != cur_epoch) {
+                } else if (w_em != em && (w_em >> 2) != cur_epoch) {
                     if (empty_way < 0) empty_way = w;
-                } else if (set.ways[w].self_ptr == sp && set.ways[w].arr_ptr == arr &&
-                           set.ways[w].count == static_cast<uint32_t>(count) &&
-                           set.ways[w].epoch_and_mode == em) {
-                    if (set.ways[w].child_fp == cur_fp) {
+                } else if (w_self == sp && w_arr == arr &&
+                           w_cnt == static_cast<uint32_t>(count) &&
+                           w_em == em) {
+                    if (w_fp == cur_fp) {
                         found_way = w;
                         break;
                     }
@@ -1664,11 +1879,11 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                         L2JitEntry& slot = set.ways[target_way];
                         slot.seq.fetch_add(1u, std::memory_order_acq_rel);
                         slot.code_ptr.store(0u, std::memory_order_release);
-                        slot.self_ptr       = sp;
-                        slot.arr_ptr        = arr;
-                        slot.count          = static_cast<uint32_t>(count);
-                        slot.child_fp       = cur_fp;
-                        slot.epoch_and_mode = em;
+                        std::atomic_ref<uintptr_t>(slot.self_ptr).store(sp, std::memory_order_relaxed);
+                        std::atomic_ref<uintptr_t>(slot.arr_ptr).store(arr, std::memory_order_relaxed);
+                        std::atomic_ref<uint32_t>(slot.count).store(static_cast<uint32_t>(count), std::memory_order_relaxed);
+                        std::atomic_ref<uint64_t>(slot.child_fp).store(cur_fp, std::memory_order_relaxed);
+                        std::atomic_ref<uint32_t>(slot.epoch_and_mode).store(em, std::memory_order_relaxed);
                         if (compiled_fn) {
                             slot.code_ptr.store(reinterpret_cast<uintptr_t>(compiled_fn), std::memory_order_release);
                             g_stat_l2_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
@@ -1705,7 +1920,18 @@ using eng::algo::FlagLinearScan;
 using eng::algo::RebuildFlagSlot;
 using eng::algo::ProbeFlagSlot;
 
+struct FlagSlotContentGuard {
+    uint32_t id_first = 0u;
+    uint32_t id_mid   = 0u;
+    uint32_t id_last  = 0u;
+};
+
 thread_local FlagContainerTlsCache t_flag_cache{};
+thread_local FlagSlotContentGuard  t_flag_guards[FlagContainerTlsCache::kNumSlots]{};
+
+__forceinline uint32_t ReadFlagEntryIdAt(const uint8_t* data, int32_t idx) noexcept {
+    return *reinterpret_cast<const uint32_t*>(data + static_cast<size_t>(idx) * 0x30u + 0x08u);
+}
 
 __declspec(noinline)
 const uint8_t* RebuildAndProbeFlagSlotCold(FlagContainerTlsCache& cache,
@@ -1720,38 +1946,72 @@ const uint8_t* RebuildAndProbeFlagSlotCold(FlagContainerTlsCache& cache,
     }
     const uint32_t victim = cache.next_victim++ & (FlagContainerTlsCache::kNumSlots - 1u);
     try {
-        RebuildFlagSlot(cache.slots[victim], cptr, data, count, epoch);
+        if (!RebuildFlagSlot(cache.slots[victim], cptr, data, count, epoch)) {
+            return FlagLinearScan(data, count, flag_id);
+        }
     } catch (...) {
         cache.slots[victim].container_ptr = 0u;
         cache.slots[victim].epoch         = 0u;
         return FlagLinearScan(data, count, flag_id);
     }
-    return ProbeFlagSlot(cache.slots[victim], data, count, flag_id);
+    // C-BUG-8: Verify no concurrent flag mutation overlapped the snapshot/rebuild before committing slot.
+    t_flag_guards[victim].id_first = ReadFlagEntryIdAt(data, 0);
+    t_flag_guards[victim].id_mid   = ReadFlagEntryIdAt(data, count >> 1);
+    t_flag_guards[victim].id_last  = ReadFlagEntryIdAt(data, count - 1);
+    if (g_flag_writers.load(std::memory_order_acquire) != 0u ||
+        g_flag_epoch.load(std::memory_order_acquire) != epoch) {
+        cache.slots[victim].container_ptr = 0u;
+        cache.slots[victim].epoch         = 0u;
+        return FlagLinearScan(data, count, flag_id);
+    }
+    const uint8_t* const res = ProbeFlagSlot(cache.slots[victim], data, count, flag_id);
+    if (g_flag_writers.load(std::memory_order_acquire) != 0u ||
+        g_flag_epoch.load(std::memory_order_acquire) != epoch) {
+        cache.slots[victim].container_ptr = 0u;
+        cache.slots[victim].epoch         = 0u;
+        return FlagLinearScan(data, count, flag_id);
+    }
+    return res;
 }
 
 const uint8_t* __fastcall DetourFlagContainerFind(const uint8_t* container, uint32_t flag_id) noexcept {
     if (!container) return nullptr;
-    const int32_t count = *reinterpret_cast<const int32_t*>(container + 0x14);
+    // C-BUG-8: Snapshot writers & epoch BEFORE reading container's count/data.
+    const uint32_t writers1 = g_flag_writers.load(std::memory_order_acquire);
+    const uint64_t epoch    = g_flag_epoch.load(std::memory_order_acquire);
+    const int32_t  count    = *reinterpret_cast<const int32_t*>(container + 0x14);
     if (count <= 0) return nullptr;
     const uint8_t* const data = *reinterpret_cast<const uint8_t* const*>(container + 0x08);
     if (!data) return nullptr;
 
-    if (count < 16 || !g_flag_mutators_hooked || count > 16384) {
+    if (count < 16 || !g_flag_mutators_hooked || count > 16384 || writers1 != 0u) {
         return FlagLinearScan(data, count, flag_id);
     }
 
     const uintptr_t cptr = reinterpret_cast<uintptr_t>(container);
-    const uint64_t epoch = g_flag_epoch.load(std::memory_order_acquire);
     FlagContainerTlsCache& cache = t_flag_cache;
 
     for (uint32_t i = 0u; i < FlagContainerTlsCache::kNumSlots; ++i) {
         const FlagContainerSlot& sl = cache.slots[i];
         if (sl.container_ptr == cptr && sl.data_ptr == data && sl.count == count && sl.epoch == epoch) {
-            const uint64_t lh = ++cache.local_hits;
-            if ((lh & 63u) == 1u) {
-                g_stat_flag_kswi_hits.fetch_add((lh == 1u) ? 1u : 64u, std::memory_order_relaxed);
+            const FlagSlotContentGuard& g = t_flag_guards[i];
+            if (g.id_first == ReadFlagEntryIdAt(data, 0) &&
+                g.id_mid   == ReadFlagEntryIdAt(data, count >> 1) &&
+                g.id_last  == ReadFlagEntryIdAt(data, count - 1)) {
+                const uint8_t* const res = ProbeFlagSlot(sl, data, count, flag_id);
+                if (g_flag_writers.load(std::memory_order_acquire) == 0u &&
+                    g_flag_epoch.load(std::memory_order_acquire) == epoch) {
+                    const uint64_t lh = ++cache.local_hits;
+                    if ((lh & 63u) == 1u) {
+                        g_stat_flag_kswi_hits.fetch_add((lh == 1u) ? 1u : 64u, std::memory_order_relaxed);
+                    }
+                    return res;
+                }
+                return FlagLinearScan(data, count, flag_id);
             }
-            return ProbeFlagSlot(sl, data, count, flag_id);
+            cache.slots[i].container_ptr = 0u;
+            cache.slots[i].epoch         = 0u;
+            break;
         }
     }
 
@@ -1759,6 +2019,7 @@ const uint8_t* __fastcall DetourFlagContainerFind(const uint8_t* container, uint
 }
 
 void* __fastcall DetourFlagContainerAdd(uint8_t* container, uint32_t flag_id) noexcept {
+    g_flag_writers.fetch_add(1u, std::memory_order_acq_rel);
     const void* old_data = container ? *reinterpret_cast<const void* const*>(container + 0x08) : nullptr;
     const int32_t old_cnt = container ? *reinterpret_cast<const int32_t*>(container + 0x14) : 0;
     void* const res = g_orig_flag_add(container, flag_id);
@@ -1766,24 +2027,29 @@ void* __fastcall DetourFlagContainerAdd(uint8_t* container, uint32_t flag_id) no
         const void* new_data = *reinterpret_cast<const void* const*>(container + 0x08);
         const int32_t new_cnt = *reinterpret_cast<const int32_t*>(container + 0x14);
         if (new_data != old_data || new_cnt != old_cnt) {
-            g_flag_epoch.fetch_add(1u, std::memory_order_release);
+            g_flag_epoch.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
+    g_flag_writers.fetch_sub(1u, std::memory_order_release);
     return res;
 }
 
 void __fastcall DetourFlagContainerRem(uint8_t* arr, int32_t idx) noexcept {
+    g_flag_writers.fetch_add(1u, std::memory_order_acq_rel);
     g_orig_flag_rem(arr, idx);
-    g_flag_epoch.fetch_add(1u, std::memory_order_release);
+    g_flag_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_flag_writers.fetch_sub(1u, std::memory_order_release);
 }
 
 struct IdeaClassEntry {
     uintptr_t   trig_ptr    = 0u;
     const void* idea_db     = nullptr;
     const void* static_idea = nullptr;
+    uint64_t    tok0        = 0u;
     uint32_t    epoch       = 0u;
     uint8_t     kind        = 0u;
-    uint8_t     pad_[3]{};
+    int8_t      flag_198    = 0;
+    uint8_t     pad_[2]{};
 };
 
 struct IdeaClassTlsCache {
@@ -1812,15 +2078,22 @@ uint8_t __fastcall DetourHasIdeaTriggerEval(const uint8_t* self, void* scope) no
     const size_t    idx   = static_cast<size_t>(((tp >> 4) * 0x9E3779B97F4A7C15ULL) >> 53) & IdeaClassTlsCache::kMask;
     IdeaClassEntry& slot  = t_idea_cache.entries[idx];
 
+    uint64_t cur_tok0 = 0ULL;
+    std::memcpy(&cur_tok0, self + 0xA0, sizeof(cur_tok0));
+    const int8_t cur_f198 = *reinterpret_cast<const int8_t*>(self + 0x198);
+    const void* const cur_p = *reinterpret_cast<const void* const*>(self + 0xC8);
+
     uint8_t kind = 0u;
     const void* idea_ptr = nullptr;
-    if (slot.trig_ptr == tp && slot.idea_db == idea_db && slot.epoch == epoch) {
+    if (slot.trig_ptr == tp && slot.idea_db == idea_db && slot.epoch == epoch &&
+        slot.tok0 == cur_tok0 && slot.flag_198 == cur_f198 && slot.static_idea == cur_p &&
+        (slot.kind != 1u || (cur_f198 == 1 && cur_p != nullptr))) {
         kind     = slot.kind;
-        idea_ptr = slot.static_idea;
+        idea_ptr = (kind == 1u) ? slot.static_idea : nullptr;
     } else {
         const uint8_t is_char = g_fn_idea_is_char_token(idea_db, self + 0xA0);
-        if (is_char == 0u && *reinterpret_cast<const int8_t*>(self + 0x198) == 1) {
-            const uint8_t* const p = *reinterpret_cast<const uint8_t* const*>(self + 0xC8);
+        if (is_char == 0u && cur_f198 == 1) {
+            const auto* const p = reinterpret_cast<const uint8_t*>(cur_p);
             if (reinterpret_cast<uintptr_t>(p) >= 0x10000ULL && p[0x38] != 0u) {
                 kind     = 1u;
                 idea_ptr = p;
@@ -1833,9 +2106,11 @@ uint8_t __fastcall DetourHasIdeaTriggerEval(const uint8_t* self, void* scope) no
         if (!IsPointerOnCurrentStack(tp)) {
             slot.trig_ptr    = tp;
             slot.idea_db     = idea_db;
-            slot.static_idea = idea_ptr;
+            slot.static_idea = cur_p;
+            slot.tok0        = cur_tok0;
             slot.epoch       = epoch;
             slot.kind        = kind;
+            slot.flag_198    = cur_f198;
         }
     }
 
@@ -2120,8 +2395,9 @@ void OnKswiJitSessionReset() {
         t_trade_coal.count = 0u;
     }
 
-    g_flag_epoch.fetch_add(1u, std::memory_order_release);
+    g_flag_epoch.fetch_add(1u, std::memory_order_acq_rel);
 
+    g_l2_quiescing.fetch_add(1u, std::memory_order_seq_cst);
     for (size_t st = 0u; st < kL2StripeCount; ++st) {
         AcquireSRWLockExclusive(&g_l2_stripe_locks[st].lock);
     }
@@ -2133,17 +2409,22 @@ void OnKswiJitSessionReset() {
             L2JitEntry& slot = g_l2_table[s].ways[w];
             slot.seq.fetch_add(1u, std::memory_order_acq_rel);
             slot.code_ptr.store(0u, std::memory_order_release);
-            slot.self_ptr       = 0u;
-            slot.arr_ptr        = 0u;
-            slot.count          = 0u;
-            slot.child_fp       = 0u;
-            slot.epoch_and_mode = 0u;
+            std::atomic_ref<uintptr_t>(slot.self_ptr).store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uintptr_t>(slot.arr_ptr).store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(slot.count).store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uint64_t>(slot.child_fp).store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(slot.epoch_and_mode).store(0u, std::memory_order_relaxed);
             slot.seq.fetch_add(1u, std::memory_order_release);
         }
+    }
+    // C-BUG-13: Reclaim W^X code slabs once all in-flight JIT calls drain.
+    if (DrainL2JitInflight(200u)) {
+        g_l2_slab_pool.ReleaseAll();
     }
     for (size_t st = kL2StripeCount; st-- > 0u;) {
         ReleaseSRWLockExclusive(&g_l2_stripe_locks[st].lock);
     }
+    g_l2_quiescing.fetch_sub(1u, std::memory_order_release);
 }
 
 void GetKswiJitStats(KswiJitStats& out) {
@@ -2222,8 +2503,19 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         }
     }
 
+    if (g_l2_quiescing.load(std::memory_order_acquire) != 0u) {
+        return orig_fn ? orig_fn(self, scope)
+                       : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
+    }
+
     uint64_t cur_fp = 0u;
     if (!ComputeTriggerChildFingerprint(reinterpret_cast<const uint8_t* const*>(arr), count, cur_fp)) {
+        return orig_fn ? orig_fn(self, scope)
+                       : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
+    }
+
+    ScopedL2JitInflight inflight_guard;
+    if (g_l2_quiescing.load(std::memory_order_seq_cst) != 0u) {
         return orig_fn ? orig_fn(self, scope)
                        : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
     }
@@ -2242,11 +2534,11 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
             continue;
         }
         const uintptr_t fn     = e.code_ptr.load(std::memory_order_acquire);
-        const uintptr_t e_self = e.self_ptr;
-        const uintptr_t e_arr  = e.arr_ptr;
-        const uint32_t  e_cnt  = e.count;
-        const uint64_t  e_fp   = e.child_fp;
-        const uint32_t  e_em   = e.epoch_and_mode;
+        const uintptr_t e_self = std::atomic_ref<uintptr_t>(const_cast<uintptr_t&>(e.self_ptr)).load(std::memory_order_relaxed);
+        const uintptr_t e_arr  = std::atomic_ref<uintptr_t>(const_cast<uintptr_t&>(e.arr_ptr)).load(std::memory_order_relaxed);
+        const uint32_t  e_cnt  = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(e.count)).load(std::memory_order_relaxed);
+        const uint64_t  e_fp   = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(e.child_fp)).load(std::memory_order_relaxed);
+        const uint32_t  e_em   = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(e.epoch_and_mode)).load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (e.seq.load(std::memory_order_relaxed) != s0) {
             continue;
@@ -2315,6 +2607,8 @@ bool IsOffsiteBuildingEffect(void* effect_ptr) {
 void ShutdownKswiJit(bool process_terminating) noexcept {
     if (process_terminating) return;
 
+    // Permanently enter quiescing state so no new thread enters JIT code during/after unload.
+    g_l2_quiescing.fetch_add(1u, std::memory_order_seq_cst);
     for (size_t st = 0u; st < kL2StripeCount; ++st) {
         AcquireSRWLockExclusive(&g_l2_stripe_locks[st].lock);
     }
@@ -2326,19 +2620,21 @@ void ShutdownKswiJit(bool process_terminating) noexcept {
             L2JitEntry& slot = g_l2_table[s].ways[w];
             slot.seq.fetch_add(1u, std::memory_order_acq_rel);
             slot.code_ptr.store(0u, std::memory_order_release);
-            slot.self_ptr       = 0u;
-            slot.arr_ptr        = 0u;
-            slot.count          = 0u;
-            slot.child_fp       = 0u;
-            slot.epoch_and_mode = 0u;
+            std::atomic_ref<uintptr_t>(slot.self_ptr).store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uintptr_t>(slot.arr_ptr).store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(slot.count).store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uint64_t>(slot.child_fp).store(0u, std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(slot.epoch_and_mode).store(0u, std::memory_order_relaxed);
             slot.seq.fetch_add(1u, std::memory_order_release);
         }
+    }
+    // C-BUG-10: Drain all in-flight JIT executions before unmapping RX slabs.
+    if (DrainL2JitInflight(500u)) {
+        g_l2_slab_pool.ReleaseAll();
     }
     for (size_t st = kL2StripeCount; st-- > 0u;) {
         ReleaseSRWLockExclusive(&g_l2_stripe_locks[st].lock);
     }
-
-    g_l2_slab_pool.ReleaseAll();
 }
 
 namespace {
@@ -2711,6 +3007,13 @@ bool RunKswiJitUnitTests() {
             dyn_ok = dyn_ok && (fn_tech(nullptr, scope_src) == 0u) && (g_mock_v3_calls == 0);
             *reinterpret_cast<uint8_t**>(ctry_src + g_off_country_tech) = nullptr;
             dyn_ok = dyn_ok && (fn_tech(nullptr, scope_src) == 0u) && (g_mock_v3_calls == 1);
+
+            // C-BUG-3: Passing scope == nullptr to compiled country/tag/tech JIT functions must
+            // safely divert to cold_lbl (MockTriggerIsValid) without dereferencing RBX.
+            g_mock_v3_calls = 0;
+            dyn_ok = dyn_ok && (fn_nbr(nullptr, nullptr) == 0u) && (g_mock_v3_calls == 1);
+            dyn_ok = dyn_ok && (fn_tag(nullptr, nullptr) == 0u) && (g_mock_v3_calls == 2);
+            dyn_ok = dyn_ok && (fn_tech(nullptr, nullptr) == 0u) && (g_mock_v3_calls == 3);
         }
 
         OnKswiJitSessionReset();
@@ -2941,6 +3244,130 @@ bool RunL2JitTransientAbaRegressionTest() {
     children[0] = reinterpret_cast<void*>(0x1000ULL);
     if (EvalBoolTriggerL2Jit(root, nullptr, 0u, orig_bypass_fn) != 1u || s_bypass_calls != 1) {
         ok = false;
+    }
+
+    // C-BUG-7: Deep subtree & leaf payload (+0x58) fingerprint regression checks.
+    {
+        const auto saved_and   = g_addr_and_trig_eval;
+        const auto saved_major = g_addr_is_major_eval;
+        g_addr_trigger_is_valid = reinterpret_cast<uintptr_t>(&MockTriggerIsValid);
+        g_addr_and_trig_eval    = reinterpret_cast<uintptr_t>(&MockAndRootV22);
+        g_addr_is_major_eval    = reinterpret_cast<uintptr_t>(&MockIsMajorV22);
+
+        void* vt_maj[24]{};
+        vt_maj[2]  = reinterpret_cast<void*>(&MockRetFalse);
+        vt_maj[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+        vt_maj[14] = reinterpret_cast<void*>(&MockReqZero);
+        vt_maj[22] = reinterpret_cast<void*>(&MockIsMajorV22);
+
+        void* vt_and_t[24]{};
+        vt_and_t[2]  = reinterpret_cast<void*>(&MockRetFalse);
+        vt_and_t[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+        vt_and_t[14] = reinterpret_cast<void*>(&MockReqZero);
+        vt_and_t[22] = reinterpret_cast<void*>(&MockAndRootV22);
+
+        auto* maj = new uint8_t[0x70]{};
+        *reinterpret_cast<void***>(maj) = vt_maj;
+        maj[0x58] = 1u;
+
+        auto* inner_ch = new void*[1]{ maj };
+        auto* inner = new uint8_t[0x40]{};
+        *reinterpret_cast<void***>(inner + 0x00) = vt_and_t;
+        *reinterpret_cast<void***>(inner + 0x08) = inner_ch;
+        *reinterpret_cast<int32_t*>(inner + 0x14) = 1;
+
+        auto* outer_ch = new void*[1]{ inner };
+        uint64_t fp1 = 0u, fp2 = 0u, fp3 = 0u;
+        if (!ComputeTriggerChildFingerprint(reinterpret_cast<const uint8_t* const*>(outer_ch), 1, fp1)) {
+            ok = false;
+        }
+        // Mutating nested grandchild payload at +0x58 must change the fingerprint.
+        maj[0x58] = 0u;
+        if (!ComputeTriggerChildFingerprint(reinterpret_cast<const uint8_t* const*>(outer_ch), 1, fp2) ||
+            fp2 == fp1) {
+            ok = false;
+        }
+        // Replacing grandchild pointer inside inner_ch must also change the fingerprint.
+        auto* maj2 = new uint8_t[0x70]{};
+        *reinterpret_cast<void***>(maj2) = vt_maj;
+        maj2[0x58] = 0u;
+        inner_ch[0] = maj2;
+        if (!ComputeTriggerChildFingerprint(reinterpret_cast<const uint8_t* const*>(outer_ch), 1, fp3) ||
+            fp3 == fp2) {
+            ok = false;
+        }
+
+        delete[] maj2;
+        delete[] outer_ch;
+        delete[] inner;
+        delete[] inner_ch;
+        delete[] maj;
+        g_addr_and_trig_eval = saved_and;
+        g_addr_is_major_eval = saved_major;
+    }
+
+    // C-BUG-6: DetourHasIdeaTriggerEval ABA payload check (+0x198 and +0xC8).
+    {
+        const auto saved_gs   = g_gamestate_slot;
+        const auto saved_tok  = g_fn_idea_is_char_token;
+        const auto saved_orig = g_orig_has_idea_trig;
+        const uint32_t saved_ot = g_off_gs_tag_to_idx;
+        const uint32_t saved_oc = g_off_gs_countries;
+
+        static int s_orig_idea_calls = 0;
+        s_orig_idea_calls = 0;
+        g_orig_has_idea_trig = +[](const uint8_t*, void*) noexcept -> uint8_t {
+            ++s_orig_idea_calls;
+            return 0u;
+        };
+        g_fn_idea_is_char_token = &MockIdeaNotCharToken;
+        g_off_gs_tag_to_idx     = 0x340u;
+        g_off_gs_countries      = 0x310u;
+
+        auto* idea_a = new uint8_t[0x50]{};
+        auto* idea_b = new uint8_t[0x50]{};
+        idea_a[0x38] = 1u;
+        idea_b[0x38] = 1u;
+        void* pol_ideas[2]{ idea_a, nullptr };
+        auto* pol = new uint8_t[0xE0]{};
+        *reinterpret_cast<void***>(pol + 0x50) = pol_ideas;
+        *reinterpret_cast<int32_t*>(pol + 0x5C) = 1;
+
+        auto* ctry = new uint8_t[0x1000]{};
+        *reinterpret_cast<uint8_t**>(ctry + 0xF90) = pol;
+        uint8_t* ctry_arr[2]{ nullptr, ctry };
+        int32_t t2i[4]{ 0, 1, 0, 0 };
+        auto* idb = new uint8_t[0x20]{};
+        auto* fgs = new uint8_t[0x700]{};
+        *reinterpret_cast<uint8_t***>(fgs + g_off_gs_countries)        = ctry_arr;
+        *reinterpret_cast<int32_t*>(fgs + g_off_gs_countries + 0x0Cu)  = 2;
+        *reinterpret_cast<int32_t**>(fgs + g_off_gs_tag_to_idx)        = t2i;
+        *reinterpret_cast<int32_t*>(fgs + g_off_gs_tag_to_idx + 0x0Cu) = 4;
+        *reinterpret_cast<uint8_t**>(fgs + 0x6A8)                      = idb;
+        const uint8_t* fgs_ptr = fgs;
+        g_gamestate_slot = &fgs_ptr;
+
+        auto* trig = new uint8_t[0x1B0]{};
+        *reinterpret_cast<uint8_t**>(trig + 0xC8) = idea_a;
+        *reinterpret_cast<int8_t*>(trig + 0x198)  = 1;
+        alignas(8) uint8_t sc[0x40]{};
+        *reinterpret_cast<int32_t*>(sc + 0x08) = 1;
+
+        if (DetourHasIdeaTriggerEval(trig, sc) != 1u) ok = false;
+        // Recycle same trigger address with different static_idea -> must NOT return stale 1.
+        *reinterpret_cast<uint8_t**>(trig + 0xC8) = idea_b;
+        if (DetourHasIdeaTriggerEval(trig, sc) != 0u) ok = false;
+        // Recycle same trigger address as dynamic (+0x198 == 0) -> must delegate to orig.
+        *reinterpret_cast<int8_t*>(trig + 0x198) = 0;
+        if (DetourHasIdeaTriggerEval(trig, sc) != 0u || s_orig_idea_calls != 1) ok = false;
+
+        delete[] trig; delete[] fgs; delete[] idb; delete[] ctry; delete[] pol;
+        delete[] idea_a; delete[] idea_b;
+        g_gamestate_slot        = saved_gs;
+        g_fn_idea_is_char_token = saved_tok;
+        g_orig_has_idea_trig    = saved_orig;
+        g_off_gs_tag_to_idx     = saved_ot;
+        g_off_gs_countries      = saved_oc;
     }
 
     OnKswiJitSessionReset();
@@ -3319,6 +3746,31 @@ bool RunKswiPurityLatticeJitTest() {
         if (!fn_bar || inl_bar != 2u || reord_bar != 0u) ok = false;
         delete[] rt_bar;
         delete[] ch_bar;
+
+        // C-PERF-5: Pure segment longer than 12 (16 leaves) must still stably sort by weight when unsampled.
+        L2CompileCtx long_ctx;
+        long_ctx.needs_country = true;
+        L2CompileCtx::ChildInfo ci16[16]{};
+        const uint8_t* ptrs16[16] = {
+            lf_idea, lf_war, lf_tech, lf_tag, lf_major, lf_idea, lf_war, lf_tech,
+            lf_tag, lf_major, lf_idea, lf_war, lf_tech, lf_tag, lf_major, lf_idea
+        };
+        for (int i = 0; i < 16; ++i) {
+            const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(ptrs16[i]);
+            ci16[i] = { ptrs16[i], vt, *reinterpret_cast<const uintptr_t*>(vt + 0x10u), *reinterpret_cast<const uintptr_t*>(vt + 0x18u) };
+        }
+        uint32_t ord16[16]{};
+        if (!long_ctx.ScheduleBoolChildren(ci16, 16, 0u, false, ord16)) {
+            ok = false;
+        } else {
+            uint32_t prev_w = 0u;
+            for (int i = 0; i < 16; ++i) {
+                const uint32_t w = long_ctx.ClassifyPureLeafCost(
+                    ci16[ord16[i]].ptr, ci16[ord16[i]].vt, ci16[ord16[i]].v2, ci16[ord16[i]].v3);
+                if (w < prev_w) ok = false;
+                prev_w = w;
+            }
+        }
     }
 
     OnKswiJitSessionReset();
@@ -3634,6 +4086,13 @@ bool RunKswiBoolDagFoldJitTest() {
         if (!f_and || !f_or || !f_nor || i0 != 0u || i1 != 0u || i2 != 0u ||
             f_and(nullptr, scope) != 1u || f_or(nullptr, scope) != 0u || f_nor(nullptr, scope) != 1u) {
             ok = false;
+        }
+        // C-BUG-16: Constant-folded leaf functions must begin with endbr64 (F3 0F 1E FA).
+        if (f_and) {
+            const auto* code = reinterpret_cast<const uint8_t*>(f_and);
+            if (code[0] != 0xF3u || code[1] != 0x0Fu || code[2] != 0x1Eu || code[3] != 0xFAu) {
+                ok = false;
+            }
         }
         delete[] rt_nor; delete[] rt_or; delete[] rt_and;
         delete[] ch_or; delete[] ch_and; delete[] empty_or; delete[] empty_and;

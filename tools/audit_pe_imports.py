@@ -21,31 +21,125 @@ except ImportError:
     HAS_PEFILE = False
 
 FORBIDDEN_WIN8_PLUS_IMPORTS = {
-    "WaitOnAddress",
-    "WakeByAddressSingle",
-    "WakeByAddressAll",
-    "VirtualAlloc2",
-    "VirtualAlloc2FromApp",
-    "SetProcessInformation",
-    "GetSystemCpuSetInformation",
-    "SetThreadSelectedCpuSets",
-    "SetThreadDescription",
-    "GetThreadDescription",
-    "GetCurrentThreadStackLimits",
-    "PrefetchVirtualMemory",
-    "SetProcessMitigationPolicy",
-    "MapViewOfFile3",
-    "GetSystemTimePreciseAsFileTime",
-    "DiscardVirtualMemory",
-    "OfferVirtualMemory",
-    "SetThreadInformation",
+    "waitonaddress",
+    "wakebyaddresssingle",
+    "wakebyaddressall",
+    "virtualalloc2",
+    "virtualalloc2fromapp",
+    "virtualallocfromapp",
+    "virtualprotectfromapp",
+    "setprocessinformation",
+    "getprocessinformation",
+    "getsystemcpusetinformation",
+    "setthreadselectedcpusets",
+    "getthreadselectedcpusets",
+    "setprocessdefaultcpusets",
+    "getprocessdefaultcpusets",
+    "setthreaddescription",
+    "getthreaddescription",
+    "getcurrentthreadstacklimits",
+    "prefetchvirtualmemory",
+    "setprocessmitigationpolicy",
+    "getprocessmitigationpolicy",
+    "mapviewoffile3",
+    "mapviewoffilefromapp",
+    "unmapviewoffileex",
+    "createfilemappingfromapp",
+    "openfilemappingfromapp",
+    "getsystemtimepreciseasfiletime",
+    "discardvirtualmemory",
+    "offervirtualmemory",
+    "reclaimvirtualmemory",
+    "setthreadinformation",
+    "getthreadinformation",
+    "initializesynchronizationbarrier",
+    "entersynchronizationbarrier",
+    "deletesynchronizationbarrier",
+    "createfile2",
+    "copyfile2",
+    "resolvedelayloadedapi",
+    "adddlldirectory",
+    "removedlldirectory",
+    "setdefaultdlldirectories",
+    "getoverlappedresultex",
+    "getfirmwaretype",
+    "compareobjecthandles",
+    "getcurrentpackagefullname",
+    "getcurrentpackageid",
+    "apppolicygetprocessterminationmethod",
+    "queryunbiasedinterrupttimeprecise",
+    "queryinterrupttime",
+    "queryinterrupttimeprecise",
+    "queryauxiliarycounterfrequency",
+    "convertauxiliarycountertoperformancecounter",
+    "roinitialize",
+    "rouninitialize",
+    "windowscreatestring",
+    "windowsdeletestring",
+    "getdpiforwindow",
+    "getdpiforsystem",
+    "setprocessdpiawarenesscontext",
+    "setprocessdynamicehcontinuationtargets",
 }
 
 FORBIDDEN_DLL_PREFIXES = (
-    "api-ms-win-core-synch-l1-2-",
-    "api-ms-win-core-memory-l1-1-3",
-    "api-ms-win-core-memory-l1-1-5",
+    "api-ms-win-",
+    "ext-ms-win-",
+    "vcruntime",
+    "msvcp",
+    "msvcr",
+    "ucrtbase",
+    "concrt",
+    "vccorlib",
 )
+
+FORBIDDEN_EXACT_DLLS = {
+    "synchronization.dll",
+    "icu.dll",
+    "icuuc.dll",
+    "icuin.dll",
+}
+
+WIN7_SP1_ALLOWED_DLLS = {
+    "kernel32.dll",
+    "ntdll.dll",
+    "user32.dll",
+    "advapi32.dll",
+    "psapi.dll",
+    "gdi32.dll",
+    "shell32.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "version.dll",
+    "dbghelp.dll",
+    "shlwapi.dll",
+    "ws2_32.dll",
+    "winmm.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "iphlpapi.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "setupapi.dll",
+    "userenv.dll",
+    "winhttp.dll",
+    "wininet.dll",
+    "d3d11.dll",
+    "dxgi.dll",
+    "d3dcompiler_47.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "imm32.dll",
+    "msimg32.dll",
+    "uxtheme.dll",
+    "dwmapi.dll",
+    "powrprof.dll",
+    "wtsapi32.dll",
+    "netapi32.dll",
+    "mpr.dll",
+    "usp10.dll",
+    "opengl32.dll",
+}
 
 
 def _inspect_tls_directory(pe: Any) -> dict[str, int]:
@@ -104,44 +198,62 @@ def audit_binary_report(
         }
 
     pe = pefile.PE(str(path), fast_load=True)
-    pe.parse_data_directories(
-        directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]]
-    )
-    violations: list[str] = []
-    dll_count = 0
-    sym_count = 0
-    if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
-        for entry in pe.DIRECTORY_ENTRY_IMPORT:
-            dll = entry.dll.decode("ascii", errors="replace")
-            dll_l = dll.lower()
-            dll_count += 1
-            for pfx in FORBIDDEN_DLL_PREFIXES:
-                if dll_l.startswith(pfx):
-                    violations.append(f"forbidden DLL import: {dll}")
-            for imp in entry.imports:
-                sym_count += 1
-                if imp.name:
-                    name = imp.name.decode("ascii", errors="replace")
-                    if name in FORBIDDEN_WIN8_PLUS_IMPORTS:
-                        violations.append(f"{dll}!{name}")
+    try:
+        pe.parse_data_directories(
+            directories=[
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"],
+            ]
+        )
+        violations: list[str] = []
+        dll_count = 0
+        sym_count = 0
 
-    tls_info = _inspect_tls_directory(pe)
-    tls_info["checked"] = bool(check_no_tls)
-    if check_no_tls:
-        if tls_info["size"] != 0 or tls_info["rva"] != 0 or tls_info["callbacks"] != 0:
-            violations.append(
-                f"non-empty PE TLS directory (RVA=0x{tls_info['rva']:X}, Size={tls_info['size']}, "
-                f"AddressOfCallBacks=0x{tls_info['callbacks']:X}, raw_tls_bytes={tls_info['raw_size']})"
-            )
+        def _audit_entries(entries: Any, kind: str) -> None:
+            nonlocal dll_count, sym_count
+            for entry in entries:
+                dll = entry.dll.decode("ascii", errors="replace")
+                dll_l = dll.lower()
+                dll_count += 1
+                prefix_hit = any(dll_l.startswith(pfx) for pfx in FORBIDDEN_DLL_PREFIXES)
+                if prefix_hit or dll_l in FORBIDDEN_EXACT_DLLS:
+                    violations.append(f"forbidden {kind} DLL import: {dll}")
+                elif dll_l not in WIN7_SP1_ALLOWED_DLLS:
+                    violations.append(f"non-Win7-SP1-allowlisted {kind} DLL import: {dll}")
+                for imp in entry.imports:
+                    sym_count += 1
+                    if imp.name:
+                        name = imp.name.decode("ascii", errors="replace")
+                        if name.lower() in FORBIDDEN_WIN8_PLUS_IMPORTS:
+                            violations.append(f"{kind}:{dll}!{name}")
+                    else:
+                        ord_val = getattr(imp, "ordinal", None)
+                        violations.append(f"{kind}:{dll}!#{ord_val} (ordinal import)")
 
-    return {
-        "ok": len(violations) == 0,
-        "binary": str(path),
-        "dll_count": dll_count,
-        "import_count": sym_count,
-        "tls": tls_info,
-        "violations": violations,
-    }
+        if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+            _audit_entries(pe.DIRECTORY_ENTRY_IMPORT, "static")
+        if hasattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT"):
+            _audit_entries(pe.DIRECTORY_ENTRY_DELAY_IMPORT, "delay")
+
+        tls_info = _inspect_tls_directory(pe)
+        tls_info["checked"] = bool(check_no_tls)
+        if check_no_tls:
+            if tls_info["size"] != 0 or tls_info["rva"] != 0 or tls_info["callbacks"] != 0:
+                violations.append(
+                    f"non-empty PE TLS directory (RVA=0x{tls_info['rva']:X}, Size={tls_info['size']}, "
+                    f"AddressOfCallBacks=0x{tls_info['callbacks']:X}, raw_tls_bytes={tls_info['raw_size']})"
+                )
+
+        return {
+            "ok": len(violations) == 0,
+            "binary": str(path),
+            "dll_count": dll_count,
+            "import_count": sym_count,
+            "tls": tls_info,
+            "violations": violations,
+        }
+    finally:
+        pe.close()
 
 
 def audit_binary(
@@ -205,7 +317,7 @@ def main() -> int:
         build_dir = repo / "src" / "build"
         accel_dlls = sorted(build_dir.glob("*_perf_accel.dll")) if build_dir.is_dir() else []
         if not accel_dlls:
-            accel_dlls = [build_dir / "stellaris_perf_accel.dll"]
+            accel_dlls = [build_dir / "hoi4_perf_accel.dll"]
         for dll in accel_dlls:
             rc |= audit_binary(
                 dll,

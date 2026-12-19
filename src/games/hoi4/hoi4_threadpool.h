@@ -51,6 +51,7 @@ int32_t WakeWorkerSlotsBoundedForTest(uint8_t* slots,
                                       int32_t num_slots,
                                       int32_t count,
                                       void(__fastcall* wake_fn)(void*)) noexcept;
+void WaitTaskStateSlowForTest(const volatile uint8_t* state_ptr, bool active) noexcept;
 bool RunThreadPoolUnitTests();
 
 }

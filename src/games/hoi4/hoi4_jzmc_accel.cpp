@@ -229,10 +229,12 @@ FnModAddSingle        g_fn_mod_add_single  = nullptr;
 FnScriptValEval       g_fn_eval_sv         = nullptr;
 bool                  g_dyn_mod_fast_ready = false;
 
-alignas(64) uint8_t           g_mod_flags[kMaxCachedModIds]{};
-alignas(64) std::atomic_flag  g_mod_flags_reset_lock = ATOMIC_FLAG_INIT;
-std::atomic<const uint8_t*>   g_cached_db_ptr{nullptr};
-std::atomic<uint32_t>         g_cached_dlc_mask{0xFFFFFFFFu};
+alignas(64) uint8_t               g_mod_flags[kMaxCachedModIds]{};
+alignas(64) uint32_t              g_mod_scope_mask[kMaxCachedModIds]{};
+alignas(64) std::atomic_flag      g_mod_flags_reset_lock = ATOMIC_FLAG_INIT;
+alignas(64) std::atomic<uint32_t> g_mod_flags_seq{0u}; // odd = clearing, even = stable
+std::atomic<const uint8_t*>       g_cached_db_ptr{nullptr};
+std::atomic<uint32_t>             g_cached_dlc_mask{0xFFFFFFFFu};
 
 constexpr uint32_t kShadowLockStripes = 64u;
 constexpr uint32_t kShadowLockMask    = kShadowLockStripes - 1u;
@@ -247,19 +249,29 @@ alignas(64) std::atomic<uintptr_t> g_shadow_keys[kShadowSlots]{};
 alignas(64) ShadowStripeLock       g_shadow_write_locks[kShadowLockStripes]{};
 alignas(64) std::atomic<uint32_t>  g_shadow_active_hint{0u};
 
+constexpr uint32_t kPresenceWordsPerLine = 6u;
+constexpr uint32_t kPresenceLines = (kPresenceWords + kPresenceWordsPerLine - 1u) / kPresenceWordsPerLine;
+
+struct alignas(64) JzmcPresenceLine {
+    uint64_t presence[kPresenceWordsPerLine]{};
+    uint16_t word_prefix[kPresenceWordsPerLine]{};
+    uint32_t pad = 0u;
+};
+static_assert(sizeof(JzmcPresenceLine) == 64u, "JzmcPresenceLine must occupy one 64B cache line");
+
 struct alignas(64) JzmcShadowSlot {
     std::atomic<uint32_t>  seq{0u};
-    std::atomic<uintptr_t> slot_key{0u};
     uint32_t               valid         = 0u;
-    int32_t                snap_size     = 0;
+    std::atomic<uintptr_t> slot_key{0u};
     const ModEntry*        snap_data     = nullptr;
+    int32_t                snap_size     = 0;
     uint32_t               min_id        = 0xFFFFFFFFu;
     uint32_t               max_id        = 0u;
+    uint32_t               active_words  = 0u;
     uint8_t                has_high_id   = 0u;
     uint8_t                unique_sorted = 0u;
     uint16_t               pad_hdr       = 0u;
-    alignas(64) uint64_t   presence[kPresenceWords]{};
-    alignas(64) uint16_t   word_prefix[kPresenceWords]{};
+    alignas(64) JzmcPresenceLine lines[kPresenceLines]{};
 };
 
 alignas(64) JzmcShadowSlot g_shadow_slots[kShadowSlots]{};
@@ -291,47 +303,77 @@ __forceinline void UnlockShadowStripe(uint32_t stripe) noexcept {
     g_shadow_write_locks[stripe].flag.clear(std::memory_order_release);
 }
 
+// Packed bit layout of g_mod_flags[id]:
+//   0x80: populated valid bit
+//   0x01: DLC allowed (req_dlc == 0 || (cur_dlc & req_dlc) != 0)
+//   0x02: clamp [0, 100000] (raw_x60 bit 4)
+//   0x04: raw_x60 bit 1 (CopyScaled combined-scale bit)
+//   0x08: raw_x60 bit 2 (CopyScaled non-neg-scale bit)
+__declspec(noinline) bool PopulateModDefEntrySlow(
+    const uint8_t* db,
+    uint32_t id,
+    uint32_t cur_dlc,
+    uint8_t& out_fl,
+    uint32_t& out_scope_mask) noexcept {
+    if (!db) {
+        return false;
+    }
+    const uint8_t* const def = db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL;
+    const uint32_t raw_x60    = *reinterpret_cast<const uint32_t*>(def + 0x60);
+    const uint32_t scope_mask = *reinterpret_cast<const uint32_t*>(def + 0x64);
+    const uint32_t req_dlc    = *reinterpret_cast<const uint32_t*>(def + 0x68);
+    const bool allowed = (req_dlc == 0u) || ((cur_dlc & req_dlc) != 0u);
+    const uint8_t fl = static_cast<uint8_t>(
+        0x80u |
+        (allowed ? 0x01u : 0x00u) |
+        (((raw_x60 >> 4u) & 1u) != 0u ? 0x02u : 0x00u) |
+        ((raw_x60 & 2u) != 0u ? 0x04u : 0x00u) |
+        ((raw_x60 & 4u) != 0u ? 0x08u : 0x00u));
+
+    if (id < kMaxCachedModIds) {
+        LockAtomicFlagTtas(g_mod_flags_reset_lock);
+        if (g_cached_db_ptr.load(std::memory_order_relaxed) != db ||
+            g_cached_dlc_mask.load(std::memory_order_relaxed) != cur_dlc) {
+            const uint32_t sq = g_mod_flags_seq.load(std::memory_order_relaxed);
+            g_mod_flags_seq.store(sq + 1u, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acq_rel);
+            for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
+                std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
+            }
+            g_cached_dlc_mask.store(cur_dlc, std::memory_order_relaxed);
+            g_cached_db_ptr.store(db, std::memory_order_relaxed);
+            g_mod_flags_seq.store(sq + 2u, std::memory_order_release);
+        }
+        std::atomic_ref<uint32_t>(g_mod_scope_mask[id]).store(scope_mask, std::memory_order_relaxed);
+        std::atomic_ref<uint8_t>(g_mod_flags[id]).store(fl, std::memory_order_release);
+        g_mod_flags_reset_lock.clear(std::memory_order_release);
+    }
+
+    out_fl         = fl;
+    out_scope_mask = scope_mask;
+    return true;
+}
+
 __declspec(noinline) bool PopulateAndApplyModFlagSlow(
     uint32_t id, int64_t raw_val, int64_t* out_val) noexcept {
     const uint8_t* const db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
     if (!db) {
         return false;
     }
-
     const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
     const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
 
-    const uint8_t* const prev_db = g_cached_db_ptr.load(std::memory_order_acquire);
-    const uint32_t prev_dlc = g_cached_dlc_mask.load(std::memory_order_relaxed);
-    if (prev_db != db || prev_dlc != cur_dlc) {
-        LockAtomicFlagTtas(g_mod_flags_reset_lock);
-        if (g_cached_db_ptr.load(std::memory_order_relaxed) != db ||
-            g_cached_dlc_mask.load(std::memory_order_relaxed) != cur_dlc) {
-            for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
-                std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
-            }
-            g_cached_dlc_mask.store(cur_dlc, std::memory_order_relaxed);
-            g_cached_db_ptr.store(db, std::memory_order_release);
-        }
-        g_mod_flags_reset_lock.clear(std::memory_order_release);
+    uint8_t fl = 0u;
+    uint32_t scope_mask = 0u;
+    if (!PopulateModDefEntrySlow(db, id, cur_dlc, fl, scope_mask)) {
+        return false;
     }
 
-    const uint8_t* const def = db + static_cast<int64_t>(id) * 0x78LL;
-    const uint32_t req_dlc = *reinterpret_cast<const uint32_t*>(def + 0x68);
-    const bool allowed = (req_dlc == 0u) || ((cur_dlc & req_dlc) != 0u);
-    const uint32_t raw_flags = *reinterpret_cast<const uint32_t*>(def + 0x60);
-    const bool clamp = ((raw_flags >> 4u) & 1u) != 0u;
-
-    if (id < kMaxCachedModIds) {
-        const uint8_t fl = static_cast<uint8_t>(0x80u | (allowed ? 0x01u : 0x00u) | (clamp ? 0x02u : 0x00u));
-        std::atomic_ref<uint8_t>(g_mod_flags[id]).store(fl, std::memory_order_relaxed);
-    }
-
-    if (!allowed) {
+    if ((fl & 0x01u) == 0u) {
         *out_val = 0LL;
         return true;
     }
-    if (clamp) {
+    if ((fl & 0x02u) != 0u) {
         if (raw_val < 0LL) raw_val = 0LL;
         else if (raw_val > 100000LL) raw_val = 100000LL;
     }
@@ -340,22 +382,83 @@ __declspec(noinline) bool PopulateAndApplyModFlagSlow(
 }
 
 __forceinline bool ApplyModFlagsExact(uint32_t id, int64_t raw_val, int64_t* out_val) noexcept {
+    const uint8_t* const db = g_mod_def_db_slot ? *g_mod_def_db_slot : nullptr;
+    if (!db) {
+        return false;
+    }
+    const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
+    const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
     if (id < kMaxCachedModIds) {
-        const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
-        if ((fl & 0x80u) != 0u) {
-            if ((fl & 0x01u) == 0u) {
-                *out_val = 0LL;
+        const uint32_t sq1 = g_mod_flags_seq.load(std::memory_order_acquire);
+        if ((sq1 & 1u) == 0u &&
+            g_cached_db_ptr.load(std::memory_order_relaxed) == db &&
+            g_cached_dlc_mask.load(std::memory_order_relaxed) == cur_dlc) {
+            const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if ((fl & 0x80u) != 0u && g_mod_flags_seq.load(std::memory_order_relaxed) == sq1) {
+                if ((fl & 0x01u) == 0u) {
+                    *out_val = 0LL;
+                    return true;
+                }
+                if ((fl & 0x02u) != 0u) {
+                    if (raw_val < 0LL) raw_val = 0LL;
+                    else if (raw_val > 100000LL) raw_val = 100000LL;
+                }
+                *out_val = raw_val;
                 return true;
             }
-            if ((fl & 0x02u) != 0u) {
-                if (raw_val < 0LL) raw_val = 0LL;
-                else if (raw_val > 100000LL) raw_val = 100000LL;
-            }
-            *out_val = raw_val;
-            return true;
         }
     }
     return PopulateAndApplyModFlagSlow(id, raw_val, out_val);
+}
+
+__forceinline uint32_t LookupModScopeMaskFast(const uint8_t* db, uint32_t id) noexcept {
+    if (id < kMaxCachedModIds) {
+        const uint32_t sq1 = g_mod_flags_seq.load(std::memory_order_acquire);
+        if ((sq1 & 1u) == 0u && g_cached_db_ptr.load(std::memory_order_relaxed) == db) {
+            const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
+            if ((fl & 0x80u) != 0u) {
+                const uint32_t sm = std::atomic_ref<uint32_t>(g_mod_scope_mask[id]).load(std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (g_mod_flags_seq.load(std::memory_order_relaxed) == sq1) {
+                    return sm;
+                }
+            }
+        }
+        const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
+        const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
+        uint8_t fl_out = 0u;
+        uint32_t sm_out = 0u;
+        if (PopulateModDefEntrySlow(db, id, cur_dlc, fl_out, sm_out)) {
+            return sm_out;
+        }
+    }
+    return *reinterpret_cast<const uint32_t*>(
+        db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL + 0x64LL);
+}
+
+__forceinline uint8_t LookupModCopyFlagsFast(const uint8_t* db, uint32_t id) noexcept {
+    if (id < kMaxCachedModIds) {
+        const uint32_t sq1 = g_mod_flags_seq.load(std::memory_order_acquire);
+        if ((sq1 & 1u) == 0u && g_cached_db_ptr.load(std::memory_order_relaxed) == db) {
+            const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_acquire);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if ((fl & 0x80u) != 0u && g_mod_flags_seq.load(std::memory_order_relaxed) == sq1) {
+                return fl;
+            }
+        }
+        const FnGetDlcMask dlc_fn = g_dlc_mask_fn_slot ? *g_dlc_mask_fn_slot : nullptr;
+        const uint32_t cur_dlc = dlc_fn ? dlc_fn() : 0u;
+        uint8_t fl_out = 0u;
+        uint32_t sm_out = 0u;
+        if (PopulateModDefEntrySlow(db, id, cur_dlc, fl_out, sm_out)) {
+            return fl_out;
+        }
+    }
+    const uint32_t raw_x60 = *reinterpret_cast<const uint32_t*>(
+        db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL + 0x60LL);
+    return static_cast<uint8_t>(((raw_x60 & 2u) != 0u ? 0x04u : 0x00u) |
+                                ((raw_x60 & 4u) != 0u ? 0x08u : 0x00u));
 }
 
 void PublishShadowInternal(const CModifierView* mod) noexcept {
@@ -367,16 +470,28 @@ void PublishShadowInternal(const CModifierView* mod) noexcept {
         return;
     }
 
-    uint64_t bits[kPresenceWords]{};
-    uint16_t prefix[kPresenceWords]{};
+    uint64_t bits[kPresenceWords];
+    uint16_t prefix[kPresenceWords];
     uint32_t min_id = 0xFFFFFFFFu;
     uint32_t max_id = 0u;
+    uint32_t active_words = 0u;
     uint8_t  has_high = 0u;
     uint8_t  uniq_sorted = 1u;
 
     if (sz > 0) {
         min_id = data[0].id;
         max_id = data[sz - 1].id;
+        for (int32_t i = 0; i < sz; ++i) {
+            const uint32_t id = data[i].id;
+            if (id < kMaxCachedModIds) {
+                const uint32_t w1 = (id >> 6u) + 1u;
+                if (w1 > active_words) active_words = w1;
+            }
+        }
+        if (active_words > 0u) {
+            std::memset(bits, 0, static_cast<size_t>(active_words) * sizeof(uint64_t));
+        }
+
         int32_t low_count = 0;
         uint32_t prev_id = 0u;
         for (int32_t i = 0; i < sz; ++i) {
@@ -392,9 +507,9 @@ void PublishShadowInternal(const CModifierView* mod) noexcept {
                 has_high = 1u;
             }
         }
-        if (uniq_sorted != 0u) {
+        if (uniq_sorted != 0u && active_words > 0u) {
             uint16_t acc = 0u;
-            for (uint32_t w = 0u; w < kPresenceWords; ++w) {
+            for (uint32_t w = 0u; w < active_words; ++w) {
                 prefix[w] = acc;
                 acc = static_cast<uint16_t>(acc + Popcnt64Swar(bits[w]));
             }
@@ -438,11 +553,15 @@ void PublishShadowInternal(const CModifierView* mod) noexcept {
     std::atomic_ref<const ModEntry*>(slot.snap_data).store(data, std::memory_order_relaxed);
     std::atomic_ref<uint32_t>(slot.min_id).store(min_id, std::memory_order_relaxed);
     std::atomic_ref<uint32_t>(slot.max_id).store(max_id, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(slot.active_words).store(active_words, std::memory_order_relaxed);
     std::atomic_ref<uint8_t>(slot.has_high_id).store(has_high, std::memory_order_relaxed);
     std::atomic_ref<uint8_t>(slot.unique_sorted).store(uniq_sorted, std::memory_order_relaxed);
-    for (uint32_t w = 0u; w < kPresenceWords; ++w) {
-        std::atomic_ref<uint64_t>(slot.presence[w]).store(bits[w], std::memory_order_relaxed);
-        std::atomic_ref<uint16_t>(slot.word_prefix[w]).store(prefix[w], std::memory_order_relaxed);
+    for (uint32_t w = 0u; w < active_words; ++w) {
+        const uint32_t blk = w / kPresenceWordsPerLine;
+        const uint32_t sub = w - blk * kPresenceWordsPerLine;
+        std::atomic_ref<uint64_t>(slot.lines[blk].presence[sub]).store(bits[w], std::memory_order_relaxed);
+        std::atomic_ref<uint16_t>(slot.lines[blk].word_prefix[sub]).store(
+            (uniq_sorted != 0u) ? prefix[w] : 0u, std::memory_order_relaxed);
     }
 
     slot.seq.store(sq + 2u, std::memory_order_release);
@@ -589,8 +708,7 @@ void __fastcall DetourModifierAddSingle(uint8_t* mod, const ModEntry* pair, int6
         if (db && dst->allocator && dst->size >= 0 && dst->cap >= dst->size &&
             (dst->size == 0 || dst->data != nullptr)) {
             const uint32_t id = pair->id;
-            const uint32_t flags = *reinterpret_cast<const uint32_t*>(
-                db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL + 0x64LL);
+            const uint32_t flags = LookupModScopeMaskFast(db, id);
             const uint32_t dmask = *reinterpret_cast<const uint32_t*>(mod + 0xA8);
             if ((flags & dmask) == 0u) {
                 return;
@@ -666,6 +784,9 @@ __forceinline void RunModifierBreakdownEpilogue(
 void __fastcall DetourModifierAddModifier(
     uint8_t* dst_mod, const uint8_t* src_wrapper, int64_t scale, int32_t scope_mask, const void* name_opt) noexcept {
     if (!g_e5_mod_add_batch_enabled || !dst_mod || !src_wrapper) {
+        if (dst_mod) {
+            InvalidateShadowInternal(dst_mod);
+        }
         g_orig_mod_add_mod(dst_mod, src_wrapper, scale, scope_mask, name_opt);
         return;
     }
@@ -677,12 +798,14 @@ void __fastcall DetourModifierAddModifier(
         return;
     }
     if (src_cnt < 0) {
+        InvalidateShadowInternal(dst_mod);
         g_orig_mod_add_mod(dst_mod, src_wrapper, scale, scope_mask, name_opt);
         return;
     }
 
     const int32_t breakdown_depth = *reinterpret_cast<const int32_t*>(dst_mod + 0xAC);
     if (breakdown_depth > 0 && !g_e6_mod_breakdown_ready) {
+        InvalidateShadowInternal(dst_mod);
         g_orig_mod_add_mod(dst_mod, src_wrapper, scale, scope_mask, name_opt);
         return;
     }
@@ -696,6 +819,7 @@ void __fastcall DetourModifierAddModifier(
         auto* const dst = reinterpret_cast<CModifierMutable*>(dst_mod);
         if (!db || !src_data || !dst->allocator || dst->size < 0 || dst->cap < dst->size ||
             (dst->size > 0 && !dst->data)) {
+            InvalidateShadowInternal(dst_mod);
             g_orig_mod_add_mod(dst_mod, src_wrapper, scale, scope_mask, name_opt);
             return;
         }
@@ -707,6 +831,7 @@ void __fastcall DetourModifierAddModifier(
         if (src_cnt > kStackCap) {
             filtered = AcquireLargeMergeBuf(src_cnt);
             if (!filtered) {
+                InvalidateShadowInternal(dst_mod);
                 g_orig_mod_add_mod(dst_mod, src_wrapper, scale, scope_mask, name_opt);
                 return;
             }
@@ -717,8 +842,7 @@ void __fastcall DetourModifierAddModifier(
         uint32_t prev_id = 0u;
         for (int32_t i = 0; i < src_cnt; ++i) {
             const uint32_t id = src_data[i].id;
-            const uint32_t flags = *reinterpret_cast<const uint32_t*>(
-                db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL + 0x64LL);
+            const uint32_t flags = LookupModScopeMaskFast(db, id);
             if ((flags & smask) == 0u || (flags & dmask) == 0u) {
                 continue;
             }
@@ -772,39 +896,113 @@ void __fastcall DetourModifierAddModifier(
                 }
             } else {
                 ModEntry* const data = dst->data;
-                int32_t new_cnt = 0;
-                if (n <= m * 4) {
-                    int32_t i = 0;
-                    for (int32_t k = 0; k < m; ++k) {
-                        const uint32_t kid = filtered[k].id;
-                        while (i < n && data[i].id < kid) {
-                            ++i;
+                // Determine if growth may be needed BEFORE mutating existing dst entries so OOM can fall back cleanly.
+                bool need_grow = false;
+                int32_t new_size_grow = n;
+                if (n + m > dst->cap) {
+                    int32_t new_cnt_est = 0;
+                    if (n <= m * 4) {
+                        int32_t i = 0;
+                        for (int32_t k = 0; k < m; ++k) {
+                            const uint32_t kid = filtered[k].id;
+                            while (i < n && data[i].id < kid) ++i;
+                            if (i < n && data[i].id == kid) {
+                                ++i;
+                            } else {
+                                ++new_cnt_est;
+                            }
                         }
-                        if (i < n && data[i].id == kid) {
-                            data[i].val = AddWrap64(data[i].val, filtered[k].val);
-                            ++i;
-                        } else {
-                            filtered[new_cnt++] = filtered[k];
+                    } else {
+                        int32_t lo = 0;
+                        for (int32_t k = 0; k < m; ++k) {
+                            const uint32_t kid = filtered[k].id;
+                            const int32_t pos = ModLowerBoundU32(data, lo, n, kid);
+                            if (pos < n && data[pos].id == kid) {
+                                lo = pos + 1;
+                            } else {
+                                ++new_cnt_est;
+                                lo = pos;
+                            }
                         }
                     }
-                } else {
-                    int32_t lo = 0;
-                    for (int32_t k = 0; k < m; ++k) {
-                        const uint32_t kid = filtered[k].id;
-                        const int32_t pos = ModLowerBoundU32(data, lo, n, kid);
-                        if (pos < n && data[pos].id == kid) {
-                            data[pos].val = AddWrap64(data[pos].val, filtered[k].val);
-                            lo = pos + 1;
-                        } else {
-                            filtered[new_cnt++] = filtered[k];
-                            lo = pos;
-                        }
+                    if (n + new_cnt_est > dst->cap) {
+                        need_grow = true;
+                        new_size_grow = n + new_cnt_est;
                     }
                 }
 
-                if (new_cnt > 0) {
-                    const int32_t new_size = n + new_cnt;
-                    if (new_size <= dst->cap) {
+                if (need_grow) {
+                    const int32_t new_cap = ModGrowCapacity(dst->cap, new_size_grow);
+                    ModEntry* const new_buf = PdxAllocModEntries(dst->allocator, new_cap);
+                    if (!new_buf) {
+                        // dst is completely unmodified -> safe fallback to vanilla without calling g_orig_mod_add_single or re-scaling.
+                        g_orig_mod_add_mod(dst_mod, src_wrapper, scale, scope_mask, name_opt);
+                        return;
+                    }
+                    int32_t i = 0;
+                    int32_t k = 0;
+                    int32_t w = 0;
+                    while (i < n && k < m) {
+                        if (data[i].id < filtered[k].id) {
+                            new_buf[w++] = data[i++];
+                        } else if (filtered[k].id < data[i].id) {
+                            new_buf[w++] = filtered[k++];
+                        } else {
+                            new_buf[w].id  = data[i].id;
+                            new_buf[w].pad = 0u;
+                            new_buf[w].val = AddWrap64(data[i].val, filtered[k].val);
+                            ++w;
+                            ++i;
+                            ++k;
+                        }
+                    }
+                    if (i < n) {
+                        std::memcpy(new_buf + w, data + i, static_cast<size_t>(n - i) * sizeof(ModEntry));
+                        w += (n - i);
+                    } else if (k < m) {
+                        std::memcpy(new_buf + w, filtered + k, static_cast<size_t>(m - k) * sizeof(ModEntry));
+                        w += (m - k);
+                    }
+                    dst->size = 0;
+                    if (data) {
+                        PdxFreeModEntries(dst->allocator, data);
+                    }
+                    dst->data = new_buf;
+                    dst->cap  = new_cap;
+                    dst->size = w;
+                } else {
+                    int32_t new_cnt = 0;
+                    if (n <= m * 4) {
+                        int32_t i = 0;
+                        for (int32_t k = 0; k < m; ++k) {
+                            const uint32_t kid = filtered[k].id;
+                            while (i < n && data[i].id < kid) {
+                                ++i;
+                            }
+                            if (i < n && data[i].id == kid) {
+                                data[i].val = AddWrap64(data[i].val, filtered[k].val);
+                                ++i;
+                            } else {
+                                filtered[new_cnt++] = filtered[k];
+                            }
+                        }
+                    } else {
+                        int32_t lo = 0;
+                        for (int32_t k = 0; k < m; ++k) {
+                            const uint32_t kid = filtered[k].id;
+                            const int32_t pos = ModLowerBoundU32(data, lo, n, kid);
+                            if (pos < n && data[pos].id == kid) {
+                                data[pos].val = AddWrap64(data[pos].val, filtered[k].val);
+                                lo = pos + 1;
+                            } else {
+                                filtered[new_cnt++] = filtered[k];
+                                lo = pos;
+                            }
+                        }
+                    }
+
+                    if (new_cnt > 0) {
+                        const int32_t new_size = n + new_cnt;
                         int32_t i = n - 1;
                         int32_t j = new_cnt - 1;
                         int32_t w = new_size - 1;
@@ -816,39 +1014,6 @@ void __fastcall DetourModifierAddModifier(
                             }
                         }
                         dst->size = new_size;
-                    } else {
-                        const int32_t new_cap = ModGrowCapacity(dst->cap, new_size);
-                        ModEntry* const new_buf = PdxAllocModEntries(dst->allocator, new_cap);
-                        if (!new_buf) {
-                            for (int32_t j = 0; j < new_cnt; ++j) {
-                                ModEntry tmp_pair{ filtered[j].id, 0u, filtered[j].val };
-                                g_orig_mod_add_single(dst_mod, &tmp_pair, 100000LL);
-                            }
-                        } else {
-                            int32_t i = 0;
-                            int32_t j = 0;
-                            int32_t w = 0;
-                            while (i < n && j < new_cnt) {
-                                if (data[i].id < filtered[j].id) {
-                                    new_buf[w++] = data[i++];
-                                } else {
-                                    new_buf[w++] = filtered[j++];
-                                }
-                            }
-                            if (i < n) {
-                                std::memcpy(new_buf + w, data + i, static_cast<size_t>(n - i) * sizeof(ModEntry));
-                            } else if (j < new_cnt) {
-                                std::memcpy(new_buf + w, filtered + j, static_cast<size_t>(new_cnt - j) * sizeof(ModEntry));
-                            }
-
-                            dst->size = 0;
-                            if (data) {
-                                PdxFreeModEntries(dst->allocator, data);
-                            }
-                            dst->data = new_buf;
-                            dst->cap  = new_cap;
-                            dst->size = new_size;
-                        }
                     }
                 }
             }
@@ -880,21 +1045,13 @@ void __fastcall DetourModifierCopyScaled(
     const bool need_children = (src_child_cnt > 0 && (keep_child_depth != 0u || depth > 0));
 
     if (!db || !g_fn_std_str_assign ||
-        dst->size != 0 || !dst->allocator || dst->cap < 0 || (dst->cap > 0 && !dst->data) ||
+        dst->size != 0 || *reinterpret_cast<const int32_t*>(dst_mod + 0x24) != 0 ||
+        !dst->allocator || dst->cap < 0 || (dst->cap > 0 && !dst->data) ||
         src_cnt < 0 || (src_cnt > 0 && !src->data) ||
         (need_children && (!g_fn_mod_children_resize || !g_fn_mod_create_breakdown))) {
         InvalidateShadowInternal(dst_mod);
         g_orig_mod_copy_scaled(dst_mod, src_mod, depth, keep_child_depth, scale_pos, scale_neg);
         return;
-    }
-
-    const ModEntry* const src_data = src->data;
-    for (int32_t i = 1; i < src_cnt; ++i) {
-        if (src_data[i].id <= src_data[i - 1].id) {
-            InvalidateShadowInternal(dst_mod);
-            g_orig_mod_copy_scaled(dst_mod, src_mod, depth, keep_child_depth, scale_pos, scale_neg);
-            return;
-        }
     }
 
     const int32_t req = (src_cnt < 4) ? 4 : src_cnt;
@@ -917,16 +1074,23 @@ void __fastcall DetourModifierCopyScaled(
     InvalidateShadowInternal(dst_mod);
 
     if (src_cnt > 0) {
+        const ModEntry* const src_data = src->data;
         const int64_t combined = FixedMulDiv100kExact(scale_pos, scale_neg);
         ModEntry* const dst_data = dst->data;
+        uint32_t prev_id = 0u;
         for (int32_t i = 0; i < src_cnt; ++i) {
             const uint32_t id  = src_data[i].id;
+            if (i > 0 && id <= prev_id) {
+                // dst->size is still 0, so dst remains a valid empty CModifier for vanilla fallback.
+                g_orig_mod_copy_scaled(dst_mod, src_mod, depth, keep_child_depth, scale_pos, scale_neg);
+                return;
+            }
+            prev_id = id;
             const int64_t  val = src_data[i].val;
-            const uint32_t flags = *reinterpret_cast<const uint32_t*>(
-                db + static_cast<int64_t>(static_cast<int32_t>(id)) * 0x78LL + 0x60LL);
-            const int64_t s = ((flags & 2u) != 0u)
+            const uint8_t  cfl = LookupModCopyFlagsFast(db, id);
+            const int64_t s = ((cfl & 0x04u) != 0u)
                 ? combined
-                : (((flags & 4u) != 0u || val >= 0LL) ? scale_pos : combined);
+                : (((cfl & 0x08u) != 0u || val >= 0LL) ? scale_pos : combined);
             dst_data[i].id  = id;
             dst_data[i].pad = 0u;
             dst_data[i].val = FixedMulDiv100kExact(s, val);
@@ -1088,8 +1252,7 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
                 cache[j] = val;
                 if (val != 0LL) {
                     const uint32_t id = *reinterpret_cast<const uint32_t*>(item);
-                    if (*reinterpret_cast<const int32_t*>(
-                            db + static_cast<int64_t>(id) * 0x78LL + 0x64) != 0) {
+                    if (LookupModScopeMaskFast(db, id) != 0u) {
                         ModEntry pair{};
                         pair.id  = id;
                         pair.pad = 0u;
@@ -1270,6 +1433,7 @@ __forceinline uint8_t* InlineResolveVarMapFast(const uint8_t* sv, void* scope_ct
             if (tok == t20)      target = *reinterpret_cast<const uint8_t* const*>(target + 0x20);
             else if (tok == t18) target = *reinterpret_cast<const uint8_t* const*>(target + 0x18);
             else if (tok == t28) target = *reinterpret_cast<const uint8_t* const*>(target + 0x28);
+            else return CallVanillaResolveVarMap(sv, scope_ctx);
             if (!target) return CallVanillaResolveVarMap(sv, scope_ctx);
         }
     }
@@ -1277,13 +1441,22 @@ __forceinline uint8_t* InlineResolveVarMapFast(const uint8_t* sv, void* scope_ct
     const int32_t ctag = *reinterpret_cast<const int32_t*>(target + 0x08);
     if (ctag > 0) {
         if (g_off_gs_tag_to_idx != 0u && g_off_gs_countries != 0u) {
-            const uint32_t* const tag_to_idx = *reinterpret_cast<const uint32_t* const*>(gs + g_off_gs_tag_to_idx);
-            const uint8_t* const* const countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_off_gs_countries);
-            if (tag_to_idx && countries) {
-                const uint8_t* const ctry = countries[tag_to_idx[static_cast<uint32_t>(ctag)]];
-                if (ctry != nullptr) {
-                    IncStat(LocalStats().rvm_fast_hits);
-                    return *reinterpret_cast<uint8_t* const*>(ctry + 0x218);
+            const int32_t tag_cnt = *reinterpret_cast<const int32_t*>(gs + g_off_gs_tag_to_idx + 0x0Cu);
+            if (ctag < tag_cnt) {
+                const int32_t* const tag_to_idx = *reinterpret_cast<const int32_t* const*>(gs + g_off_gs_tag_to_idx);
+                if (tag_to_idx) {
+                    const int32_t idx = tag_to_idx[ctag];
+                    const int32_t ctry_cnt = *reinterpret_cast<const int32_t*>(gs + g_off_gs_countries + 0x0Cu);
+                    if (idx >= 0 && idx < ctry_cnt) {
+                        const uint8_t* const* const countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_off_gs_countries);
+                        if (countries) {
+                            const uint8_t* const ctry = countries[idx];
+                            if (ctry != nullptr) {
+                                IncStat(LocalStats().rvm_fast_hits);
+                                return *reinterpret_cast<uint8_t* const*>(ctry + 0x218);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1326,12 +1499,12 @@ __forceinline uint32_t Fnv1a32Continue(uint32_t h, const char* p, size_t len) no
 
 __forceinline const uint8_t* ProbeVarMapWithHash(
     const RobinHoodVarMap* map, const char* key_ptr, uint64_t key_len64, uint32_t h) noexcept {
-    if (!map || !map->buckets) return nullptr;
+    if (!map || !map->buckets || map->mask < 0) return nullptr;
     const int64_t mask = static_cast<int64_t>(map->mask);
     const int64_t idx  = mask & static_cast<int64_t>(static_cast<int32_t>(h));
     const uint8_t* b = map->buckets + idx * 0x30;
     uint32_t psl = 1u;
-    if (static_cast<uint32_t>(b[4]) >= psl) {
+    if (b[4] != 0xFFu && static_cast<uint32_t>(b[4]) >= psl) {
         const bool hash_first = g_e4_scriptval_opt;
         do {
             if (!hash_first || *reinterpret_cast<const uint32_t*>(b) == h) {
@@ -1349,7 +1522,7 @@ __forceinline const uint8_t* ProbeVarMapWithHash(
             }
             b += 0x30;
             ++psl;
-        } while (psl <= static_cast<uint32_t>(b[4]));
+        } while (b[4] != 0xFFu && psl <= static_cast<uint32_t>(b[4]));
     }
     return nullptr;
 }
@@ -1371,11 +1544,14 @@ thread_local uint64_t  t_last_dyn_s   = 0u;
 thread_local uint32_t  t_last_dyn_ep  = 0u;
 thread_local int32_t   t_last_dyn_bit = -1;
 
-__forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
+__forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map, uint32_t expected_ep = 0u) noexcept {
     const uintptr_t p = reinterpret_cast<uintptr_t>(dyn_map);
     const uintptr_t b = *reinterpret_cast<const uintptr_t*>(dyn_map + 0x18);
     const uint64_t  s = *reinterpret_cast<const uint64_t*>(dyn_map + 0x10);
     const uint32_t  ep = g_session_epoch.load(std::memory_order_acquire);
+    if (expected_ep != 0u && ep != expected_ep) {
+        return -1;
+    }
     if (g_e4_scriptval_opt &&
         p == t_last_dyn_map && b == t_last_dyn_b && s == t_last_dyn_s && ep == t_last_dyn_ep) {
         return t_last_dyn_bit;
@@ -1383,8 +1559,12 @@ __forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
     for (uint32_t i = 0u; i < kMaxDynMaps; ++i) {
         const uintptr_t cur = g_dyn_maps[i].ptr.load(std::memory_order_acquire);
         if (cur == p) {
-            if (g_dyn_maps[i].buckets.load(std::memory_order_relaxed) == b &&
-                g_dyn_maps[i].size.load(std::memory_order_relaxed) == s) {
+            const uintptr_t cb = g_dyn_maps[i].buckets.load(std::memory_order_relaxed);
+            const uint64_t  cs = g_dyn_maps[i].size.load(std::memory_order_relaxed);
+            if (g_session_epoch.load(std::memory_order_acquire) != ep) {
+                return -1;
+            }
+            if (cb == b && cs == s) {
                 t_last_dyn_map = p;
                 t_last_dyn_b   = b;
                 t_last_dyn_s   = s;
@@ -1399,21 +1579,23 @@ __forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
     if (!g_dyn_map_lock.test(std::memory_order_relaxed) &&
         !g_dyn_map_lock.test_and_set(std::memory_order_acquire)) {
         int32_t slot = -1;
-        for (uint32_t i = 0u; i < kMaxDynMaps; ++i) {
-            const uintptr_t cur = g_dyn_maps[i].ptr.load(std::memory_order_relaxed);
-            if (cur == p) {
-                slot = (g_dyn_maps[i].buckets.load(std::memory_order_relaxed) == b &&
-                        g_dyn_maps[i].size.load(std::memory_order_relaxed) == s)
-                           ? static_cast<int32_t>(i)
-                           : -1;
-                break;
-            }
-            if (cur == 0u) {
-                g_dyn_maps[i].buckets.store(b, std::memory_order_relaxed);
-                g_dyn_maps[i].size.store(s, std::memory_order_relaxed);
-                g_dyn_maps[i].ptr.store(p, std::memory_order_release);
-                slot = static_cast<int32_t>(i);
-                break;
+        if (g_session_epoch.load(std::memory_order_acquire) == ep) {
+            for (uint32_t i = 0u; i < kMaxDynMaps; ++i) {
+                const uintptr_t cur = g_dyn_maps[i].ptr.load(std::memory_order_relaxed);
+                if (cur == p) {
+                    slot = (g_dyn_maps[i].buckets.load(std::memory_order_relaxed) == b &&
+                            g_dyn_maps[i].size.load(std::memory_order_relaxed) == s)
+                               ? static_cast<int32_t>(i)
+                               : -1;
+                    break;
+                }
+                if (cur == 0u) {
+                    g_dyn_maps[i].buckets.store(b, std::memory_order_relaxed);
+                    g_dyn_maps[i].size.store(s, std::memory_order_relaxed);
+                    g_dyn_maps[i].ptr.store(p, std::memory_order_release);
+                    slot = static_cast<int32_t>(i);
+                    break;
+                }
             }
         }
         g_dyn_map_lock.clear(std::memory_order_release);
@@ -1429,27 +1611,86 @@ __forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
     return -1;
 }
 
-constexpr uint32_t kSvPrehashSlots  = 16384u;
-constexpr uint32_t kSvPrehashMask   = kSvPrehashSlots - 1u;
-constexpr uint64_t kSvPrehashMaxKey = 96ULL;
+constexpr uint32_t kSvPrehashSlots    = 16384u;
+constexpr uint32_t kSvPrehashMask     = kSvPrehashSlots - 1u;
+constexpr uint64_t kSvPrehashMaxKey   = 96ULL;
+constexpr size_t   kSvPrehashKeyWords = static_cast<size_t>(kSvPrehashMaxKey / 8ULL);
 
+// epoch_and_mask packs:
+//   upper 32 bits: state (0 = empty, 1 = writer-locked seqlock, >=2 = ep_tag)
+//   lower 32 bits: dyn_neg_mask (updated via CAS requiring upper 32 bits == expected ep_tag)
 struct alignas(64) SvPrehashSlot {
-    std::atomic<uint32_t> state{0u};
-    std::atomic<uint32_t> dyn_neg_mask{0u};
+    std::atomic<uint64_t> epoch_and_mask{0ULL};
     uint32_t              fnv32    = 0u;
     uint32_t              base_len = 0u;
     const uint8_t*        sv_ptr   = nullptr;
     const char*           base_ptr = nullptr;
-    char                  key_copy[kSvPrehashMaxKey]{};
+    uint64_t              key_words[kSvPrehashKeyWords]{};
 };
 static_assert(sizeof(SvPrehashSlot) == 128u);
 
 alignas(64) SvPrehashSlot g_sv_prehash_tbl[kSvPrehashSlots]{};
 
+__forceinline void StorePrehashKeyAtomic(uint64_t (&dst)[kSvPrehashKeyWords],
+                                         const char* src,
+                                         size_t len) noexcept {
+    const size_t full_words = len >> 3u;
+    for (size_t i = 0u; i < full_words; ++i) {
+        uint64_t w = 0ULL;
+        std::memcpy(&w, src + i * 8u, 8u);
+        std::atomic_ref<uint64_t>(dst[i]).store(w, std::memory_order_relaxed);
+    }
+    const size_t rem = len & 7u;
+    if (rem != 0u) {
+        uint64_t w = 0ULL;
+        std::memcpy(&w, src + full_words * 8u, rem);
+        std::atomic_ref<uint64_t>(dst[full_words]).store(w, std::memory_order_relaxed);
+    }
+}
+
+__forceinline bool EqPrehashKeyAtomic(const uint64_t (&stored)[kSvPrehashKeyWords],
+                                      const char* key,
+                                      size_t len) noexcept {
+    const size_t full_words = len >> 3u;
+    for (size_t i = 0u; i < full_words; ++i) {
+        uint64_t a = 0ULL;
+        std::memcpy(&a, key + i * 8u, 8u);
+        const uint64_t b = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(stored[i])).load(std::memory_order_relaxed);
+        if (a != b) return false;
+    }
+    const size_t rem = len & 7u;
+    if (rem != 0u) {
+        uint64_t a = 0ULL;
+        std::memcpy(&a, key + full_words * 8u, rem);
+        const uint64_t b = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(stored[full_words])).load(std::memory_order_relaxed);
+        const uint64_t mask = (1ULL << (rem * 8u)) - 1ULL;
+        if ((a & mask) != (b & mask)) return false;
+    }
+    return true;
+}
+
+__forceinline bool SetSvPrehashDynNegBits(SvPrehashSlot* slot, uint32_t expected_ep_tag, uint32_t bits) noexcept {
+    if (!slot || expected_ep_tag < 2u || bits == 0u) return false;
+    const uint64_t tag64 = static_cast<uint64_t>(expected_ep_tag);
+    const uint64_t bits64 = static_cast<uint64_t>(bits);
+    uint64_t cur = slot->epoch_and_mask.load(std::memory_order_acquire);
+    while ((cur >> 32u) == tag64) {
+        if ((cur & bits64) == bits64) return true;
+        if (slot->epoch_and_mask.compare_exchange_weak(
+                cur, cur | bits64, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 __forceinline SvPrehashSlot* LookupOrPublishSvPrehash(
     const uint8_t* sv, const char* base_ptr, uint64_t base_len,
-    uint32_t& out_fnv32, uint32_t& out_ep_tag, uint32_t& out_dyn_neg_mask) noexcept {
-    const uint32_t ep_tag = (g_session_epoch.load(std::memory_order_acquire) & 0x3FFFFFFFu) + 2u;
+    uint32_t& out_fnv32, uint32_t& out_ep_tag, uint32_t& out_dyn_neg_mask,
+    uint32_t* out_raw_epoch = nullptr) noexcept {
+    const uint32_t raw_ep = g_session_epoch.load(std::memory_order_acquire);
+    const uint32_t ep_tag = (raw_ep & 0x3FFFFFFFu) + 2u;
+    if (out_raw_epoch) *out_raw_epoch = raw_ep;
     out_ep_tag = ep_tag;
     out_dyn_neg_mask = 0u;
     if (base_len > kSvPrehashMaxKey) {
@@ -1460,16 +1701,27 @@ __forceinline SvPrehashSlot* LookupOrPublishSvPrehash(
     const uint32_t idx = HashPtrU32(reinterpret_cast<uintptr_t>(sv), kSvPrehashMask);
     SvPrehashSlot& s = g_sv_prehash_tbl[idx];
 
-    const uint32_t st = s.state.load(std::memory_order_acquire);
+    const uint64_t em1 = s.epoch_and_mask.load(std::memory_order_acquire);
+    const uint32_t st  = static_cast<uint32_t>(em1 >> 32u);
     if (st == ep_tag) {
-        if (s.sv_ptr == sv &&
-            s.base_ptr == base_ptr &&
-            s.base_len == static_cast<uint32_t>(base_len) &&
-            algo::SwarStrEq(base_ptr, s.key_copy, static_cast<size_t>(base_len))) {
-            out_fnv32 = s.fnv32;
-            out_dyn_neg_mask = s.dyn_neg_mask.load(std::memory_order_relaxed);
-            return &s;
+        const uint8_t* c_sv   = std::atomic_ref<const uint8_t*>(s.sv_ptr).load(std::memory_order_relaxed);
+        const char*    c_bp   = std::atomic_ref<const char*>(s.base_ptr).load(std::memory_order_relaxed);
+        const uint32_t c_blen = std::atomic_ref<uint32_t>(s.base_len).load(std::memory_order_relaxed);
+        const uint32_t c_fnv  = std::atomic_ref<uint32_t>(s.fnv32).load(std::memory_order_relaxed);
+        const bool hdr_match  = (c_sv == sv && c_bp == base_ptr && c_blen == static_cast<uint32_t>(base_len));
+        const bool key_match  = hdr_match && EqPrehashKeyAtomic(s.key_words, base_ptr, static_cast<size_t>(base_len));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t em2 = s.epoch_and_mask.load(std::memory_order_relaxed);
+        if (static_cast<uint32_t>(em2 >> 32u) == ep_tag) {
+            if (key_match) {
+                out_fnv32        = c_fnv;
+                out_dyn_neg_mask = static_cast<uint32_t>(em2);
+                return &s;
+            }
+            out_fnv32 = algo::Fnv1a32(base_ptr, static_cast<size_t>(base_len));
+            return nullptr;
         }
+        // Concurrent reclaim/reset raced with our read: compute exact hash without publishing.
         out_fnv32 = algo::Fnv1a32(base_ptr, static_cast<size_t>(base_len));
         return nullptr;
     }
@@ -1478,17 +1730,17 @@ __forceinline SvPrehashSlot* LookupOrPublishSvPrehash(
     out_fnv32 = h;
 
     if (st != 1u) {
-        uint32_t expected = st;
-        if (s.state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            s.sv_ptr   = sv;
-            s.base_ptr = base_ptr;
-            s.base_len = static_cast<uint32_t>(base_len);
-            s.fnv32    = h;
+        uint64_t expected = em1;
+        if (s.epoch_and_mask.compare_exchange_strong(
+                expected, (1ULL << 32u), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            std::atomic_ref<const uint8_t*>(s.sv_ptr).store(sv, std::memory_order_relaxed);
+            std::atomic_ref<const char*>(s.base_ptr).store(base_ptr, std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(s.base_len).store(static_cast<uint32_t>(base_len), std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(s.fnv32).store(h, std::memory_order_relaxed);
             if (base_len > 0ULL) {
-                std::memcpy(s.key_copy, base_ptr, static_cast<size_t>(base_len));
+                StorePrehashKeyAtomic(s.key_words, base_ptr, static_cast<size_t>(base_len));
             }
-            s.dyn_neg_mask.store(0u, std::memory_order_relaxed);
-            s.state.store(ep_tag, std::memory_order_release);
+            s.epoch_and_mask.store(static_cast<uint64_t>(ep_tag) << 32u, std::memory_order_release);
             return &s;
         }
     }
@@ -1763,20 +2015,26 @@ FnArr24Resize         g_fn_arr24_resize   = nullptr;
 
 constexpr uint32_t kTradeCanonSlots = 2048u;
 
-struct TradeCanonSlot {
-    std::atomic<uint64_t>    epoch_and_cnt{0ULL};
-    std::atomic<const void*> rels_ptr{nullptr};
-    std::atomic<const void*> dip_ptr{nullptr};
-    std::atomic<uint32_t>    c_raw{0u};
-    std::atomic<uint32_t>    canon_meta{0u};
+struct alignas(64) TradeCanonSlot {
+    std::atomic<uint32_t> seq{0u}; // odd = writing, even = stable
+    uint32_t              c_raw         = 0u;
+    uint64_t              epoch_and_cnt = 0ULL;
+    const void*           rels_ptr      = nullptr;
+    const void*           dip_ptr       = nullptr;
+    uint32_t              canon_meta    = 0u;
+    uint32_t              pad_          = 0u;
 };
+static_assert(sizeof(TradeCanonSlot) == 64u, "TradeCanonSlot must occupy one 64B cache line");
 
-alignas(64) TradeCanonSlot g_trade_canon[kTradeCanonSlots]{};
+alignas(64) TradeCanonSlot        g_trade_canon[kTradeCanonSlots]{};
+alignas(64) std::atomic<uint32_t> g_trade_canon_epoch{1u};
 
 constexpr uint32_t kTradeBmMaxCountries = 2048u;
 constexpr uint32_t kTradeBmMaxWords     = kTradeBmMaxCountries / 64u;
 
 struct alignas(64) TradeTiBitmatrixState {
+    // Low 2 bits: 0 = inactive, 1 = building, 2 = active.
+    // Bits [31:2]: active reader reference count.
     std::atomic<uint32_t>   state{0u};
     uint32_t                num_countries = 0u;
     uint32_t                row_words     = 0u;
@@ -1790,6 +2048,15 @@ struct alignas(64) TradeTiBitmatrixState {
 
 alignas(64) TradeTiBitmatrixState g_trade_ti_bm{};
 alignas(64) std::atomic<uint32_t> g_trade_bm_last_n{0u};
+
+struct TradeBmReaderGuard {
+    bool pinned = false;
+    ~TradeBmReaderGuard() noexcept {
+        if (pinned) {
+            g_trade_ti_bm.state.fetch_sub(4u, std::memory_order_release);
+        }
+    }
+};
 
 struct TradeScanTlsState {
     std::vector<TradePairItem24> local_items;
@@ -1858,13 +2125,25 @@ struct TradeCanonInfo {
     int32_t canon_hi   = 0;
 };
 
+__forceinline int32_t SafeTradeTagToIdx(uint32_t raw_tag,
+                                          const int32_t* tag_to_idx,
+                                          int32_t tag_cnt) noexcept {
+    if (raw_tag == 0u) return 0;
+    if (!tag_to_idx || tag_cnt <= 0 || raw_tag >= static_cast<uint32_t>(tag_cnt)) {
+        return -1;
+    }
+    return tag_to_idx[raw_tag];
+}
+
 __forceinline TradeCanonInfo QueryTradeCountryCanon(int32_t c_idx,
                                                     uint32_t c_raw,
                                                     const uint8_t* dip,
                                                     const uint8_t* const* rels,
                                                     int32_t rel_cnt,
-                                                    const uint32_t* tag_to_idx,
-                                                    uint32_t cur_epoch) noexcept {
+                                                    const int32_t* tag_to_idx,
+                                                    int32_t tag_cnt,
+                                                    uint32_t cur_epoch,
+                                                    bool allow_null_rel_cache = false) noexcept {
     TradeCanonInfo info{};
     if (static_cast<uint32_t>(c_idx) >= kTradeCanonSlots || !dip || !rels || rel_cnt <= 0) {
         return info;
@@ -1872,30 +2151,40 @@ __forceinline TradeCanonInfo QueryTradeCountryCanon(int32_t c_idx,
     const uint64_t want_ec =
         (static_cast<uint64_t>(cur_epoch) << 32u) | static_cast<uint32_t>(rel_cnt);
     TradeCanonSlot& slot = g_trade_canon[static_cast<uint32_t>(c_idx)];
-    if (slot.epoch_and_cnt.load(std::memory_order_acquire) == want_ec &&
-        slot.rels_ptr.load(std::memory_order_relaxed) == rels &&
-        slot.dip_ptr.load(std::memory_order_relaxed) == dip &&
-        slot.c_raw.load(std::memory_order_relaxed) == c_raw) {
-        const uint32_t meta = slot.canon_meta.load(std::memory_order_relaxed);
-        info.dip_ok     = true;
-        info.canon_hi   = static_cast<int32_t>(meta & 0xFFFFu);
-        info.canon_lo   = static_cast<int32_t>((meta >> 16u) & 1u);
-        info.skip_self  = ((meta >> 17u) & 1u) != 0u;
-        info.full_canon = ((meta >> 18u) & 1u) != 0u;
-        return info;
+    const uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+    if ((s1 & 1u) == 0u) {
+        const uint64_t    ec   = std::atomic_ref<uint64_t>(slot.epoch_and_cnt).load(std::memory_order_relaxed);
+        const void*       rp   = std::atomic_ref<const void*>(slot.rels_ptr).load(std::memory_order_relaxed);
+        const void*       dp   = std::atomic_ref<const void*>(slot.dip_ptr).load(std::memory_order_relaxed);
+        const uint32_t    cr   = std::atomic_ref<uint32_t>(slot.c_raw).load(std::memory_order_relaxed);
+        const uint32_t    meta = std::atomic_ref<uint32_t>(slot.canon_meta).load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) == s1 &&
+            ec == want_ec && rp == rels && dp == dip && cr == c_raw) {
+            info.dip_ok     = true;
+            info.canon_hi   = static_cast<int32_t>(meta & 0xFFFFu);
+            info.canon_lo   = static_cast<int32_t>((meta >> 16u) & 1u);
+            info.skip_self  = ((meta >> 17u) & 1u) != 0u;
+            info.full_canon = ((meta >> 18u) & 1u) != 0u;
+            return info;
+        }
     }
 
     const uint8_t* const dip_ctry = *reinterpret_cast<const uint8_t* const*>(dip + 0x2D0);
     if (!dip_ctry) return info;
     const uint32_t dip_raw = *reinterpret_cast<const uint32_t*>(dip_ctry + 8);
-    const int32_t  dip_idx = (dip_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[dip_raw]);
+    const int32_t  dip_idx = SafeTradeTagToIdx(dip_raw, tag_to_idx, tag_cnt);
     if (dip_idx != c_idx) return info;
 
+    bool saw_null_rel = false;
     auto is_k_canon_or_null = [&](int32_t k) noexcept -> bool {
         const uint8_t* const rel = rels[k];
-        if (!rel) return true;
+        if (!rel) {
+            saw_null_rel = true;
+            return true;
+        }
         const uint32_t r_raw = *reinterpret_cast<const uint32_t*>(rel + 0x50);
-        const int32_t  r_idx = (r_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[r_raw]);
+        const int32_t  r_idx = SafeTradeTagToIdx(r_raw, tag_to_idx, tag_cnt);
         return (r_idx == k) && (*reinterpret_cast<const uint8_t* const*>(rel + 0x1F0) == dip);
     };
 
@@ -1920,12 +2209,20 @@ __forceinline TradeCanonInfo QueryTradeCountryCanon(int32_t c_idx,
         (skip_self ? (1u << 17u) : 0u) |
         (full_canon ? (1u << 18u) : 0u);
 
-    slot.epoch_and_cnt.store(0ULL, std::memory_order_relaxed);
-    slot.rels_ptr.store(rels, std::memory_order_relaxed);
-    slot.dip_ptr.store(dip, std::memory_order_relaxed);
-    slot.c_raw.store(c_raw, std::memory_order_relaxed);
-    slot.canon_meta.store(meta, std::memory_order_relaxed);
-    slot.epoch_and_cnt.store(want_ec, std::memory_order_release);
+    // Do not permanently cache results relying on rels[k] == nullptr outside a read-only bitmatrix pass.
+    if (!saw_null_rel || allow_null_rel_cache) {
+        uint32_t exp_seq = slot.seq.load(std::memory_order_relaxed);
+        if ((exp_seq & 1u) == 0u &&
+            slot.seq.compare_exchange_strong(
+                exp_seq, exp_seq + 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            std::atomic_ref<uint64_t>(slot.epoch_and_cnt).store(want_ec, std::memory_order_relaxed);
+            std::atomic_ref<const void*>(slot.rels_ptr).store(rels, std::memory_order_relaxed);
+            std::atomic_ref<const void*>(slot.dip_ptr).store(dip, std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(slot.c_raw).store(c_raw, std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(slot.canon_meta).store(meta, std::memory_order_relaxed);
+            slot.seq.store(exp_seq + 2u, std::memory_order_release);
+        }
+    }
 
     info.dip_ok     = true;
     info.full_canon = full_canon;
@@ -1940,8 +2237,10 @@ __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
                                            int32_t c_idx,
                                            uint32_t o_raw,
                                            int32_t o_idx,
-                                           const uint32_t* tag_to_idx,
+                                           const int32_t* tag_to_idx,
+                                           int32_t tag_cnt,
                                            const uint8_t* const* all_countries,
+                                           int32_t ctry_cnt,
                                            const uint64_t* bm_ti_pos = nullptr,
                                            uint32_t bm_n = 0u,
                                            uint32_t bm_words = 0u) noexcept {
@@ -1960,7 +2259,8 @@ __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
     const uint32_t owner_raw = *reinterpret_cast<const uint32_t*>(rel + 0x50);
     const int32_t  owner_idx = (owner_raw == o_raw)
         ? o_idx
-        : ((owner_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[owner_raw]));
+        : SafeTradeTagToIdx(owner_raw, tag_to_idx, tag_cnt);
+    if (owner_idx < 0) return 0u;
     const uint8_t* const tgt_obj = *reinterpret_cast<const uint8_t* const*>(rel + 0x1F0);
     if (!tgt_obj) {
         return 0u;
@@ -1972,7 +2272,8 @@ __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
     const uint32_t tgt_raw = *reinterpret_cast<const uint32_t*>(tgt_tag + 8);
     const int32_t  tgt_idx = (tgt_raw == c_raw)
         ? c_idx
-        : ((tgt_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[tgt_raw]));
+        : SafeTradeTagToIdx(tgt_raw, tag_to_idx, tag_cnt);
+    if (tgt_idx < 0) return 0u;
     if (bm_ti_pos &&
         static_cast<uint32_t>(tgt_idx) < bm_n &&
         static_cast<uint32_t>(owner_idx) < bm_n) {
@@ -1980,6 +2281,9 @@ __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
             bm_ti_pos + static_cast<size_t>(static_cast<uint32_t>(tgt_idx)) * bm_words;
         return ((row[static_cast<uint32_t>(owner_idx) >> 6u] &
                  (1ULL << (static_cast<uint32_t>(owner_idx) & 63u))) != 0ULL) ? 1u : 0u;
+    }
+    if (!all_countries || owner_idx >= ctry_cnt) {
+        return 0u;
     }
     const uint8_t* const owner_ctry = all_countries[owner_idx];
     if (!owner_ctry) {
@@ -2029,13 +2333,26 @@ bool TryJzmcShadowOnly(const void* mod_raw, uint32_t mod_id, int64_t* out_val) n
         const uint32_t  c_val  = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(slot.valid)).load(std::memory_order_relaxed);
         const int32_t   c_sz   = std::atomic_ref<int32_t>(const_cast<int32_t&>(slot.snap_size)).load(std::memory_order_relaxed);
         const ModEntry* c_data = std::atomic_ref<const ModEntry*>(const_cast<const ModEntry*&>(slot.snap_data)).load(std::memory_order_relaxed);
+        const uint32_t  c_aw   = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(slot.active_words)).load(std::memory_order_relaxed);
 
         const int32_t sz = mod->size;
         const ModEntry* const data = mod->data;
         if (c_key == key && c_val != 0u && c_data == data && c_sz == sz) {
             const uint32_t w = mod_id >> 6u;
+            if (w >= c_aw) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (slot.seq.load(std::memory_order_relaxed) == sq1) {
+                    *out_val = 0LL;
+                    IncZeroRejectBatched();
+                    return true;
+                }
+                return false;
+            }
             const uint64_t bit_mask = 1ULL << (mod_id & 63u);
-            const uint64_t word = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(slot.presence[w])).load(std::memory_order_relaxed);
+            const uint32_t blk = w / kPresenceWordsPerLine;
+            const uint32_t sub = w - blk * kPresenceWordsPerLine;
+            const JzmcPresenceLine& line = slot.lines[blk];
+            const uint64_t word = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(line.presence[sub])).load(std::memory_order_relaxed);
             if ((word & bit_mask) == 0ULL) {
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (slot.seq.load(std::memory_order_relaxed) == sq1) {
@@ -2046,7 +2363,7 @@ bool TryJzmcShadowOnly(const void* mod_raw, uint32_t mod_id, int64_t* out_val) n
                 return false;
             }
             const uint8_t  uniq = std::atomic_ref<uint8_t>(const_cast<uint8_t&>(slot.unique_sorted)).load(std::memory_order_relaxed);
-            const uint16_t wp   = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(slot.word_prefix[w])).load(std::memory_order_relaxed);
+            const uint16_t wp   = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(line.word_prefix[sub])).load(std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_acquire);
             if (slot.seq.load(std::memory_order_relaxed) == sq1 && uniq != 0u) {
                 const uint32_t rank = static_cast<uint32_t>(wp) + Popcnt64Swar(word & (bit_mask - 1ULL));
@@ -2096,6 +2413,7 @@ bool TryJzmcModifierGetValue(const void* mod_raw, uint32_t mod_id, int64_t* out_
             const ModEntry* c_data = std::atomic_ref<const ModEntry*>(const_cast<const ModEntry*&>(slot.snap_data)).load(std::memory_order_relaxed);
             const uint32_t  c_min  = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(slot.min_id)).load(std::memory_order_relaxed);
             const uint32_t  c_max  = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(slot.max_id)).load(std::memory_order_relaxed);
+            const uint32_t  c_aw   = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(slot.active_words)).load(std::memory_order_relaxed);
 
             if (c_key == key && c_val != 0u && c_data == data && c_sz == sz) {
                 if (mod_id < c_min || mod_id > c_max) {
@@ -2109,8 +2427,20 @@ bool TryJzmcModifierGetValue(const void* mod_raw, uint32_t mod_id, int64_t* out_
                 }
                 if (mod_id < kMaxCachedModIds) {
                     const uint32_t w = mod_id >> 6u;
+                    if (w >= c_aw) {
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        if (slot.seq.load(std::memory_order_relaxed) == sq1) {
+                            *out_val = 0LL;
+                            IncStat(LocalStats().jzmc_zero_rejects);
+                            return true;
+                        }
+                        break;
+                    }
                     const uint64_t bit_mask = 1ULL << (mod_id & 63u);
-                    const uint64_t word = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(slot.presence[w])).load(std::memory_order_relaxed);
+                    const uint32_t blk = w / kPresenceWordsPerLine;
+                    const uint32_t sub = w - blk * kPresenceWordsPerLine;
+                    const JzmcPresenceLine& line = slot.lines[blk];
+                    const uint64_t word = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(line.presence[sub])).load(std::memory_order_relaxed);
                     if ((word & bit_mask) == 0ULL) {
                         std::atomic_thread_fence(std::memory_order_acquire);
                         if (slot.seq.load(std::memory_order_relaxed) == sq1) {
@@ -2121,7 +2451,7 @@ bool TryJzmcModifierGetValue(const void* mod_raw, uint32_t mod_id, int64_t* out_
                         break;
                     }
                     const uint8_t uniq = std::atomic_ref<uint8_t>(const_cast<uint8_t&>(slot.unique_sorted)).load(std::memory_order_relaxed);
-                    const uint16_t wp  = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(slot.word_prefix[w])).load(std::memory_order_relaxed);
+                    const uint16_t wp  = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(line.word_prefix[sub])).load(std::memory_order_relaxed);
                     std::atomic_thread_fence(std::memory_order_acquire);
                     if (slot.seq.load(std::memory_order_relaxed) == sq1 && uniq != 0u) {
                         const uint32_t rank = static_cast<uint32_t>(wp) + Popcnt64Swar(word & (bit_mask - 1ULL));
@@ -2202,8 +2532,9 @@ __forceinline bool TryFastScriptValEvalCore(const uint8_t* sv,
     uint32_t base_hash = 0u;
     uint32_t pre_ep_tag = 0u;
     uint32_t dyn_neg_mask = 0u;
+    uint32_t pre_raw_ep = 0u;
     SvPrehashSlot* const pre_slot = LookupOrPublishSvPrehash(
-        sv, base_ptr, base_len, base_hash, pre_ep_tag, dyn_neg_mask);
+        sv, base_ptr, base_len, base_hash, pre_ep_tag, dyn_neg_mask, &pre_raw_ep);
 
     uint32_t hash_val = 0u;
     bool has_hash = false;
@@ -2248,19 +2579,15 @@ __forceinline bool TryFastScriptValEvalCore(const uint8_t* sv,
     if (vm != nullptr) {
         const uint8_t* const dyn_map = *reinterpret_cast<const uint8_t* const*>(vm + 0x30);
         if (dyn_map != nullptr) {
-            const int32_t dbit = ResolveDynMapBit(dyn_map);
+            const int32_t dbit = ResolveDynMapBit(dyn_map, pre_raw_ep);
             const bool proven_absent =
                 (dbit >= 0 && pre_slot != nullptr && ((dyn_neg_mask & (1u << static_cast<uint32_t>(dbit))) != 0u));
             if (!proven_absent) {
                 if (algo::MsvcUnorderedMapFindFnv1a(dyn_map, base_ptr, base_len) != nullptr) {
                     return false;
                 }
-                if (dbit >= 0 && pre_slot != nullptr &&
-                    pre_slot->state.load(std::memory_order_acquire) == pre_ep_tag &&
-                    pre_slot->sv_ptr == sv &&
-                    pre_slot->base_len == static_cast<uint32_t>(base_len) &&
-                    algo::SwarStrEq(base_ptr, pre_slot->key_copy, static_cast<size_t>(base_len))) {
-                    pre_slot->dyn_neg_mask.fetch_or(1u << static_cast<uint32_t>(dbit), std::memory_order_relaxed);
+                if (dbit >= 0 && pre_slot != nullptr) {
+                    (void)SetSvPrehashDynNegBits(pre_slot, pre_ep_tag, 1u << static_cast<uint32_t>(dbit));
                 }
             }
         }
@@ -2533,13 +2860,25 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
     void* const* const ptr_tbl =
         *reinterpret_cast<void* const* const*>(*reinterpret_cast<const uint8_t* const*>(r13_obj + 0x00));
 
-    const uint32_t* const tag_to_idx = *reinterpret_cast<const uint32_t* const*>(gs + g_off_gs_tag_to_idx);
+    const int32_t* const tag_to_idx = *reinterpret_cast<const int32_t* const*>(gs + g_off_gs_tag_to_idx);
+    const int32_t        tag_cnt    = *reinterpret_cast<const int32_t*>(gs + g_off_gs_tag_to_idx + 0x0Cu);
     const uint8_t* const* const all_countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_off_gs_countries);
-    const uint32_t cur_epoch = g_session_epoch.load(std::memory_order_acquire);
+    const int32_t        ctry_cnt   = *reinterpret_cast<const int32_t*>(gs + g_off_gs_countries + 0x0Cu);
+    const uint32_t cur_epoch = g_trade_canon_epoch.load(std::memory_order_acquire);
 
+    TradeBmReaderGuard bm_guard{};
+    if (g_e4_trade_bitmatrix) {
+        uint32_t st = g_trade_ti_bm.state.load(std::memory_order_acquire);
+        while ((st & 3u) == 2u) {
+            if (g_trade_ti_bm.state.compare_exchange_weak(
+                    st, st + 4u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                bm_guard.pinned = true;
+                break;
+            }
+        }
+    }
     const bool bm_active =
-        g_e4_trade_bitmatrix &&
-        g_trade_ti_bm.state.load(std::memory_order_acquire) == 2u &&
+        bm_guard.pinned &&
         g_trade_ti_bm.all_countries == all_countries;
     const uint32_t        bm_n     = bm_active ? g_trade_ti_bm.num_countries : 0u;
     const uint32_t        bm_words = bm_active ? g_trade_ti_bm.row_words : 0u;
@@ -2560,22 +2899,26 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
 
         for (int32_t i = start_i; i != end_i; ++i) {
             const uint8_t* const ctry = countries_src[i];
+            if (!ctry) continue;
             const uint32_t c_raw = *reinterpret_cast<const uint32_t*>(ctry + 8);
-            const int32_t  c_idx = (c_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[c_raw]);
+            const int32_t  c_idx = SafeTradeTagToIdx(c_raw, tag_to_idx, tag_cnt);
+            if (c_idx < 0 || c_idx >= ctry_cnt) continue;
             void* const self_ptr = ptr_tbl[c_idx];
             if (!self_ptr) continue;
 
             const uint8_t* const sub = *reinterpret_cast<const uint8_t* const*>(ctry + 0x11F8);
+            if (!sub) continue;
             const int32_t rcnt = *reinterpret_cast<const int32_t*>(sub + 0x794);
             if (rcnt <= 0) continue;
 
             uint8_t* const* const routes = *reinterpret_cast<uint8_t* const* const*>(sub + 0x788);
             const uint8_t* const dip     = *reinterpret_cast<const uint8_t* const*>(ctry + 0xF88);
+            if (!routes || !dip) continue;
             const uint8_t* const* const rels = *reinterpret_cast<const uint8_t* const* const*>(dip + 8);
             const int32_t rel_cnt        = *reinterpret_cast<const int32_t*>(dip + 0x14);
 
             const TradeCanonInfo canon = QueryTradeCountryCanon(
-                c_idx, c_raw, dip, rels, rel_cnt, tag_to_idx, cur_epoch);
+                c_idx, c_raw, dip, rels, rel_cnt, tag_to_idx, tag_cnt, cur_epoch, bm_active);
             const bool bm_row_ready = bm_active && (static_cast<uint32_t>(c_idx) < bm_n);
             if (bm_active) {
                 IncStat(LocalStats().trade_bm_hits);
@@ -2604,7 +2947,8 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     ? static_cast<uint32_t>(rel_cnt)
                     : kTradeBmMaxCountries;
                 const uint32_t rel_words = (rel_cap_n + 63u) >> 6u;
-                if (rel_words > 0u) {
+                const bool use_rel_cache = (rcnt > 2) && (rel_words > 0u);
+                if (use_rel_cache) {
                     std::memset(rel_seen, 0, static_cast<size_t>(rel_words) * sizeof(uint64_t));
                     std::memset(rel_ok,   0, static_cast<size_t>(rel_words) * sizeof(uint64_t));
                 }
@@ -2619,8 +2963,8 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     uint8_t* const route = routes[k];
                     if (!route) continue;
                     const uint32_t o_raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
-                    const int32_t  o_idx = (o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o_raw]);
-                    if (static_cast<uint32_t>(o_idx) >= static_cast<uint32_t>(rel_cnt)) {
+                    const int32_t  o_idx = SafeTradeTagToIdx(o_raw, tag_to_idx, tag_cnt);
+                    if (o_idx < 0 || static_cast<uint32_t>(o_idx) >= static_cast<uint32_t>(rel_cnt)) {
                         continue;
                     }
 
@@ -2631,8 +2975,8 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
 
                     if (!o_canon) {
                         if (!EvalCanTradeRelation(
-                                rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, all_countries,
-                                bm_pos, bm_n, bm_words)) {
+                                rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, tag_cnt,
+                                all_countries, ctry_cnt, bm_pos, bm_n, bm_words)) {
                             continue;
                         }
                     } else {
@@ -2641,6 +2985,7 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                             const uint64_t bit = 1ULL << (static_cast<uint32_t>(o_idx) & 63u);
                             if ((row_ti[w] & bit) == 0ULL) continue;
                         } else {
+                            if (!all_countries || o_idx >= ctry_cnt) continue;
                             const uint8_t* const other_ctry = all_countries[o_idx];
                             if (!other_ctry) continue;
                             const int32_t o_ti_cnt = *reinterpret_cast<const int32_t*>(other_ctry + 0xFC);
@@ -2650,7 +2995,7 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                         }
 
                         bool rel_pass = false;
-                        if (static_cast<uint32_t>(o_idx) < rel_cap_n) {
+                        if (use_rel_cache && static_cast<uint32_t>(o_idx) < rel_cap_n) {
                             const uint32_t rw   = static_cast<uint32_t>(o_idx) >> 6u;
                             const uint64_t rbit = 1ULL << (static_cast<uint32_t>(o_idx) & 63u);
                             if ((rel_seen[rw] & rbit) != 0ULL) {
@@ -2690,6 +3035,10 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
 
                     ++total_matched;
                     if (route[0x78] == 0u) continue;
+                    if (o_idx >= ctry_cnt) {
+                        route[0x78] = 0u;
+                        continue;
+                    }
 
                     void* const other_ptr = ptr_tbl[o_idx];
                     if (!other_ptr) {
@@ -2715,17 +3064,21 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     uint8_t* const route = routes[k];
                     if (!route) continue;
                     const uint32_t o_raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
-                    const int32_t  o_idx = (o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o_raw]);
+                    const int32_t  o_idx = SafeTradeTagToIdx(o_raw, tag_to_idx, tag_cnt);
 
-                    if (!rels || static_cast<uint32_t>(o_idx) >= static_cast<uint32_t>(rel_cnt) ||
+                    if (!rels || o_idx < 0 || static_cast<uint32_t>(o_idx) >= static_cast<uint32_t>(rel_cnt) ||
                         !EvalCanTradeRelation(
-                            rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, all_countries,
-                            bm_pos, bm_n, bm_words)) {
+                            rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, tag_cnt,
+                            all_countries, ctry_cnt, bm_pos, bm_n, bm_words)) {
                         continue;
                     }
 
                     ++total_matched;
                     if (route[0x78] == 0u) continue;
+                    if (o_idx >= ctry_cnt) {
+                        route[0x78] = 0u;
+                        continue;
+                    }
 
                     void* const other_ptr = ptr_tbl[o_idx];
                     if (!other_ptr) {
@@ -2983,13 +3336,18 @@ bool BeginTradeTiBitmatrix() noexcept {
     g_trade_ti_bm.ti_any_ptr    = ti_any;
     g_trade_ti_bm.num_countries = n;
     g_trade_ti_bm.row_words     = words;
+    g_trade_canon_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_trade_ti_bm.state.store(2u, std::memory_order_release);
     return true;
 }
 
 void EndTradeTiBitmatrix(bool owned) noexcept {
     if (!owned) return;
-    g_trade_ti_bm.state.store(0u, std::memory_order_release);
+    g_trade_ti_bm.state.fetch_and(~3u, std::memory_order_acq_rel);
+    while ((g_trade_ti_bm.state.load(std::memory_order_acquire) >> 2u) != 0u) {
+        _mm_pause();
+    }
+    g_trade_canon_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void InstallJzmcAccelHooks(uintptr_t base,
@@ -3109,6 +3467,18 @@ void InstallJzmcAccelHooks(uintptr_t base,
 }
 
 void OnJzmcSessionReset() noexcept {
+    // C-BUG-2: Increment g_session_epoch BEFORE clearing g_dyn_maps so workers
+    // cannot register a new dyn_map under an epoch that still has stale dyn_neg_mask bits.
+    LockAtomicFlagTtas(g_dyn_map_lock);
+    g_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    for (uint32_t i = 0u; i < kMaxDynMaps; ++i) {
+        g_dyn_maps[i].ptr.store(0u, std::memory_order_relaxed);
+        g_dyn_maps[i].buckets.store(0u, std::memory_order_relaxed);
+        g_dyn_maps[i].size.store(0u, std::memory_order_relaxed);
+    }
+    g_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_dyn_map_lock.clear(std::memory_order_release);
+
     for (uint32_t s = 0u; s < kShadowLockStripes; ++s) {
         LockShadowStripe(s);
     }
@@ -3122,6 +3492,7 @@ void OnJzmcSessionReset() noexcept {
         std::atomic_ref<uint32_t>(slot.valid).store(0u, std::memory_order_relaxed);
         std::atomic_ref<const ModEntry*>(slot.snap_data).store(nullptr, std::memory_order_relaxed);
         std::atomic_ref<int32_t>(slot.snap_size).store(0, std::memory_order_relaxed);
+        std::atomic_ref<uint32_t>(slot.active_words).store(0u, std::memory_order_relaxed);
         slot.seq.store(sq + 2u, std::memory_order_release);
     }
     g_shadow_active_hint.store(0u, std::memory_order_release);
@@ -3130,25 +3501,18 @@ void OnJzmcSessionReset() noexcept {
     }
 
     LockAtomicFlagTtas(g_mod_flags_reset_lock);
+    const uint32_t mf_sq = g_mod_flags_seq.load(std::memory_order_relaxed);
+    g_mod_flags_seq.store(mf_sq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
     for (uint32_t i = 0u; i < kMaxCachedModIds; ++i) {
         std::atomic_ref<uint8_t>(g_mod_flags[i]).store(0u, std::memory_order_relaxed);
     }
-    g_cached_db_ptr.store(nullptr, std::memory_order_release);
-    g_cached_dlc_mask.store(0xFFFFFFFFu, std::memory_order_release);
+    g_cached_db_ptr.store(nullptr, std::memory_order_relaxed);
+    g_cached_dlc_mask.store(0xFFFFFFFFu, std::memory_order_relaxed);
+    g_mod_flags_seq.store(mf_sq + 2u, std::memory_order_release);
     g_mod_flags_reset_lock.clear(std::memory_order_release);
 
-    LockAtomicFlagTtas(g_dyn_map_lock);
-    for (uint32_t i = 0u; i < kMaxDynMaps; ++i) {
-        g_dyn_maps[i].ptr.store(0u, std::memory_order_relaxed);
-        g_dyn_maps[i].buckets.store(0u, std::memory_order_relaxed);
-        g_dyn_maps[i].size.store(0u, std::memory_order_relaxed);
-    }
-    g_dyn_map_lock.clear(std::memory_order_release);
-
-    for (uint32_t i = 0u; i < kTradeCanonSlots; ++i) {
-        g_trade_canon[i].epoch_and_cnt.store(0ULL, std::memory_order_relaxed);
-    }
-    g_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_trade_canon_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void GetJzmcAccelStats(JzmcAccelStats& out) noexcept {
@@ -3216,6 +3580,11 @@ bool RunJzmcAccelUnitTests() noexcept {
         int64_t v = -1LL;
         if (!TryJzmcModifierGetValue(&mv_large, 10u, &v) || v != -50000LL) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 20u, &v) || v != 100000LL) return false;
+        if (!TryJzmcModifierGetValue(&mv_large, 30u, &v) || v != 0LL) return false;
+        // C-BUG-5: Changing cur_dlc without OnJzmcSessionReset() must invalidate cached mod_id 30u.
+        s_fake_dlc = 0x07u;
+        if (!TryJzmcModifierGetValue(&mv_large, 30u, &v) || v != 77777LL) return false;
+        s_fake_dlc = 0x05u;
         if (!TryJzmcModifierGetValue(&mv_large, 30u, &v) || v != 0LL) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 200u, &v) || v != 5000000000LL) return false;
         if (!TryJzmcModifierGetValue(&mv_large, 400u, &v) || v != 0LL) return false;
@@ -3355,7 +3724,9 @@ bool RunJzmcAccelUnitTests() noexcept {
         SvPrehashSlot* const s1 = LookupOrPublishSvPrehash(fake_sv, sso_buf, 9ULL, h1, ep1, neg1);
         if (!s1 || h1 != algo::Fnv1a32("alpha_var", 9u) || neg1 != 0u) return false;
 
-        s1->dyn_neg_mask.store(0x5u, std::memory_order_relaxed);
+        if (!SetSvPrehashDynNegBits(s1, ep1, 0x5u)) return false;
+        // C-BUG-2: Stale ep_tag CAS must be rejected without poisoning dyn_neg_mask.
+        if (SetSvPrehashDynNegBits(s1, ep1 + 1u, 0x8u)) return false;
         uint32_t h1_again = 0u, ep1_again = 0u, neg1_again = 0u;
         SvPrehashSlot* const s1_again = LookupOrPublishSvPrehash(fake_sv, sso_buf, 9ULL, h1_again, ep1_again, neg1_again);
         if (s1_again != s1 || h1_again != h1 || ep1_again != ep1 || neg1_again != 0x5u) return false;
@@ -3403,6 +3774,12 @@ bool RunJzmcAccelUnitTests() noexcept {
             RobinHoodVarMap vmap{ 0u, vm_b, 1u, kVmMask, 1u };
             if (ProbeVarMapWithHash(&vmap, vk, 10ULL, vh) != vb) return false;
             *reinterpret_cast<uint32_t*>(vb + 0x00) = vh ^ 1u;
+            if (ProbeVarMapWithHash(&vmap, vk, 10ULL, vh) != nullptr) return false;
+            // C-BUG-15: Negative mask and 0xFF end-sentinel must terminate safely.
+            RobinHoodVarMap neg_vmap{ 0u, vm_b, 1u, -1, 1u };
+            if (ProbeVarMapWithHash(&neg_vmap, vk, 10ULL, vh) != nullptr) return false;
+            vb[4] = 0xFFu;
+            *reinterpret_cast<uint32_t*>(vb + 0x00) = vh;
             if (ProbeVarMapWithHash(&vmap, vk, 10ULL, vh) != nullptr) return false;
         }
         {
@@ -3496,6 +3873,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         const uint8_t* all_ctrys[4]{ ctry0, ctry1, ctry2, ctry3 };
         alignas(16) uint8_t fake_gs[0x400]{};
         *reinterpret_cast<const uint32_t**>(fake_gs + 0x340) = tag_to_idx;
+        *reinterpret_cast<int32_t*>(fake_gs + 0x34C) = 8;
         *reinterpret_cast<const uint8_t* const**>(fake_gs + 0x310) = all_ctrys;
         *reinterpret_cast<int32_t*>(fake_gs + 0x31C) = 4;
         const uint8_t* gs_ptr = fake_gs;
@@ -3634,6 +4012,7 @@ bool RunJzmcAccelUnitTests() noexcept {
 
                 alignas(16) uint8_t big_gs[0x400]{};
                 *reinterpret_cast<const uint32_t**>(big_gs + 0x340) = big_t2i.data();
+                *reinterpret_cast<int32_t*>(big_gs + 0x34C) = kBigN;
                 *reinterpret_cast<const uint8_t* const**>(big_gs + 0x310) = big_all.data();
                 *reinterpret_cast<int32_t*>(big_gs + 0x31C) = kBigN;
                 const uint8_t* saved_local_gs = gs_ptr;
@@ -3708,13 +4087,14 @@ bool RunJzmcAccelUnitTests() noexcept {
 
         const uint8_t* all_ctrys[4]{ nullptr, fake_ctry, nullptr, nullptr };
         const uint8_t* all_states[4]{ nullptr, fake_st, nullptr, nullptr };
-        uint32_t t2i[4]{ 0u, 1u, 0u, 0u };
+        int32_t t2i[4]{ 0, 1, -1, 99 };
         auto* fake_gs = new uint8_t[0xA00]{};
         *reinterpret_cast<const uint8_t* const**>(fake_gs + 0x2C8) = all_states;
         *reinterpret_cast<int32_t*>(fake_gs + 0x2D4)               = 4;
         *reinterpret_cast<const uint8_t* const**>(fake_gs + 0x310) = all_ctrys;
         *reinterpret_cast<int32_t*>(fake_gs + 0x31C)               = 4;
-        *reinterpret_cast<const uint32_t**>(fake_gs + 0x340)       = t2i;
+        *reinterpret_cast<const int32_t**>(fake_gs + 0x340)        = t2i;
+        *reinterpret_cast<int32_t*>(fake_gs + 0x34C)               = 4;
         *reinterpret_cast<uint8_t**>(fake_gs + 0x980)              = s_vm_global;
         const uint8_t* gs_ptr = fake_gs;
 
@@ -3749,6 +4129,24 @@ bool RunJzmcAccelUnitTests() noexcept {
         *reinterpret_cast<int32_t*>(sv_ctry_exp + 0x18) = 1;
         uint8_t* r_exp_fb = InlineResolveVarMapFast(sv_ctry_exp, scope_root);
 
+        // C-BUG-1: Invalid / negative-mapped / OOB country tags must fall back safely.
+        alignas(16) uint8_t scope_bad_neg[0xC0]{};
+        *reinterpret_cast<int32_t*>(scope_bad_neg + 0x08) = 2; // t2i[2] == -1
+        uint8_t* r_bad_neg = InlineResolveVarMapFast(sv_sc_st, scope_bad_neg);
+        alignas(16) uint8_t scope_bad_oob[0xC0]{};
+        *reinterpret_cast<int32_t*>(scope_bad_oob + 0x08) = 3; // t2i[3] == 99 >= ctry_cnt
+        uint8_t* r_bad_oob = InlineResolveVarMapFast(sv_sc_st, scope_bad_oob);
+        alignas(16) uint8_t scope_bad_tag[0xC0]{};
+        *reinterpret_cast<int32_t*>(scope_bad_tag + 0x08) = 10; // ctag >= tag_cnt
+        uint8_t* r_bad_tag = InlineResolveVarMapFast(sv_sc_st, scope_bad_tag);
+
+        // C-BUG-11: Unrecognized scope-chain token must fall back to vanilla.
+        uint32_t bad_tok[1]{ 0xDEADu };
+        alignas(16) uint8_t sv_bad_chain[0xB0]{};
+        *reinterpret_cast<uint32_t**>(sv_bad_chain + 0x58) = bad_tok;
+        *reinterpret_cast<int32_t*>(sv_bad_chain + 0x64)   = 1;
+        uint8_t* r_bad_chain = InlineResolveVarMapFast(sv_bad_chain, scope_root);
+
         delete[] fake_ctry;
         delete[] fake_st;
         delete[] fake_gs;
@@ -3763,7 +4161,10 @@ bool RunJzmcAccelUnitTests() noexcept {
         g_rvm_tok_28          = saved_t28;
 
         if (r_glob != s_vm_global || r_st != s_vm_state || r_chain != s_vm_ctry ||
-            r_sc_st != s_vm_state || r_exp_fb != s_vm_fallback || s_rvm_fallback_calls != 1) {
+            r_sc_st != s_vm_state || r_exp_fb != s_vm_fallback ||
+            r_bad_neg != s_vm_fallback || r_bad_oob != s_vm_fallback ||
+            r_bad_tag != s_vm_fallback || r_bad_chain != s_vm_fallback ||
+            s_rvm_fallback_calls != 5) {
             return false;
         }
     }
@@ -4030,6 +4431,8 @@ bool RunJzmcAccelUnitTests() noexcept {
             *reinterpret_cast<uint32_t*>(fake_db.data() + 12u * 0x78u + 0x60u) = 2u;
             *reinterpret_cast<uint32_t*>(fake_db.data() + 13u * 0x78u + 0x60u) = 4u;
             *reinterpret_cast<uint32_t*>(fake_db.data() + 14u * 0x78u + 0x60u) = 6u;
+            // In-place mock DB mutation requires cache reset.
+            OnJzmcSessionReset();
 
             ModEntry cs_src_entries[5] = {
                 { 10u, 0u,  200000LL },
@@ -4075,6 +4478,9 @@ bool RunJzmcAccelUnitTests() noexcept {
 
             DetourModifierCopyScaled(cs_dst, cs_src, 0, 0u, 120000LL, 50000LL);
             cdm->size = 0;
+            // C-BUG-12: dst_mod + 0x24 still has 1 breakdown child -> must fall back, not leak.
+            DetourModifierCopyScaled(cs_dst, cs_src, 0, 0u, 120000LL, 50000LL);
+            *reinterpret_cast<int32_t*>(cs_dst + 0x24) = 0;
             DetourModifierCopyScaled(cs_dst, cs_src, 0, 0u, 100000LL, 100000LL);
             ModEntry unsort_src[2] = { { 20u, 0u, 100LL }, { 10u, 0u, 200LL } };
             csm->data = unsort_src;
@@ -4082,7 +4488,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             DetourModifierCopyScaled(cs_dst, cs_src, 0, 0u, 100000LL, 50000LL);
 
             free_mod(cs_dst);
-            if (!cs_ok || s_cs_orig_calls != 3) {
+            if (!cs_ok || s_cs_orig_calls != 4) {
                 g_fn_mod_create_breakdown = saved_bd_fn; g_fn_std_str_assign = saved_str_fn;
                 g_fn_mod_push_child = saved_push_fn; g_fn_mod_children_resize = saved_rsz_fn;
                 g_orig_mod_copy_scaled = saved_cs_orig; g_e6_mod_breakdown_ready = saved_bd_rdy;
@@ -4106,6 +4512,43 @@ bool RunJzmcAccelUnitTests() noexcept {
             free_mod(dst_buf);
             free_mod(alias_wrap + 0x10);
             return false;
+        }
+
+        // C-BUG-4: OOM growth with g_orig_mod_add_single == nullptr must leave dst intact and call g_orig_mod_add_mod.
+        {
+            static auto fail_alloc = +[](void*, size_t, size_t) noexcept -> void* { return nullptr; };
+            static void* const kFailAllocVt[3] = {
+                nullptr,
+                reinterpret_cast<void*>(fail_alloc),
+                reinterpret_cast<void*>(fake_free)
+            };
+            FakeAlloc oom_alloc{ kFailAllocVt };
+            alignas(16) uint8_t oom_dst[0xB8]{};
+            make_mod(oom_dst, 0x03u, 0);
+            auto* om = reinterpret_cast<CModifierMutable*>(oom_dst);
+            ModEntry init_e[2] = { { 3u, 0u, 100LL }, { 6u, 0u, 200LL } };
+            om->data      = init_e;
+            om->cap       = 2;
+            om->size      = 2;
+            om->allocator = &oom_alloc;
+
+            ModEntry oom_src[3] = { { 3u, 0u, 50LL }, { 9u, 0u, 1000000000000000LL }, { 12u, 0u, 70LL } };
+            alignas(16) uint8_t oom_wrap[0x90]{};
+            *reinterpret_cast<const ModEntry**>(oom_wrap + 0x10) = oom_src;
+            *reinterpret_cast<int32_t*>(oom_wrap + 0x1C) = 3;
+
+            g_orig_mod_add_single = nullptr;
+            const int before_oom_fb = s_orig_add_calls;
+            DetourModifierAddModifier(oom_dst, oom_wrap, 100000LL, 0x03, nullptr);
+            if (s_orig_add_calls != before_oom_fb + 1 ||
+                om->size != 2 || om->data[0].val != 100LL || om->data[1].val != 200LL) {
+                free_mod(dst_buf);
+                free_mod(alias_wrap + 0x10);
+                g_orig_mod_add_mod         = prev_orig_add;
+                g_orig_mod_add_single      = prev_orig_sgl;
+                g_e5_mod_add_batch_enabled = prev_e5_en;
+                return false;
+            }
         }
 
         free_mod(dst_buf);
@@ -4201,7 +4644,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         }
 
         {
-            uint32_t t2i[4]{ 0u, 1u, 2u, 3u };
+            int32_t t2i[4]{ 0, 1, 2, 3 };
             alignas(16) uint8_t c1[0x20]{};
             *reinterpret_cast<uint32_t*>(c1 + 8) = 1u;
             alignas(16) uint8_t dip[0x2E0]{};
@@ -4211,15 +4654,16 @@ bool RunJzmcAccelUnitTests() noexcept {
             *reinterpret_cast<uint32_t*>(r3 + 0x50) = 3u; *reinterpret_cast<uint8_t**>(r3 + 0x1F0) = dip;
             const uint8_t* rels[4]{ nullptr, nullptr, r2, r3 };
             OnJzmcSessionReset();
+            const uint32_t tep = g_trade_canon_epoch.load(std::memory_order_acquire);
             const TradeCanonInfo ci = QueryTradeCountryCanon(
-                1, 1u, dip, rels, 4, t2i, g_session_epoch.load(std::memory_order_acquire));
+                1, 1u, dip, rels, 4, t2i, 4, tep, false);
             if (!ci.dip_ok || !ci.full_canon || ci.canon_lo != 0 || ci.canon_hi != 4 || ci.skip_self) {
                 return false;
             }
+            // C-BUG-9: Because rels had nullptr entries, mutating r3 without resetting epoch must still be observed.
             *reinterpret_cast<uint32_t*>(r3 + 0x50) = 2u;
-            OnJzmcSessionReset();
             const TradeCanonInfo ci_bad = QueryTradeCountryCanon(
-                1, 1u, dip, rels, 4, t2i, g_session_epoch.load(std::memory_order_acquire));
+                1, 1u, dip, rels, 4, t2i, 4, tep, false);
             if (!ci_bad.dip_ok || ci_bad.full_canon || ci_bad.canon_hi != 3) {
                 return false;
             }

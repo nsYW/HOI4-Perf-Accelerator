@@ -97,6 +97,8 @@ public:
 
     void NoteSettledLocalHub(int32_t hub_idx, bool pushed_arr148, int32_t prov_u) noexcept;
 
+    void NoteSettledNonLocalHub(int32_t hub_idx) noexcept;
+
     void NoteRailLookup(uint16_t u, bool found_outer) noexcept;
 
     void NoteAllowBlocked(int32_t req_prov) noexcept;

@@ -41,4 +41,6 @@ double NowMs() noexcept;
 
 FrameGovStats GetFrameGovStats();
 
+bool RunFrameGovernorUnitTests();
+
 }

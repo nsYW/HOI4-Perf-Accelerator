@@ -77,7 +77,6 @@ bool ReadIniBoolCompat(const char* sec, const char* new_key, const char* old_key
 
 void InitPlugin(HMODULE hMod) {
     if (g_initialized) return;
-    g_initialized = true;
 
     GetDllDirectory(hMod, g_dll_dir, sizeof(g_dll_dir));
     wchar_t wdir[MAX_PATH]{};
@@ -100,6 +99,8 @@ void InitPlugin(HMODULE hMod) {
     if (_stricmp(exe_name, "hoi4.exe") != 0) {
         return;
     }
+
+    g_initialized = true;
 
     eng::log::InitAsyncLogger();
     char log_path[MAX_PATH]{};
@@ -302,7 +303,7 @@ void InitPlugin(HMODULE hMod) {
     hoi4_frame::FrameGovConfig fg_cfg{};
     fg_cfg.fg_speed5_decouple    = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
     fg_cfg.fg_speed5_render_ms   = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
-    fg_cfg.fg_idle_grace_ms      = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "fg_idle_grace_ms", 200, ini));
+    fg_cfg.fg_idle_grace_ms      = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "fg_idle_grace_ms", 0, ini));
     fg_cfg.bg_render_interval_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
     fg_cfg.startup_skip_vsync    = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;
     const bool fg_ok = sub_disabled("frame_gov", "frame_governor")
@@ -470,10 +471,10 @@ void ShutdownPlugin(bool process_terminating) {
         eng::log::NotifyProcessTerminating();
     }
     hoi4_save::ShutdownSaveAccel(process_terminating);
-    hoi4_mp::ShutdownMpAccel();
-    hoi4_bench::WriteSummaryReport(g_dll_dir, g_pe_summary);
-    eng::log::FlushAll();
+    hoi4_mp::ShutdownMpAccel(process_terminating);
     hoi4_startup::ShutdownStartupAccel(process_terminating);
+    hoi4_bench::WriteSummaryReport(g_dll_dir, g_pe_summary, process_terminating);
+    eng::log::FlushAll();
     if (!process_terminating) {
         eng::patch::UninstallAllHooks();
         ckit::vfs::DetachStartupFileAttrCacheIat();

@@ -22,13 +22,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u;
-constexpr uint32_t kCacheVersion = 53u;
-constexpr uint32_t kRvaSlotCount = 563u;
-constexpr uint32_t kOffSlotCount = 28u;
+constexpr uint32_t kCacheVersion = 54u;
+constexpr uint32_t kRvaSlotCount = 556u;
+constexpr uint32_t kOffSlotCount = 35u;
 constexpr uint32_t kExtraBytes   = 336u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v53_wavee6_20261215";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v54_wavee6_20261218";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -2112,6 +2112,7 @@ void ResolveWave12And13Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
         return callers;
     };
 
+    if (!tl_aob_collect) {
     out.rva_zlib_inflate = ResolveUniqueStringFn(pe, "incorrect header check", 23, false);
     if (out.rva_zlib_inflate) {
         std::vector<sig_engine::FnRef> refs;
@@ -2200,13 +2201,15 @@ void ResolveWave12And13Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
             }
         }
     }
+    }
 
     {
         static constexpr uint8_t kPatDefEnd[] = { 0x48, 0xBA, 0x01, 0x00, 0x00, 0x88, 0x00, 0x00, 0x02, 0x20 };
         static constexpr uint8_t kPatMd5K0[]  = { 0x81, 0xC2, 0x78, 0xA4, 0x6A, 0xD7 };
         out.rva_zlib_deflate_end = FindUniqueRawFn(pe, kPatDefEnd, sizeof(kPatDefEnd));
         out.rva_md5_transform    = FindUniqueRawFn(pe, kPatMd5K0, sizeof(kPatMd5K0));
-        if (!tl_aob_collect && pe.text.ptr) {
+        if (tl_aob_collect) return;
+        if (pe.text.ptr) {
             const uint8_t* t = pe.text.ptr;
             const uint32_t tv = pe.text.va;
             const uint32_t tsz = pe.text.SpanSize();
@@ -2649,6 +2652,7 @@ void ResolveWave16And17Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
         return (rva && pe.LookupFunction(rva, b, e) && b == rva) ? (e - b) : 0u;
     };
 
+    if (!tl_aob_collect) {
     out.rva_state_get_res_amt = ResolveUniqueStringFn(pe, "RESOURCES_ADDITIONAL_TOOLTIP", 29, false);
     if (out.rva_state_get_res_amt && out.rva_modifier_get_value) {
         const uint32_t sz = fn_size(out.rva_state_get_res_amt);
@@ -2767,6 +2771,7 @@ void ResolveWave16And17Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
                 }
             }
         }
+    }
     }
 
     if (pe.text.ptr && pe.text.SpanSize() > 64u) {
@@ -2923,6 +2928,7 @@ void ResolveWave18And19Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
         return 0u;
     };
 
+    if (!tl_aob_collect) {
     if (out.rva_is_allied_slow) {
         const uint32_t sz = fn_size(out.rva_is_allied_slow);
         std::vector<sig_engine::FnRef> refs;
@@ -3026,6 +3032,7 @@ void ResolveWave18And19Targets(const sig_engine::PeView& pe, ResolvedSigs& out) 
                 }
             }
         }
+    }
     }
 
     if (pe.text.ptr && pe.text.SpanSize() > 64u) {
@@ -4125,7 +4132,6 @@ void PackToVectors(const ResolvedSigs& s,
         s.rva_array_insert_8[1],
         s.rva_array_insert_8[2],
         s.rva_array_insert_8[3],
-        s.array_insert_8_count,
         s.rva_worker_try_pop,
         s.rva_supply_heap_sift,
         s.rva_strategic_air_upd,
@@ -4257,7 +4263,6 @@ void PackToVectors(const ResolvedSigs& s,
     for (size_t i = 0; i < kMaxFindHashStrSites; ++i) {
         rvas.push_back(s.rva_find_hash_str[i]);
     }
-    rvas.push_back(s.find_hash_str_count);
     rvas.push_back(s.rva_peace_apply_treaty);
     rvas.push_back(s.rva_peace_return_occ);
     rvas.push_back(s.rva_peace_on_actions);
@@ -4268,7 +4273,6 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_arr8_push_back);
     rvas.push_back(s.rva_sup_par_score_accum);
     rvas.push_back(s.rva_state_get_res_amt);
-    rvas.push_back(s.mod_local_res_factor_id);
     rvas.push_back(s.rva_state_res_export);
     rvas.push_back(s.rva_state_extra_res_fn);
     rvas.push_back(s.rva_fixed_sqrt_wrap);
@@ -4288,7 +4292,6 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_sup_erms_site[0]);
     rvas.push_back(s.rva_sup_erms_site[1]);
     rvas.push_back(s.rva_sup_erms_site[2]);
-    rvas.push_back(s.ally_rel_type_id);
     rvas.push_back(s.rva_weather_hourly_math);
     rvas.push_back(s.rva_weather_const_sub);
     rvas.push_back(s.rva_weather_const_mul);
@@ -4351,7 +4354,6 @@ void PackToVectors(const ResolvedSigs& s,
     for (size_t i = 0; i < ResolvedSigs::kMaxFindObjById8Sites; ++i) {
         rvas.push_back(s.rva_find_obj_by_id8[i]);
     }
-    rvas.push_back(s.find_obj_by_id8_count);
     rvas.push_back(s.rva_trigger_is_valid);
     rvas.push_back(s.rva_acquire_temp_varmap);
     rvas.push_back(s.rva_sorted_equip_ratio16);
@@ -4370,7 +4372,6 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_cat_id_to_mask);
     rvas.push_back(s.rva_subunit_cat_mask);
     rvas.push_back(s.rva_decision_available);
-    rvas.push_back(s.dec_can_take_mod_id);
     rvas.push_back(s.rva_supply_max_prov_val);
     rvas.push_back(s.rva_update_front_flags);
     rvas.push_back(s.rva_zlib_inflate_reset);
@@ -4581,7 +4582,6 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_army_calc_org_regain);
     rvas.push_back(s.rva_org_scope_patch_site);
     rvas.push_back(s.rva_org_scope_skip_dst);
-    rvas.push_back(s.org_dyn_mod_id);
     rvas.push_back(s.rva_frontline_dbg_fn);
     rvas.push_back(s.rva_frontline_dbg_start);
     rvas.push_back(s.rva_frontline_dbg_end);
@@ -4670,6 +4670,13 @@ void PackToVectors(const ResolvedSigs& s,
         s.rvm_tok_18,
         s.rvm_tok_28,
         s.sup_lambda_pm_mod_id,
+        s.array_insert_8_count,
+        s.find_hash_str_count,
+        s.mod_local_res_factor_id,
+        s.ally_rel_type_id,
+        s.find_obj_by_id8_count,
+        s.dec_can_take_mod_id,
+        s.org_dyn_mod_id,
     };
     std::memset(extra, 0, kExtraBytes);
     extra[0] = s.near_task_wait;
@@ -4978,545 +4985,540 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
                        const std::vector<uint32_t>& offs,
                        const uint8_t extra[kExtraBytes],
                        ResolvedSigs& s) {
-    s.iat_heap_alloc         = rvas[0];
-    s.iat_heap_free          = rvas[1];
-    s.iat_heap_realloc       = rvas[2];
-    s.iat_heap_size          = rvas[3];
-    s.iat_switch_to_thread   = rvas[4];
-    s.rva_crt_heap_ptr       = rvas[5];
-    s.rva_mod_def_db_ptr     = rvas[6];
-    s.rva_dlc_mask_fn_ptr    = rvas[7];
-    s.rva_task_wait          = rvas[8];
-    s.rva_task_add_worker    = rvas[9];
-    s.rva_worker_entry       = rvas[10];
-    s.rva_task_init_base     = rvas[11];
-    s.rva_task_init          = rvas[12];
-    s.rva_hourly_tick        = rvas[13];
-    s.rva_ingame_idler_vtbl  = rvas[14];
-    s.rva_ingame_idler_upd   = rvas[15];
-    s.rva_ingame_idler_rndr  = rvas[16];
-    s.rva_swapchain_present  = rvas[17];
-    s.rva_modifier_get_value = rvas[18];
-    s.rva_var_map_find       = rvas[19];
-    s.rva_array_insert_8[0]  = rvas[20];
-    s.rva_array_insert_8[1]  = rvas[21];
-    s.rva_array_insert_8[2]  = rvas[22];
-    s.rva_array_insert_8[3]  = rvas[23];
-    s.array_insert_8_count   = std::min<uint32_t>(rvas[24], static_cast<uint32_t>(kMaxArrayInsertSites));
-    s.rva_worker_try_pop     = rvas[25];
-    s.rva_supply_heap_sift   = rvas[26];
-    s.rva_strategic_air_upd  = rvas[27];
-    s.rva_gamestate_ptr      = rvas[28];
-    s.rva_supply_heap_sift2  = rvas[29];
-    s.rva_sparse_remove_all  = rvas[30];
-    s.rva_varmap_try_emplace = rvas[31];
-    s.rva_varmap_get_or_ins  = rvas[32];
-    s.rva_tag_get_index      = rvas[33];
-    s.rva_tag_get_country    = rvas[34];
-    s.rva_trade_influence    = rvas[35];
-    s.rva_tag_get_country2   = rvas[36];
-    s.rva_frustum_cull       = rvas[37];
-    s.rva_script_val_eval    = rvas[38];
-    s.rva_sparse_lookup      = rvas[39];
-    s.rva_is_at_war_with     = rvas[40];
-    s.rva_gauss_a_ptr        = rvas[41];
-    s.rva_gauss_b_ptr        = rvas[42];
-    s.rva_gauss_c_ptr        = rvas[43];
-    s.rva_score_day_ptr      = rvas[44];
-    s.rva_score_mul_ptr      = rvas[45];
-    s.rva_rel_can_trade      = rvas[46];
-    s.rva_gauss_series       = rvas[47];
-    s.rva_score_eval         = rvas[48];
-    s.rva_rh24_try_emplace   = rvas[49];
-    s.rva_arr4_push_back     = rvas[50];
-    s.rva_supply_motor_ptr   = rvas[51];
-    s.rva_hoi4_op_delete     = rvas[52];
-    s.rva_sound_set_flag     = rvas[53];
-    s.rva_sound_get_inner    = rvas[54];
-    s.rva_sound_destroy      = rvas[55];
-    s.rva_sv_formula_eval    = rvas[56];
-    s.rva_tree48_clear       = rvas[57];
-    s.rva_supply_motor_fac   = rvas[58];
-    s.rva_sound_fade_upd     = rvas[59];
-    s.rva_unit_supply_scan   = rvas[60];
-    s.rva_varmap_clear       = rvas[61];
-    s.rva_fixed_sqrt         = rvas[62];
-    s.rva_supply_memo_lookup = rvas[63];
-    s.rva_arr4_resize        = rvas[64];
-    s.rva_missing_ref_lookup = rvas[65];
-    s.rva_resource_calc      = rvas[66];
-    s.rva_heap8_sift_down    = rvas[67];
-    s.rva_state_ctrl_match   = rvas[68];
-    s.rva_tag_is_same        = rvas[69];
-    s.rva_supply_dijkstra1   = rvas[70];
-    s.rva_supply_dijkstra2   = rvas[71];
-    s.rva_dijk_sea_dist_ptr  = rvas[72];
-    s.rva_dijk_hub_cost_a    = rvas[73];
-    s.rva_dijk_hub_cost_b    = rvas[74];
-    s.rva_dijk_naval_mul     = rvas[75];
-    s.rva_dijk_naval_add     = rvas[76];
-    s.rva_dijk_naval_min     = rvas[77];
-    s.rva_dijk_calc_hub_cost = rvas[78];
-    s.rva_rh12_try_emplace   = rvas[79];
-    s.rva_naval_astar        = rvas[80];
-    s.rva_naval_can_traverse = rvas[81];
-    s.rva_naval_reconstruct  = rvas[82];
-    s.rva_naval_canal_ok     = rvas[83];
-    s.rva_naval_has_port     = rvas[84];
-    s.rva_state_res_output   = rvas[85];
-    s.rva_game_static_ptr    = rvas[86];
-    s.rva_has_active_res     = rvas[87];
-    s.rva_find_state_path    = rvas[88];
-    s.rva_find_war_overlord  = rvas[89];
-    s.rva_find_ally_overlord = rvas[90];
-    s.rva_supply_motor_req   = rvas[91];
-    s.rva_bsearch40          = rvas[92];
-    s.rva_airbase_update     = rvas[93];
-    s.rva_state_trade_sync   = rvas[94];
-    s.rva_sort_item16        = rvas[95];
-    s.rva_fill_u16           = rvas[96];
-    s.rva_ringbuf_accum64    = rvas[97];
-    s.rva_gauss_mul_leaf     = rvas[98];
-    s.rva_state_path_recon   = rvas[99];
-    s.rva_is_allied_slow     = rvas[100];
-    s.rva_air_wing_check1    = rvas[101];
-    s.rva_air_wing_check2    = rvas[102];
-    s.rva_air_wing_check3    = rvas[103];
-    s.rva_air_wing_stat      = rvas[104];
-    s.rva_air_table_ptr      = rvas[105];
-    s.rva_air_mult_ptr       = rvas[106];
-    s.rva_hoi4_op_new        = rvas[107];
-    s.rva_trade_item_ctor    = rvas[108];
-    s.rva_trade_entry_dtor   = rvas[109];
-    s.rva_trade_arr_erase    = rvas[110];
-    s.rva_airbase_count_sum  = rvas[111];
-    s.rva_state_get_mod_val  = rvas[112];
-    s.rva_state_get_res_base = rvas[113];
-    s.rva_reset_supply_work  = rvas[114];
-    s.rva_reset_sparse_data  = rvas[115];
-    s.rva_sparse_clear_arr   = rvas[116];
-    s.rva_supply_clear_b8    = rvas[117];
-    s.rva_supply_clear_2a8   = rvas[118];
-    s.rva_zlib_deflate_init2 = rvas[119];
-    s.rva_zlib_deflate       = rvas[120];
-    s.rva_zlib_deflate_end   = rvas[121];
-    s.rva_zlib_deflate_reset = rvas[122];
-    s.rva_zlib_inflate_init2 = rvas[123];
-    s.rva_zlib_inflate_init  = rvas[124];
-    s.rva_zlib_inflate       = rvas[125];
-    s.rva_zlib_inflate_end   = rvas[126];
-    s.rva_zlib_crc32_little  = rvas[127];
-    s.rva_zlib_adler32       = rvas[128];
-    s.rva_md5_transform      = rvas[129];
-    s.rva_murmurhash3_stream = rvas[130];
-    s.rva_mp_send_chunk      = rvas[131];
-    s.rva_mp_recv_chunk      = rvas[132];
-    s.rva_sv_guard_ctor      = rvas[133];
-    s.rva_sv_guard_dtor      = rvas[134];
-    s.rva_and_trig_eval      = rvas[135];
-    s.rva_nor_trig_eval      = rvas[136];
-    s.rva_or_trig_eval       = rvas[137];
-    s.rva_sort_render16      = rvas[138];
-    s.rva_get_token_str      = rvas[139];
-    s.rva_grow_str_table     = rvas[140];
-    s.rva_tok_init_flag      = rvas[141];
-    s.rva_tok_max_idx        = rvas[142];
-    s.rva_tok_empty_str      = rvas[143];
-    s.rva_tok_rwlock         = rvas[144];
-    s.rva_tok_str_table      = rvas[145];
-    s.rva_flip_dir           = rvas[146];
-    s.rva_sup_par_reset      = rvas[147];
-    s.rva_sup_par_merge      = rvas[148];
-    s.rva_sup_arr_ins1       = rvas[149];
-    s.rva_sup_arr_ins2       = rvas[150];
-    s.rva_has_block_order    = rvas[151];
+    size_t ri = 0u;
+
+    s.iat_heap_alloc         = rvas[ri++];
+    s.iat_heap_free          = rvas[ri++];
+    s.iat_heap_realloc       = rvas[ri++];
+    s.iat_heap_size          = rvas[ri++];
+    s.iat_switch_to_thread   = rvas[ri++];
+    s.rva_crt_heap_ptr       = rvas[ri++];
+    s.rva_mod_def_db_ptr     = rvas[ri++];
+    s.rva_dlc_mask_fn_ptr    = rvas[ri++];
+    s.rva_task_wait          = rvas[ri++];
+    s.rva_task_add_worker    = rvas[ri++];
+    s.rva_worker_entry       = rvas[ri++];
+    s.rva_task_init_base     = rvas[ri++];
+    s.rva_task_init          = rvas[ri++];
+    s.rva_hourly_tick        = rvas[ri++];
+    s.rva_ingame_idler_vtbl  = rvas[ri++];
+    s.rva_ingame_idler_upd   = rvas[ri++];
+    s.rva_ingame_idler_rndr  = rvas[ri++];
+    s.rva_swapchain_present  = rvas[ri++];
+    s.rva_modifier_get_value = rvas[ri++];
+    s.rva_var_map_find       = rvas[ri++];
+    s.rva_array_insert_8[0]  = rvas[ri++];
+    s.rva_array_insert_8[1]  = rvas[ri++];
+    s.rva_array_insert_8[2]  = rvas[ri++];
+    s.rva_array_insert_8[3]  = rvas[ri++];
+    s.rva_worker_try_pop     = rvas[ri++];
+    s.rva_supply_heap_sift   = rvas[ri++];
+    s.rva_strategic_air_upd  = rvas[ri++];
+    s.rva_gamestate_ptr      = rvas[ri++];
+    s.rva_supply_heap_sift2  = rvas[ri++];
+    s.rva_sparse_remove_all  = rvas[ri++];
+    s.rva_varmap_try_emplace = rvas[ri++];
+    s.rva_varmap_get_or_ins  = rvas[ri++];
+    s.rva_tag_get_index      = rvas[ri++];
+    s.rva_tag_get_country    = rvas[ri++];
+    s.rva_trade_influence    = rvas[ri++];
+    s.rva_tag_get_country2   = rvas[ri++];
+    s.rva_frustum_cull       = rvas[ri++];
+    s.rva_script_val_eval    = rvas[ri++];
+    s.rva_sparse_lookup      = rvas[ri++];
+    s.rva_is_at_war_with     = rvas[ri++];
+    s.rva_gauss_a_ptr        = rvas[ri++];
+    s.rva_gauss_b_ptr        = rvas[ri++];
+    s.rva_gauss_c_ptr        = rvas[ri++];
+    s.rva_score_day_ptr      = rvas[ri++];
+    s.rva_score_mul_ptr      = rvas[ri++];
+    s.rva_rel_can_trade      = rvas[ri++];
+    s.rva_gauss_series       = rvas[ri++];
+    s.rva_score_eval         = rvas[ri++];
+    s.rva_rh24_try_emplace   = rvas[ri++];
+    s.rva_arr4_push_back     = rvas[ri++];
+    s.rva_supply_motor_ptr   = rvas[ri++];
+    s.rva_hoi4_op_delete     = rvas[ri++];
+    s.rva_sound_set_flag     = rvas[ri++];
+    s.rva_sound_get_inner    = rvas[ri++];
+    s.rva_sound_destroy      = rvas[ri++];
+    s.rva_sv_formula_eval    = rvas[ri++];
+    s.rva_tree48_clear       = rvas[ri++];
+    s.rva_supply_motor_fac   = rvas[ri++];
+    s.rva_sound_fade_upd     = rvas[ri++];
+    s.rva_unit_supply_scan   = rvas[ri++];
+    s.rva_varmap_clear       = rvas[ri++];
+    s.rva_fixed_sqrt         = rvas[ri++];
+    s.rva_supply_memo_lookup = rvas[ri++];
+    s.rva_arr4_resize        = rvas[ri++];
+    s.rva_missing_ref_lookup = rvas[ri++];
+    s.rva_resource_calc      = rvas[ri++];
+    s.rva_heap8_sift_down    = rvas[ri++];
+    s.rva_state_ctrl_match   = rvas[ri++];
+    s.rva_tag_is_same        = rvas[ri++];
+    s.rva_supply_dijkstra1   = rvas[ri++];
+    s.rva_supply_dijkstra2   = rvas[ri++];
+    s.rva_dijk_sea_dist_ptr  = rvas[ri++];
+    s.rva_dijk_hub_cost_a    = rvas[ri++];
+    s.rva_dijk_hub_cost_b    = rvas[ri++];
+    s.rva_dijk_naval_mul     = rvas[ri++];
+    s.rva_dijk_naval_add     = rvas[ri++];
+    s.rva_dijk_naval_min     = rvas[ri++];
+    s.rva_dijk_calc_hub_cost = rvas[ri++];
+    s.rva_rh12_try_emplace   = rvas[ri++];
+    s.rva_naval_astar        = rvas[ri++];
+    s.rva_naval_can_traverse = rvas[ri++];
+    s.rva_naval_reconstruct  = rvas[ri++];
+    s.rva_naval_canal_ok     = rvas[ri++];
+    s.rva_naval_has_port     = rvas[ri++];
+    s.rva_state_res_output   = rvas[ri++];
+    s.rva_game_static_ptr    = rvas[ri++];
+    s.rva_has_active_res     = rvas[ri++];
+    s.rva_find_state_path    = rvas[ri++];
+    s.rva_find_war_overlord  = rvas[ri++];
+    s.rva_find_ally_overlord = rvas[ri++];
+    s.rva_supply_motor_req   = rvas[ri++];
+    s.rva_bsearch40          = rvas[ri++];
+    s.rva_airbase_update     = rvas[ri++];
+    s.rva_state_trade_sync   = rvas[ri++];
+    s.rva_sort_item16        = rvas[ri++];
+    s.rva_fill_u16           = rvas[ri++];
+    s.rva_ringbuf_accum64    = rvas[ri++];
+    s.rva_gauss_mul_leaf     = rvas[ri++];
+    s.rva_state_path_recon   = rvas[ri++];
+    s.rva_is_allied_slow     = rvas[ri++];
+    s.rva_air_wing_check1    = rvas[ri++];
+    s.rva_air_wing_check2    = rvas[ri++];
+    s.rva_air_wing_check3    = rvas[ri++];
+    s.rva_air_wing_stat      = rvas[ri++];
+    s.rva_air_table_ptr      = rvas[ri++];
+    s.rva_air_mult_ptr       = rvas[ri++];
+    s.rva_hoi4_op_new        = rvas[ri++];
+    s.rva_trade_item_ctor    = rvas[ri++];
+    s.rva_trade_entry_dtor   = rvas[ri++];
+    s.rva_trade_arr_erase    = rvas[ri++];
+    s.rva_airbase_count_sum  = rvas[ri++];
+    s.rva_state_get_mod_val  = rvas[ri++];
+    s.rva_state_get_res_base = rvas[ri++];
+    s.rva_reset_supply_work  = rvas[ri++];
+    s.rva_reset_sparse_data  = rvas[ri++];
+    s.rva_sparse_clear_arr   = rvas[ri++];
+    s.rva_supply_clear_b8    = rvas[ri++];
+    s.rva_supply_clear_2a8   = rvas[ri++];
+    s.rva_zlib_deflate_init2 = rvas[ri++];
+    s.rva_zlib_deflate       = rvas[ri++];
+    s.rva_zlib_deflate_end   = rvas[ri++];
+    s.rva_zlib_deflate_reset = rvas[ri++];
+    s.rva_zlib_inflate_init2 = rvas[ri++];
+    s.rva_zlib_inflate_init  = rvas[ri++];
+    s.rva_zlib_inflate       = rvas[ri++];
+    s.rva_zlib_inflate_end   = rvas[ri++];
+    s.rva_zlib_crc32_little  = rvas[ri++];
+    s.rva_zlib_adler32       = rvas[ri++];
+    s.rva_md5_transform      = rvas[ri++];
+    s.rva_murmurhash3_stream = rvas[ri++];
+    s.rva_mp_send_chunk      = rvas[ri++];
+    s.rva_mp_recv_chunk      = rvas[ri++];
+    s.rva_sv_guard_ctor      = rvas[ri++];
+    s.rva_sv_guard_dtor      = rvas[ri++];
+    s.rva_and_trig_eval      = rvas[ri++];
+    s.rva_nor_trig_eval      = rvas[ri++];
+    s.rva_or_trig_eval       = rvas[ri++];
+    s.rva_sort_render16      = rvas[ri++];
+    s.rva_get_token_str      = rvas[ri++];
+    s.rva_grow_str_table     = rvas[ri++];
+    s.rva_tok_init_flag      = rvas[ri++];
+    s.rva_tok_max_idx        = rvas[ri++];
+    s.rva_tok_empty_str      = rvas[ri++];
+    s.rva_tok_rwlock         = rvas[ri++];
+    s.rva_tok_str_table      = rvas[ri++];
+    s.rva_flip_dir           = rvas[ri++];
+    s.rva_sup_par_reset      = rvas[ri++];
+    s.rva_sup_par_merge      = rvas[ri++];
+    s.rva_sup_arr_ins1       = rvas[ri++];
+    s.rva_sup_arr_ins2       = rvas[ri++];
+    s.rva_has_block_order    = rvas[ri++];
     for (size_t i = 0; i < kMaxFindHashStrSites; ++i) {
-        s.rva_find_hash_str[i] = rvas[152 + i];
+        s.rva_find_hash_str[i] = rvas[ri++];
     }
-    s.find_hash_str_count     = std::min<uint32_t>(rvas[176], static_cast<uint32_t>(kMaxFindHashStrSites));
-    s.rva_peace_apply_treaty  = rvas[177];
-    s.rva_peace_return_occ    = rvas[178];
-    s.rva_peace_on_actions    = rvas[179];
-    s.rva_state_return_occ    = rvas[180];
-    s.rva_state_set_ctrl      = rvas[181];
-    s.rva_enemies_rebuild_dty = rvas[182];
-    s.rva_enemies_reg_provs   = rvas[183];
-    s.rva_arr8_push_back      = rvas[184];
-    s.rva_sup_par_score_accum = rvas[185];
-    s.rva_state_get_res_amt   = rvas[186];
-    s.mod_local_res_factor_id = rvas[187];
-    s.rva_state_res_export    = rvas[188];
-    s.rva_state_extra_res_fn  = rvas[189];
-    s.rva_fixed_sqrt_wrap     = rvas[190];
-    s.rva_map_get_dist        = rvas[191];
-    s.rva_sup_score_emplace16 = rvas[192];
-    s.rva_heap32_sift_down    = rvas[193];
-    s.rva_can_pass_state_own  = rvas[194];
-    s.rva_can_naval_sup_adj   = rvas[195];
-    s.rva_adj_get_edge        = rvas[196];
-    s.rva_adj_can_pass_a      = rvas[197];
-    s.rva_adj_get_strat_navy  = rvas[198];
-    s.rva_adj_check_sea_1     = rvas[199];
-    s.rva_adj_check_sea_2     = rvas[200];
-    s.rva_adj_check_rule      = rvas[201];
-    s.rva_adj_can_pass_b      = rvas[202];
-    s.rva_sup_naval_rail      = rvas[203];
-    s.rva_sup_erms_site[0]    = rvas[204];
-    s.rva_sup_erms_site[1]    = rvas[205];
-    s.rva_sup_erms_site[2]    = rvas[206];
-    s.ally_rel_type_id        = rvas[207];
-    s.rva_weather_hourly_math = rvas[208];
-    s.rva_weather_const_sub   = rvas[209];
-    s.rva_weather_const_mul   = rvas[210];
-    s.rva_weather_log_flag    = rvas[211];
-    s.rva_weather_mod_clear   = rvas[212];
-    s.rva_weather_mod_getdef  = rvas[213];
-    s.rva_weather_mod_add     = rvas[214];
-    s.rva_sup_unit_weight     = rvas[215];
-    s.rva_sup_unit_weight_mul = rvas[216];
-    s.rva_sup_prov_collect    = rvas[217];
-    s.rva_air_wing_flag_sum   = rvas[218];
-    s.rva_air_get_bases_list  = rvas[219];
-    s.rva_entity_dirty_check  = rvas[220];
-    s.rva_entity_chk_fn1      = rvas[221];
-    s.rva_entity_chk_fn2      = rvas[222];
-    s.rva_entity_chk_fn3      = rvas[223];
-    s.rva_burning_toggle      = rvas[224];
-    s.rva_burning_set_on      = rvas[225];
-    s.rva_burning_anim_fn1    = rvas[226];
-    s.rva_burning_anim_fn2    = rvas[227];
-    s.rva_burning_idle_str    = rvas[228];
-    s.rva_get_temp_varmap     = rvas[229];
-    s.rva_varmap_get_var      = rvas[230];
-    s.rva_varmap_has_var      = rvas[231];
-    s.rva_rh160_try_emplace   = rvas[232];
-    s.rva_startup_pair_loop   = rvas[233];
-    s.rva_startup_pair_cont   = rvas[234];
-    s.rva_w3_frustum_loop     = rvas[235];
-    s.rva_w3_frustum_cull     = rvas[236];
-    s.rva_w3_frustum_pass     = rvas[237];
-    s.rva_gmap_update         = rvas[238];
-    s.rva_trade_eligible_scan = rvas[239];
-    s.rva_arr24_resize        = rvas[240];
-    s.rva_bldg_health_ratio   = rvas[241];
-    s.rva_entity_anim_update  = rvas[242];
-    s.rva_str_hashmap_find    = rvas[243];
-    s.rva_switch_to_thread_thunk = rvas[244];
-    s.rva_hourly_wait_yield      = rvas[245];
-    s.rva_pdx_new_del_alloc      = rvas[246];
-    s.rva_small_alloc_vtbl       = rvas[247];
-    s.rva_prov_get_dist          = rvas[248];
-    s.rva_sup_dist_mul_ptr       = rvas[249];
-    s.rva_update_naval_zones     = rvas[250];
-    s.rva_get_naval_access       = rvas[251];
-    s.rva_can_pass_naval_reg     = rvas[252];
-    s.rva_rail_river_dijk        = rvas[253];
-    s.rva_rail_res_arr_ctor      = rvas[254];
-    s.rva_rail_res_assign        = rvas[255];
-    s.rva_river_mgr_ptr          = rvas[256];
-    s.rva_river_lvl_ptr          = rvas[257];
-    s.rva_rail_cap_g1            = rvas[258];
-    s.rva_rail_cap_g2            = rvas[259];
-    s.rva_rail_cap_g3            = rvas[260];
-    s.rva_supply_prov_range_dtor = rvas[261];
-    s.rva_supply_obj_e8_dtor     = rvas[262];
-    s.rva_supply_obj_60_dtor     = rvas[263];
-    s.rva_gs_find_int32_arr      = rvas[264];
-    s.rva_rh24_pair64_find       = rvas[265];
-    s.rva_clear_ctry_slot_f0     = rvas[266];
+    s.rva_peace_apply_treaty  = rvas[ri++];
+    s.rva_peace_return_occ    = rvas[ri++];
+    s.rva_peace_on_actions    = rvas[ri++];
+    s.rva_state_return_occ    = rvas[ri++];
+    s.rva_state_set_ctrl      = rvas[ri++];
+    s.rva_enemies_rebuild_dty = rvas[ri++];
+    s.rva_enemies_reg_provs   = rvas[ri++];
+    s.rva_arr8_push_back      = rvas[ri++];
+    s.rva_sup_par_score_accum = rvas[ri++];
+    s.rva_state_get_res_amt   = rvas[ri++];
+    s.rva_state_res_export    = rvas[ri++];
+    s.rva_state_extra_res_fn  = rvas[ri++];
+    s.rva_fixed_sqrt_wrap     = rvas[ri++];
+    s.rva_map_get_dist        = rvas[ri++];
+    s.rva_sup_score_emplace16 = rvas[ri++];
+    s.rva_heap32_sift_down    = rvas[ri++];
+    s.rva_can_pass_state_own  = rvas[ri++];
+    s.rva_can_naval_sup_adj   = rvas[ri++];
+    s.rva_adj_get_edge        = rvas[ri++];
+    s.rva_adj_can_pass_a      = rvas[ri++];
+    s.rva_adj_get_strat_navy  = rvas[ri++];
+    s.rva_adj_check_sea_1     = rvas[ri++];
+    s.rva_adj_check_sea_2     = rvas[ri++];
+    s.rva_adj_check_rule      = rvas[ri++];
+    s.rva_adj_can_pass_b      = rvas[ri++];
+    s.rva_sup_naval_rail      = rvas[ri++];
+    s.rva_sup_erms_site[0]    = rvas[ri++];
+    s.rva_sup_erms_site[1]    = rvas[ri++];
+    s.rva_sup_erms_site[2]    = rvas[ri++];
+    s.rva_weather_hourly_math = rvas[ri++];
+    s.rva_weather_const_sub   = rvas[ri++];
+    s.rva_weather_const_mul   = rvas[ri++];
+    s.rva_weather_log_flag    = rvas[ri++];
+    s.rva_weather_mod_clear   = rvas[ri++];
+    s.rva_weather_mod_getdef  = rvas[ri++];
+    s.rva_weather_mod_add     = rvas[ri++];
+    s.rva_sup_unit_weight     = rvas[ri++];
+    s.rva_sup_unit_weight_mul = rvas[ri++];
+    s.rva_sup_prov_collect    = rvas[ri++];
+    s.rva_air_wing_flag_sum   = rvas[ri++];
+    s.rva_air_get_bases_list  = rvas[ri++];
+    s.rva_entity_dirty_check  = rvas[ri++];
+    s.rva_entity_chk_fn1      = rvas[ri++];
+    s.rva_entity_chk_fn2      = rvas[ri++];
+    s.rva_entity_chk_fn3      = rvas[ri++];
+    s.rva_burning_toggle      = rvas[ri++];
+    s.rva_burning_set_on      = rvas[ri++];
+    s.rva_burning_anim_fn1    = rvas[ri++];
+    s.rva_burning_anim_fn2    = rvas[ri++];
+    s.rva_burning_idle_str    = rvas[ri++];
+    s.rva_get_temp_varmap     = rvas[ri++];
+    s.rva_varmap_get_var      = rvas[ri++];
+    s.rva_varmap_has_var      = rvas[ri++];
+    s.rva_rh160_try_emplace   = rvas[ri++];
+    s.rva_startup_pair_loop   = rvas[ri++];
+    s.rva_startup_pair_cont   = rvas[ri++];
+    s.rva_w3_frustum_loop     = rvas[ri++];
+    s.rva_w3_frustum_cull     = rvas[ri++];
+    s.rva_w3_frustum_pass     = rvas[ri++];
+    s.rva_gmap_update         = rvas[ri++];
+    s.rva_trade_eligible_scan = rvas[ri++];
+    s.rva_arr24_resize        = rvas[ri++];
+    s.rva_bldg_health_ratio   = rvas[ri++];
+    s.rva_entity_anim_update  = rvas[ri++];
+    s.rva_str_hashmap_find    = rvas[ri++];
+    s.rva_switch_to_thread_thunk = rvas[ri++];
+    s.rva_hourly_wait_yield      = rvas[ri++];
+    s.rva_pdx_new_del_alloc      = rvas[ri++];
+    s.rva_small_alloc_vtbl       = rvas[ri++];
+    s.rva_prov_get_dist          = rvas[ri++];
+    s.rva_sup_dist_mul_ptr       = rvas[ri++];
+    s.rva_update_naval_zones     = rvas[ri++];
+    s.rva_get_naval_access       = rvas[ri++];
+    s.rva_can_pass_naval_reg     = rvas[ri++];
+    s.rva_rail_river_dijk        = rvas[ri++];
+    s.rva_rail_res_arr_ctor      = rvas[ri++];
+    s.rva_rail_res_assign        = rvas[ri++];
+    s.rva_river_mgr_ptr          = rvas[ri++];
+    s.rva_river_lvl_ptr          = rvas[ri++];
+    s.rva_rail_cap_g1            = rvas[ri++];
+    s.rva_rail_cap_g2            = rvas[ri++];
+    s.rva_rail_cap_g3            = rvas[ri++];
+    s.rva_supply_prov_range_dtor = rvas[ri++];
+    s.rva_supply_obj_e8_dtor     = rvas[ri++];
+    s.rva_supply_obj_60_dtor     = rvas[ri++];
+    s.rva_gs_find_int32_arr      = rvas[ri++];
+    s.rva_rh24_pair64_find       = rvas[ri++];
+    s.rva_clear_ctry_slot_f0     = rvas[ri++];
     for (size_t i = 0; i < ResolvedSigs::kMaxFindObjById8Sites; ++i) {
-        s.rva_find_obj_by_id8[i] = rvas[267 + i];
+        s.rva_find_obj_by_id8[i] = rvas[ri++];
     }
-    s.find_obj_by_id8_count      = std::min<uint32_t>(rvas[271], static_cast<uint32_t>(ResolvedSigs::kMaxFindObjById8Sites));
-    s.rva_trigger_is_valid       = rvas[272];
-    s.rva_acquire_temp_varmap    = rvas[273];
-    s.rva_sorted_equip_ratio16   = rvas[274];
-    s.rva_sorted_equip_ratio24   = rvas[275];
-    s.rva_decision_visible       = rvas[276];
-    s.rva_prof_enabled_flag      = rvas[277];
-    s.rva_trig_log_flag          = rvas[278];
-    s.rva_check_scope_valid      = rvas[279];
-    s.rva_hoi4_tls_index         = rvas[280];
-    s.rva_decision_nochecks      = rvas[281];
-    s.rva_scope_ctor             = rvas[282];
-    s.rva_scope_set_ctry         = rvas[283];
-    s.rva_scope_dtor             = rvas[284];
-    s.rva_has_war_between_provs  = rvas[285];
-    s.rva_subunit_matches_list   = rvas[286];
-    s.rva_cat_id_to_mask         = rvas[287];
-    s.rva_subunit_cat_mask       = rvas[288];
-    s.rva_decision_available     = rvas[289];
-    s.dec_can_take_mod_id        = rvas[290];
-    s.rva_supply_max_prov_val    = rvas[291];
-    s.rva_update_front_flags     = rvas[292];
-    s.rva_zlib_inflate_reset     = rvas[293];
-    s.rva_delete_2d_object       = rvas[294];
-    s.rva_unregister_2d_obj      = rvas[295];
-    s.rva_remove_ptr_arr         = rvas[296];
-    s.rva_any_ctry_rel_state2    = rvas[297];
-    s.rva_get_prov_edge_target   = rvas[298];
-    s.rva_find_sorted_entry12    = rvas[299];
-    s.rva_get_or_load_shader     = rvas[300];
-    s.rva_open_texture_file      = rvas[301];
-    s.rva_msvc_str_dtor          = rvas[302];
-    s.rva_update_2d_tree         = rvas[303];
-    s.rva_mp_send_chunks         = rvas[304];
-    s.rva_mp_on_chunk_rx         = rvas[305];
-    s.rva_mp_start_transfer      = rvas[306];
-    s.rva_mp_transfer_dtor       = rvas[307];
-    s.rva_mp_op_new              = rvas[308];
-    s.rva_mp_send_chunk_ctor     = rvas[309];
-    s.rva_mp_post_command        = rvas[310];
-    s.rva_mp_steam_send_pkt      = rvas[311];
-    s.rva_locked_remove_ptr      = rvas[312];
-    s.rva_locked_rem_lock        = rvas[313];
-    s.rva_locked_rem_unlock      = rvas[314];
-    s.rva_locked_rem_mtx         = rvas[315];
-    s.rva_effect_execute         = rvas[316];
-    s.rva_effect_check_scope     = rvas[317];
-    s.rva_effect_log_slot        = rvas[318];
-    s.rva_effect_list_exec       = rvas[319];
-    s.rva_build_var_name         = rvas[320];
-    s.rva_resolve_varmap         = rvas[321];
-    s.rva_is_in_array_trig       = rvas[322];
-    s.rva_cgui_cleanup           = rvas[323];
-    s.rva_cgui_post_cleanup      = rvas[324];
-    s.rva_equip_is_all_zero      = rvas[325];
-    s.rva_equip_get_amount       = rvas[326];
-    s.rva_country_tag_mgr        = rvas[327];
-    s.rva_order_get_root         = rvas[328];
-    s.rva_order_get_parent       = rvas[329];
-    s.rva_order_update_cache     = rvas[330];
-    s.rva_rwlock_wlock           = rvas[331];
-    s.rva_rwlock_wunlock         = rvas[332];
-    s.rva_order_find_owner       = rvas[333];
-    s.rva_accum_subunit_stats    = rvas[334];
-    s.rva_land_astar_zero_loop   = rvas[335];
-    s.rva_tshare_v16             = rvas[336];
-    s.rva_railway_astar          = rvas[337];
-    s.rva_parfor_ai_update       = rvas[338];
-    s.rva_lambda_ai_update       = rvas[339];
-    s.rva_parfor_ctry_hourly     = rvas[340];
-    s.rva_lambda_ctry_hourly     = rvas[341];
-    s.rva_fn_ctry_hourly_body    = rvas[342];
-    s.rva_parfor_ctry_daily      = rvas[343];
-    s.rva_lambda_ctry_daily      = rvas[344];
-    s.rva_fn_ctry_daily_body     = rvas[345];
-    s.rva_parfor_sup_ctry        = rvas[346];
-    s.rva_lambda_sup_ctry        = rvas[347];
-    s.rva_fn_sup_ctry_body       = rvas[348];
-    s.rva_theatre_begin_bundle    = rvas[349];
-    s.rva_theatre_end_bundle      = rvas[350];
-    s.rva_theatre_batch_refcount  = rvas[351];
-    s.rva_theatre_batch_refcount2 = rvas[352];
-    s.rva_event_exec_immediate    = rvas[353];
-    s.rva_select_event_option     = rvas[354];
-    s.rva_carea_add_province      = rvas[355];
-    s.rva_carea_prov_register     = rvas[356];
-    s.rva_carea_arr_push          = rvas[357];
-    s.rva_carea_dirty_guard       = rvas[358];
-    s.rva_carea_dirty_flag        = rvas[359];
-    s.rva_carea_match_entries     = rvas[360];
-    s.rva_carea_resolve_alt       = rvas[361];
-    s.rva_carea_has_common_pair16 = rvas[362];
-    s.rva_diplo_has_special_rel   = rvas[363];
-    s.rva_diplo_has_access_to     = rvas[364];
-    s.rva_diplo_has_wargoal_action = rvas[365];
-    s.rva_scripted_win_mgr_upd    = rvas[366];
-    s.rva_localq_try_pop          = rvas[367];
-    s.rva_globalq_try_pop         = rvas[368];
-    s.rva_worker_wake             = rvas[369];
-    s.rva_parfor_sup_nonlocal     = rvas[370];
-    s.rva_lambda_sup_nonlocal     = rvas[371];
-    s.rva_fb_sup_nonlocal         = rvas[372];
-    s.rva_parfor_ctry_daily2      = rvas[373];
-    s.rva_lambda_ctry_daily2      = rvas[374];
-    s.rva_fb_ctry_daily2          = rvas[375];
-    s.rva_parfor_active_ctry      = rvas[376];
-    s.rva_lambda_active_ctry      = rvas[377];
-    s.rva_fb_active_ctry          = rvas[378];
-    s.rva_parfor_trade_p2         = rvas[379];
-    s.rva_lambda_trade_p2         = rvas[380];
-    s.rva_fb_trade_p2             = rvas[381];
-    s.rva_parfor_sup_score        = rvas[382];
-    s.rva_lambda_sup_score        = rvas[383];
-    s.rva_fb_sup_score            = rvas[384];
-    s.rva_parfor_sup_rail         = rvas[385];
-    s.rva_lambda_sup_rail         = rvas[386];
-    s.rva_fb_sup_rail             = rvas[387];
-    s.rva_supply_update_main      = rvas[388];
-    s.rva_supply_nonlocal_route   = rvas[389];
-    s.rva_rebuild_hub_rail        = rvas[390];
-    s.rva_supply_hub_prov_dist    = rvas[391];
-    s.rva_supply_hub_ally_motor   = rvas[392];
-    s.rva_trig_ret_false          = rvas[393];
-    s.rva_trig_req_zero           = rvas[394];
-    s.rva_scripted_trig_eval      = rvas[395];
-    s.rva_has_idea_trig_eval      = rvas[396];
-    s.rva_idea_is_char_token      = rvas[397];
-    s.rva_ctry_flag_trig_eval     = rvas[398];
-    s.rva_glob_flag_trig_eval     = rvas[399];
-    s.rva_flag_container_find     = rvas[400];
-    s.rva_flag_container_add      = rvas[401];
-    s.rva_flag_container_rem      = rvas[402];
-    s.rva_has_tech_trig_eval      = rvas[403];
-    s.rva_is_neighbor_trig_eval   = rvas[404];
-    s.rva_has_war_with_trig_eval  = rvas[405];
-    s.rva_is_major_trig_eval      = rvas[406];
-    s.rva_has_gov_trig_eval       = rvas[407];
-    s.rva_orig_tag_trig_eval      = rvas[408];
-    s.rva_tag_trig_eval           = rvas[409];
-    s.rva_on_actions_fire         = rvas[410];
-    s.rva_foreach_scope_eff_exec  = rvas[411];
-    s.rva_update_country_trade    = rvas[412];
-    s.rva_sv_get_or_create_var    = rvas[413];
-    s.rva_sv_clear_var            = rvas[414];
-    s.rva_varmap_clear_arr        = rvas[415];
-    s.rva_sv_special_token        = rvas[416];
-    s.rva_ctry_calc_modifier      = rvas[417];
-    s.rva_dyn_mod_add_to          = rvas[418];
-    s.rva_mod_add_single          = rvas[419];
-    s.rva_mod_clear               = rvas[420];
-    s.rva_mod_dtor                = rvas[421];
-    s.rva_parfor_ai_update_v3     = rvas[422];
-    s.rva_lambda_ai_update_v3     = rvas[423];
-    s.rva_parfor_sup_consumer     = rvas[424];
-    s.rva_lambda_sup_consumer     = rvas[425];
-    s.rva_parfor_sup_prov         = rvas[426];
-    s.rva_lambda_sup_prov         = rvas[427];
-    s.rva_parfor_sup_hub          = rvas[428];
-    s.rva_lambda_sup_hub          = rvas[429];
-    s.rva_parfor_sup_ctry2        = rvas[430];
-    s.rva_lambda_sup_ctry2        = rvas[431];
-    s.rva_ai_role_template_score  = rvas[432];
-    s.rva_scripted_diplo_v34      = rvas[433];
-    s.rva_scripted_diplo_v39      = rvas[434];
-    s.rva_scripted_diplo_v60      = rvas[435];
-    s.rva_reinforce_hourly_upd    = rvas[436];
-    s.rva_reinforce_upd_equip     = rvas[437];
-    s.rva_army_apply_attrition    = rvas[438];
-    s.rva_naval_mission_hourly    = rvas[439];
-    s.rva_naval_spot_start        = rvas[440];
-    s.rva_naval_spot_mid          = rvas[441];
-    s.rva_naval_spot_end          = rvas[442];
-    s.rva_is_oos_log_enabled      = rvas[443];
-    s.rva_tf_comp_subtract        = rvas[444];
-    s.rva_find_reinf_tf           = rvas[445];
-    s.rva_tf_check_comp           = rvas[446];
-    s.rva_tf_get_mod_value        = rvas[447];
-    s.rva_render_2d_tree          = rvas[448];
-    s.rva_gui_global_ptr          = rvas[449];
-    s.rva_ptr_arr_push_back       = rvas[450];
-    s.rva_entity_quadtree_upd     = rvas[451];
-    s.rva_decision_cat_list_upd   = rvas[452];
-    s.rva_decision_cat_alert_upd  = rvas[453];
-    s.rva_gather_overlay_gui      = rvas[454];
-    s.rva_dec_mgr_rebuild         = rvas[455];
-    s.rva_dec_mgr_clear           = rvas[456];
-    s.rva_dec_mgr_dtor            = rvas[457];
-    s.rva_loc_find_by_hash        = rvas[458];
-    s.rva_loc_mutator1            = rvas[459];
-    s.rva_loc_mutator2            = rvas[460];
-    s.rva_loc_mutator3            = rvas[461];
-    s.rva_country_army_loop       = rvas[462];
-    s.rva_meta_trig_eval          = rvas[463];
-    s.rva_meta_trig_tt1           = rvas[464];
-    s.rva_meta_trig_tt2           = rvas[465];
-    s.rva_meta_eff_exec           = rvas[466];
-    s.rva_meta_eff_tt             = rvas[467];
-    s.rva_sup_lambda6             = rvas[468];
-    s.rva_sup_lambda6_callee      = rvas[469];
-    s.rva_sup_lambda4             = rvas[470];
-    s.rva_sup_lambda4_callee      = rvas[471];
-    s.rva_sup_lambda_rst          = rvas[472];
-    s.rva_sup_lambda_rst_callee   = rvas[473];
-    s.rva_clear_scope_tree        = rvas[474];
-    s.rva_clear_scope_tree_append = rvas[475];
-    s.rva_matches_ctry_tag        = rvas[476];
-    s.rva_mct_scope_ctor          = rvas[477];
-    s.rva_mct_scope_dtor          = rvas[478];
-    s.rva_mct_eval_dyn_tag        = rvas[479];
-    s.rva_mct_resolve_tag         = rvas[480];
-    s.rva_mct_tag_idx             = rvas[481];
-    s.rva_ci_rh_lookup            = rvas[482];
-    s.rva_crt_locale_changed      = rvas[483];
-    s.rva_grad_border_fill        = rvas[484];
-    s.rva_sup_dist_fn             = rvas[485];
-    s.rva_sup_dist_idiv_loop      = rvas[486];
-    s.rva_sup_dist_nonlast        = rvas[487];
-    s.rva_sup_dist_last           = rvas[488];
-    s.rva_sup_node_stable_sort    = rvas[489];
-    s.rva_army_member_lambda      = rvas[490];
-    s.rva_strat_air_lambda        = rvas[491];
-    s.rva_strat_air_lambda_callee = rvas[492];
-    s.rva_parfor_trade_p1         = rvas[493];
-    s.rva_lambda_trade_p1         = rvas[494];
-    s.rva_find_locator_or_bone    = rvas[495];
-    s.rva_find_bone_by_name       = rvas[496];
-    s.rva_land_astar              = rvas[497];
-    s.rva_army_calc_org_regain    = rvas[498];
-    s.rva_org_scope_patch_site    = rvas[499];
-    s.rva_org_scope_skip_dst      = rvas[500];
-    s.org_dyn_mod_id              = rvas[501];
-    s.rva_frontline_dbg_fn        = rvas[502];
-    s.rva_frontline_dbg_start     = rvas[503];
-    s.rva_frontline_dbg_end       = rvas[504];
-    s.rva_frontline_dbg_stub      = rvas[505];
-    s.rva_refptr_get_mut          = rvas[506];
-    s.rva_refptr_get_const        = rvas[507];
-    s.rva_assert_enabled_flag     = rvas[508];
-    s.rva_update_borders_fn       = rvas[509];
-    s.rva_bdr_p3_entry            = rvas[510];
-    s.rva_bdr_arg3_entry          = rvas[511];
-    s.rva_bdr_arg3_skip           = rvas[512];
-    s.rva_bdr_arg3_loop           = rvas[513];
-    s.rva_bdr_arg3_next           = rvas[514];
-    s.rva_bdr_hl_scan             = rvas[515];
-    s.rva_bdr_hl_miss             = rvas[516];
-    s.rva_bdr_hl_hit              = rvas[517];
-    s.rva_sup_ctry2_prov          = rvas[518];
-    s.rva_sup_ctry2_helper        = rvas[519];
-    s.rva_sup_ctry2_mul           = rvas[520];
-    s.rva_equip_valid_chain       = rvas[521];
-    s.rva_eq_scope_ctor           = rvas[522];
-    s.rva_eq_scope_set_ctry       = rvas[523];
-    s.rva_eq_scope_dtor           = rvas[524];
-    s.rva_calc_strength_ratio     = rvas[525];
-    s.rva_openlist_bfs_fn         = rvas[526];
+    s.rva_trigger_is_valid       = rvas[ri++];
+    s.rva_acquire_temp_varmap    = rvas[ri++];
+    s.rva_sorted_equip_ratio16   = rvas[ri++];
+    s.rva_sorted_equip_ratio24   = rvas[ri++];
+    s.rva_decision_visible       = rvas[ri++];
+    s.rva_prof_enabled_flag      = rvas[ri++];
+    s.rva_trig_log_flag          = rvas[ri++];
+    s.rva_check_scope_valid      = rvas[ri++];
+    s.rva_hoi4_tls_index         = rvas[ri++];
+    s.rva_decision_nochecks      = rvas[ri++];
+    s.rva_scope_ctor             = rvas[ri++];
+    s.rva_scope_set_ctry         = rvas[ri++];
+    s.rva_scope_dtor             = rvas[ri++];
+    s.rva_has_war_between_provs  = rvas[ri++];
+    s.rva_subunit_matches_list   = rvas[ri++];
+    s.rva_cat_id_to_mask         = rvas[ri++];
+    s.rva_subunit_cat_mask       = rvas[ri++];
+    s.rva_decision_available     = rvas[ri++];
+    s.rva_supply_max_prov_val    = rvas[ri++];
+    s.rva_update_front_flags     = rvas[ri++];
+    s.rva_zlib_inflate_reset     = rvas[ri++];
+    s.rva_delete_2d_object       = rvas[ri++];
+    s.rva_unregister_2d_obj      = rvas[ri++];
+    s.rva_remove_ptr_arr         = rvas[ri++];
+    s.rva_any_ctry_rel_state2    = rvas[ri++];
+    s.rva_get_prov_edge_target   = rvas[ri++];
+    s.rva_find_sorted_entry12    = rvas[ri++];
+    s.rva_get_or_load_shader     = rvas[ri++];
+    s.rva_open_texture_file      = rvas[ri++];
+    s.rva_msvc_str_dtor          = rvas[ri++];
+    s.rva_update_2d_tree         = rvas[ri++];
+    s.rva_mp_send_chunks         = rvas[ri++];
+    s.rva_mp_on_chunk_rx         = rvas[ri++];
+    s.rva_mp_start_transfer      = rvas[ri++];
+    s.rva_mp_transfer_dtor       = rvas[ri++];
+    s.rva_mp_op_new              = rvas[ri++];
+    s.rva_mp_send_chunk_ctor     = rvas[ri++];
+    s.rva_mp_post_command        = rvas[ri++];
+    s.rva_mp_steam_send_pkt      = rvas[ri++];
+    s.rva_locked_remove_ptr      = rvas[ri++];
+    s.rva_locked_rem_lock        = rvas[ri++];
+    s.rva_locked_rem_unlock      = rvas[ri++];
+    s.rva_locked_rem_mtx         = rvas[ri++];
+    s.rva_effect_execute         = rvas[ri++];
+    s.rva_effect_check_scope     = rvas[ri++];
+    s.rva_effect_log_slot        = rvas[ri++];
+    s.rva_effect_list_exec       = rvas[ri++];
+    s.rva_build_var_name         = rvas[ri++];
+    s.rva_resolve_varmap         = rvas[ri++];
+    s.rva_is_in_array_trig       = rvas[ri++];
+    s.rva_cgui_cleanup           = rvas[ri++];
+    s.rva_cgui_post_cleanup      = rvas[ri++];
+    s.rva_equip_is_all_zero      = rvas[ri++];
+    s.rva_equip_get_amount       = rvas[ri++];
+    s.rva_country_tag_mgr        = rvas[ri++];
+    s.rva_order_get_root         = rvas[ri++];
+    s.rva_order_get_parent       = rvas[ri++];
+    s.rva_order_update_cache     = rvas[ri++];
+    s.rva_rwlock_wlock           = rvas[ri++];
+    s.rva_rwlock_wunlock         = rvas[ri++];
+    s.rva_order_find_owner       = rvas[ri++];
+    s.rva_accum_subunit_stats    = rvas[ri++];
+    s.rva_land_astar_zero_loop   = rvas[ri++];
+    s.rva_tshare_v16             = rvas[ri++];
+    s.rva_railway_astar          = rvas[ri++];
+    s.rva_parfor_ai_update       = rvas[ri++];
+    s.rva_lambda_ai_update       = rvas[ri++];
+    s.rva_parfor_ctry_hourly     = rvas[ri++];
+    s.rva_lambda_ctry_hourly     = rvas[ri++];
+    s.rva_fn_ctry_hourly_body    = rvas[ri++];
+    s.rva_parfor_ctry_daily      = rvas[ri++];
+    s.rva_lambda_ctry_daily      = rvas[ri++];
+    s.rva_fn_ctry_daily_body     = rvas[ri++];
+    s.rva_parfor_sup_ctry        = rvas[ri++];
+    s.rva_lambda_sup_ctry        = rvas[ri++];
+    s.rva_fn_sup_ctry_body       = rvas[ri++];
+    s.rva_theatre_begin_bundle    = rvas[ri++];
+    s.rva_theatre_end_bundle      = rvas[ri++];
+    s.rva_theatre_batch_refcount  = rvas[ri++];
+    s.rva_theatre_batch_refcount2 = rvas[ri++];
+    s.rva_event_exec_immediate    = rvas[ri++];
+    s.rva_select_event_option     = rvas[ri++];
+    s.rva_carea_add_province      = rvas[ri++];
+    s.rva_carea_prov_register     = rvas[ri++];
+    s.rva_carea_arr_push          = rvas[ri++];
+    s.rva_carea_dirty_guard       = rvas[ri++];
+    s.rva_carea_dirty_flag        = rvas[ri++];
+    s.rva_carea_match_entries     = rvas[ri++];
+    s.rva_carea_resolve_alt       = rvas[ri++];
+    s.rva_carea_has_common_pair16 = rvas[ri++];
+    s.rva_diplo_has_special_rel   = rvas[ri++];
+    s.rva_diplo_has_access_to     = rvas[ri++];
+    s.rva_diplo_has_wargoal_action = rvas[ri++];
+    s.rva_scripted_win_mgr_upd    = rvas[ri++];
+    s.rva_localq_try_pop          = rvas[ri++];
+    s.rva_globalq_try_pop         = rvas[ri++];
+    s.rva_worker_wake             = rvas[ri++];
+    s.rva_parfor_sup_nonlocal     = rvas[ri++];
+    s.rva_lambda_sup_nonlocal     = rvas[ri++];
+    s.rva_fb_sup_nonlocal         = rvas[ri++];
+    s.rva_parfor_ctry_daily2      = rvas[ri++];
+    s.rva_lambda_ctry_daily2      = rvas[ri++];
+    s.rva_fb_ctry_daily2          = rvas[ri++];
+    s.rva_parfor_active_ctry      = rvas[ri++];
+    s.rva_lambda_active_ctry      = rvas[ri++];
+    s.rva_fb_active_ctry          = rvas[ri++];
+    s.rva_parfor_trade_p2         = rvas[ri++];
+    s.rva_lambda_trade_p2         = rvas[ri++];
+    s.rva_fb_trade_p2             = rvas[ri++];
+    s.rva_parfor_sup_score        = rvas[ri++];
+    s.rva_lambda_sup_score        = rvas[ri++];
+    s.rva_fb_sup_score            = rvas[ri++];
+    s.rva_parfor_sup_rail         = rvas[ri++];
+    s.rva_lambda_sup_rail         = rvas[ri++];
+    s.rva_fb_sup_rail             = rvas[ri++];
+    s.rva_supply_update_main      = rvas[ri++];
+    s.rva_supply_nonlocal_route   = rvas[ri++];
+    s.rva_rebuild_hub_rail        = rvas[ri++];
+    s.rva_supply_hub_prov_dist    = rvas[ri++];
+    s.rva_supply_hub_ally_motor   = rvas[ri++];
+    s.rva_trig_ret_false          = rvas[ri++];
+    s.rva_trig_req_zero           = rvas[ri++];
+    s.rva_scripted_trig_eval      = rvas[ri++];
+    s.rva_has_idea_trig_eval      = rvas[ri++];
+    s.rva_idea_is_char_token      = rvas[ri++];
+    s.rva_ctry_flag_trig_eval     = rvas[ri++];
+    s.rva_glob_flag_trig_eval     = rvas[ri++];
+    s.rva_flag_container_find     = rvas[ri++];
+    s.rva_flag_container_add      = rvas[ri++];
+    s.rva_flag_container_rem      = rvas[ri++];
+    s.rva_has_tech_trig_eval      = rvas[ri++];
+    s.rva_is_neighbor_trig_eval   = rvas[ri++];
+    s.rva_has_war_with_trig_eval  = rvas[ri++];
+    s.rva_is_major_trig_eval      = rvas[ri++];
+    s.rva_has_gov_trig_eval       = rvas[ri++];
+    s.rva_orig_tag_trig_eval      = rvas[ri++];
+    s.rva_tag_trig_eval           = rvas[ri++];
+    s.rva_on_actions_fire         = rvas[ri++];
+    s.rva_foreach_scope_eff_exec  = rvas[ri++];
+    s.rva_update_country_trade    = rvas[ri++];
+    s.rva_sv_get_or_create_var    = rvas[ri++];
+    s.rva_sv_clear_var            = rvas[ri++];
+    s.rva_varmap_clear_arr        = rvas[ri++];
+    s.rva_sv_special_token        = rvas[ri++];
+    s.rva_ctry_calc_modifier      = rvas[ri++];
+    s.rva_dyn_mod_add_to          = rvas[ri++];
+    s.rva_mod_add_single          = rvas[ri++];
+    s.rva_mod_clear               = rvas[ri++];
+    s.rva_mod_dtor                = rvas[ri++];
+    s.rva_parfor_ai_update_v3     = rvas[ri++];
+    s.rva_lambda_ai_update_v3     = rvas[ri++];
+    s.rva_parfor_sup_consumer     = rvas[ri++];
+    s.rva_lambda_sup_consumer     = rvas[ri++];
+    s.rva_parfor_sup_prov         = rvas[ri++];
+    s.rva_lambda_sup_prov         = rvas[ri++];
+    s.rva_parfor_sup_hub          = rvas[ri++];
+    s.rva_lambda_sup_hub          = rvas[ri++];
+    s.rva_parfor_sup_ctry2        = rvas[ri++];
+    s.rva_lambda_sup_ctry2        = rvas[ri++];
+    s.rva_ai_role_template_score  = rvas[ri++];
+    s.rva_scripted_diplo_v34      = rvas[ri++];
+    s.rva_scripted_diplo_v39      = rvas[ri++];
+    s.rva_scripted_diplo_v60      = rvas[ri++];
+    s.rva_reinforce_hourly_upd    = rvas[ri++];
+    s.rva_reinforce_upd_equip     = rvas[ri++];
+    s.rva_army_apply_attrition    = rvas[ri++];
+    s.rva_naval_mission_hourly    = rvas[ri++];
+    s.rva_naval_spot_start        = rvas[ri++];
+    s.rva_naval_spot_mid          = rvas[ri++];
+    s.rva_naval_spot_end          = rvas[ri++];
+    s.rva_is_oos_log_enabled      = rvas[ri++];
+    s.rva_tf_comp_subtract        = rvas[ri++];
+    s.rva_find_reinf_tf           = rvas[ri++];
+    s.rva_tf_check_comp           = rvas[ri++];
+    s.rva_tf_get_mod_value        = rvas[ri++];
+    s.rva_render_2d_tree          = rvas[ri++];
+    s.rva_gui_global_ptr          = rvas[ri++];
+    s.rva_ptr_arr_push_back       = rvas[ri++];
+    s.rva_entity_quadtree_upd     = rvas[ri++];
+    s.rva_decision_cat_list_upd   = rvas[ri++];
+    s.rva_decision_cat_alert_upd  = rvas[ri++];
+    s.rva_gather_overlay_gui      = rvas[ri++];
+    s.rva_dec_mgr_rebuild         = rvas[ri++];
+    s.rva_dec_mgr_clear           = rvas[ri++];
+    s.rva_dec_mgr_dtor            = rvas[ri++];
+    s.rva_loc_find_by_hash        = rvas[ri++];
+    s.rva_loc_mutator1            = rvas[ri++];
+    s.rva_loc_mutator2            = rvas[ri++];
+    s.rva_loc_mutator3            = rvas[ri++];
+    s.rva_country_army_loop       = rvas[ri++];
+    s.rva_meta_trig_eval          = rvas[ri++];
+    s.rva_meta_trig_tt1           = rvas[ri++];
+    s.rva_meta_trig_tt2           = rvas[ri++];
+    s.rva_meta_eff_exec           = rvas[ri++];
+    s.rva_meta_eff_tt             = rvas[ri++];
+    s.rva_sup_lambda6             = rvas[ri++];
+    s.rva_sup_lambda6_callee      = rvas[ri++];
+    s.rva_sup_lambda4             = rvas[ri++];
+    s.rva_sup_lambda4_callee      = rvas[ri++];
+    s.rva_sup_lambda_rst          = rvas[ri++];
+    s.rva_sup_lambda_rst_callee   = rvas[ri++];
+    s.rva_clear_scope_tree        = rvas[ri++];
+    s.rva_clear_scope_tree_append = rvas[ri++];
+    s.rva_matches_ctry_tag        = rvas[ri++];
+    s.rva_mct_scope_ctor          = rvas[ri++];
+    s.rva_mct_scope_dtor          = rvas[ri++];
+    s.rva_mct_eval_dyn_tag        = rvas[ri++];
+    s.rva_mct_resolve_tag         = rvas[ri++];
+    s.rva_mct_tag_idx             = rvas[ri++];
+    s.rva_ci_rh_lookup            = rvas[ri++];
+    s.rva_crt_locale_changed      = rvas[ri++];
+    s.rva_grad_border_fill        = rvas[ri++];
+    s.rva_sup_dist_fn             = rvas[ri++];
+    s.rva_sup_dist_idiv_loop      = rvas[ri++];
+    s.rva_sup_dist_nonlast        = rvas[ri++];
+    s.rva_sup_dist_last           = rvas[ri++];
+    s.rva_sup_node_stable_sort    = rvas[ri++];
+    s.rva_army_member_lambda      = rvas[ri++];
+    s.rva_strat_air_lambda        = rvas[ri++];
+    s.rva_strat_air_lambda_callee = rvas[ri++];
+    s.rva_parfor_trade_p1         = rvas[ri++];
+    s.rva_lambda_trade_p1         = rvas[ri++];
+    s.rva_find_locator_or_bone    = rvas[ri++];
+    s.rva_find_bone_by_name       = rvas[ri++];
+    s.rva_land_astar              = rvas[ri++];
+    s.rva_army_calc_org_regain    = rvas[ri++];
+    s.rva_org_scope_patch_site    = rvas[ri++];
+    s.rva_org_scope_skip_dst      = rvas[ri++];
+    s.rva_frontline_dbg_fn        = rvas[ri++];
+    s.rva_frontline_dbg_start     = rvas[ri++];
+    s.rva_frontline_dbg_end       = rvas[ri++];
+    s.rva_frontline_dbg_stub      = rvas[ri++];
+    s.rva_refptr_get_mut          = rvas[ri++];
+    s.rva_refptr_get_const        = rvas[ri++];
+    s.rva_assert_enabled_flag     = rvas[ri++];
+    s.rva_update_borders_fn       = rvas[ri++];
+    s.rva_bdr_p3_entry            = rvas[ri++];
+    s.rva_bdr_arg3_entry          = rvas[ri++];
+    s.rva_bdr_arg3_skip           = rvas[ri++];
+    s.rva_bdr_arg3_loop           = rvas[ri++];
+    s.rva_bdr_arg3_next           = rvas[ri++];
+    s.rva_bdr_hl_scan             = rvas[ri++];
+    s.rva_bdr_hl_miss             = rvas[ri++];
+    s.rva_bdr_hl_hit              = rvas[ri++];
+    s.rva_sup_ctry2_prov          = rvas[ri++];
+    s.rva_sup_ctry2_helper        = rvas[ri++];
+    s.rva_sup_ctry2_mul           = rvas[ri++];
+    s.rva_equip_valid_chain       = rvas[ri++];
+    s.rva_eq_scope_ctor           = rvas[ri++];
+    s.rva_eq_scope_set_ctry       = rvas[ri++];
+    s.rva_eq_scope_dtor           = rvas[ri++];
+    s.rva_calc_strength_ratio     = rvas[ri++];
+    s.rva_openlist_bfs_fn         = rvas[ri++];
     for (size_t i = 0; i < 5u; ++i) {
-        s.rva_openlist_idiv[i] = rvas[527 + i];
+        s.rva_openlist_idiv[i] = rvas[ri++];
     }
-    s.rva_file_logger_flush       = rvas[532];
-    s.rva_vfile_physfs_vtbl       = rvas[533];
-    s.rva_worker_wake_n           = rvas[534];
-    s.rva_worker_wake_slot        = rvas[535];
-    s.rva_prod_hourly_update      = rvas[536];
-    s.rva_supply_flow_collect     = rvas[537];
-    s.rva_arena_alloc40_zero      = rvas[538];
-    s.rva_sup_lambda_sort         = rvas[539];
-    s.rva_sup_lambda_ctry_prov    = rvas[540];
-    s.rva_sup_lambda_deref        = rvas[541];
-    s.rva_sup_lambda_ctry_prov_c2 = rvas[542];
-    s.rva_sup_lambda_ctry_upd     = rvas[543];
-    s.rva_sup_lambda_ctry_upd_c   = rvas[544];
-    s.rva_sup_lambda_prov_mod     = rvas[545];
-    s.rva_sup_lambda_pm_c1        = rvas[546];
-    s.rva_sup_lambda_pm_mod       = rvas[547];
-    s.rva_sup_lambda_pm_c2        = rvas[548];
-    s.rva_sup_lambda_pm_c3        = rvas[549];
-    s.rva_prod_line_can_produce   = rvas[550];
-    s.rva_crt_memcmp              = rvas[551];
-    s.rva_sup_route_minvals       = rvas[552];
-    s.rva_unit_str_cap            = rvas[553];
-    s.rva_resolve_handle          = rvas[554];
-    s.rva_airbase_metric_vfunc    = rvas[555];
-    s.rva_calc_air_score          = rvas[556];
-    s.rva_collect_mission_wings   = rvas[557];
-    s.rva_mod_create_breakdown    = rvas[558];
-    s.rva_std_str_assign          = rvas[559];
-    s.rva_mod_push_child          = rvas[560];
-    s.rva_mod_copy_scaled         = rvas[561];
-    s.rva_mod_children_resize     = rvas[562];
+    s.rva_file_logger_flush       = rvas[ri++];
+    s.rva_vfile_physfs_vtbl       = rvas[ri++];
+    s.rva_worker_wake_n           = rvas[ri++];
+    s.rva_worker_wake_slot        = rvas[ri++];
+    s.rva_prod_hourly_update      = rvas[ri++];
+    s.rva_supply_flow_collect     = rvas[ri++];
+    s.rva_arena_alloc40_zero      = rvas[ri++];
+    s.rva_sup_lambda_sort         = rvas[ri++];
+    s.rva_sup_lambda_ctry_prov    = rvas[ri++];
+    s.rva_sup_lambda_deref        = rvas[ri++];
+    s.rva_sup_lambda_ctry_prov_c2 = rvas[ri++];
+    s.rva_sup_lambda_ctry_upd     = rvas[ri++];
+    s.rva_sup_lambda_ctry_upd_c   = rvas[ri++];
+    s.rva_sup_lambda_prov_mod     = rvas[ri++];
+    s.rva_sup_lambda_pm_c1        = rvas[ri++];
+    s.rva_sup_lambda_pm_mod       = rvas[ri++];
+    s.rva_sup_lambda_pm_c2        = rvas[ri++];
+    s.rva_sup_lambda_pm_c3        = rvas[ri++];
+    s.rva_prod_line_can_produce   = rvas[ri++];
+    s.rva_crt_memcmp              = rvas[ri++];
+    s.rva_sup_route_minvals       = rvas[ri++];
+    s.rva_unit_str_cap            = rvas[ri++];
+    s.rva_resolve_handle          = rvas[ri++];
+    s.rva_airbase_metric_vfunc    = rvas[ri++];
+    s.rva_calc_air_score          = rvas[ri++];
+    s.rva_collect_mission_wings   = rvas[ri++];
+    s.rva_mod_create_breakdown    = rvas[ri++];
+    s.rva_std_str_assign          = rvas[ri++];
+    s.rva_mod_push_child          = rvas[ri++];
+    s.rva_mod_copy_scaled         = rvas[ri++];
+    s.rva_mod_children_resize     = rvas[ri++];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5546,6 +5548,14 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rvm_tok_18                 = offs[25];
     s.rvm_tok_28                 = offs[26];
     s.sup_lambda_pm_mod_id       = offs[27];
+    s.array_insert_8_count     = std::min<uint32_t>(offs[28], static_cast<uint32_t>(kMaxArrayInsertSites));
+    s.find_hash_str_count      = std::min<uint32_t>(offs[29], static_cast<uint32_t>(kMaxFindHashStrSites));
+    s.mod_local_res_factor_id  = offs[30];
+    s.ally_rel_type_id         = offs[31];
+    s.find_obj_by_id8_count    = std::min<uint32_t>(offs[32], static_cast<uint32_t>(ResolvedSigs::kMaxFindObjById8Sites));
+    s.dec_can_take_mod_id      = offs[33];
+    s.org_dyn_mod_id           = offs[34];
+
 
     s.near_task_wait         = extra[0];
     s.near_worker_entry      = extra[1];
@@ -6036,7 +6046,9 @@ void ResolveWave27Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
     }
 }
 
-void ResolveMpTransferTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
+void ResolveMpTransferTargets(const sig_engine::PeView& pe,
+                              const sig_engine::RttiIndex& rtti,
+                              ResolvedSigs& out) {
     if (!pe.text.ptr || !pe.rdata.ptr) return;
 
     auto find_seq = [](const uint8_t* hay, uint32_t hlen, const uint8_t* ndl, size_t nlen) -> int32_t {
@@ -6115,23 +6127,53 @@ void ResolveMpTransferTargets(const sig_engine::PeView& pe, ResolvedSigs& out) {
     const uint32_t post_cmd = decode_rel_call(off_post, sizeof(kSeqPostCmd));
     if (!op_new || !ctor_fn || ctor_fn != ctor_s || !post_cmd) return;
 
-    const uint64_t target_va = pe.ptr_base + static_cast<uint64_t>(send_fn);
-    const uint8_t* rd  = pe.rdata.ptr;
-    const uint32_t rds = pe.rdata.SpanSize();
-    const uint32_t rdv = pe.rdata.va;
-    uint32_t vt_slot_rva = 0u;
-    uint32_t vt_hits     = 0u;
-    for (uint32_t i = 0; i + 8u <= rds; i += 8u) {
-        uint64_t q = 0;
-        std::memcpy(&q, rd + i, 8u);
-        if (q == target_va) {
-            vt_slot_rva = rdv + i;
-            ++vt_hits;
+    uint32_t vt_base = 0u;
+    auto check_vt_slot15 = [&](uint32_t vt) -> bool {
+        uint32_t s15 = 0u;
+        return pe.ReadPtrRva(vt + 15u * 8u, s15) && s15 == send_fn;
+    };
+    if (const auto* vtables = rtti.FindByMangledName(".?AVCSendFileTransfer@@")) {
+        uint32_t hits = 0u;
+        for (uint32_t vt : *vtables) {
+            if (check_vt_slot15(vt)) {
+                vt_base = vt;
+                ++hits;
+            }
+        }
+        if (hits != 1u) vt_base = 0u;
+    }
+    if (!vt_base && rtti.ClassCount() > 0u) {
+        uint32_t hits = 0u;
+        for (const auto& kv : rtti.Entries()) {
+            for (uint32_t vt : kv.second) {
+                if (check_vt_slot15(vt)) {
+                    vt_base = vt;
+                    ++hits;
+                }
+            }
+        }
+        if (hits != 1u) vt_base = 0u;
+    }
+    if (!vt_base && rtti.ClassCount() == 0u) {
+        const uint64_t target_va = pe.ptr_base + static_cast<uint64_t>(send_fn);
+        const uint8_t* rd  = pe.rdata.ptr;
+        const uint32_t rds = pe.rdata.SpanSize();
+        const uint32_t rdv = pe.rdata.va;
+        uint32_t vt_slot_rva = 0u;
+        uint32_t vt_hits     = 0u;
+        for (uint32_t i = 0; i + 8u <= rds; i += 8u) {
+            uint64_t q = 0;
+            std::memcpy(&q, rd + i, 8u);
+            if (q == target_va) {
+                vt_slot_rva = rdv + i;
+                ++vt_hits;
+            }
+        }
+        if (vt_hits == 1u && vt_slot_rva >= rdv + 15u * 8u) {
+            vt_base = vt_slot_rva - 15u * 8u;
         }
     }
-    if (vt_hits != 1u || vt_slot_rva < rdv + 15u * 8u) return;
-
-    const uint32_t vt_base = vt_slot_rva - 15u * 8u;
+    if (!vt_base) return;
     uint32_t fn_dtor  = 0u;
     uint32_t fn_start = 0u;
     uint32_t fn_done  = 0u;
@@ -6588,7 +6630,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         }
     }
 
-    if (const uint32_t frp = ResolveUniqueStringFn(pe, "Specified path was invalid, fallback not enabled", 49u, false)) {
+    if (!tl_aob_collect) if (const uint32_t frp = ResolveUniqueStringFn(pe, "Specified path was invalid, fallback not enabled", 49u, false)) {
         uint32_t fb = 0, fe = 0;
         if (pe.LookupFunction(frp, fb, fe) && fe > fb) {
             const uint32_t fsz = fe - fb;
@@ -6929,7 +6971,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         return FindUniqueRawFn(pe, pat, plen);
     };
 
-    {
+    if (!tl_aob_collect) {
         const uint32_t end_fn = ResolveUniqueStringFn(pe, "theatremanager.endbundle", 24, false);
         uint32_t ref_rva = 0u, ref2_rva = 0u;
         if (end_fn) {
@@ -7067,6 +7109,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
     }
 
     {
+        if (!tl_aob_collect) {
         const uint32_t carea_init = ResolveUniqueStringFn(
             pe, "CArea has been initialized with null", 36, false);
         if (carea_init) {
@@ -7120,6 +7163,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     return true;
                 });
             }
+        }
         }
 
         static constexpr uint8_t kPatMatch192A[] = {
@@ -7289,7 +7333,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         return lam_rva;
     };
 
-    {
+    if (!tl_aob_collect) {
         const uint32_t fn_str = ResolveUniqueStringFn(pe, "scripted_gui.window", 19u, false);
         const uint32_t fn_vt  = rtti_vslot(".?AVCScriptedWindowManager@@", 7u);
         if (fn_str && (!fn_vt || fn_str == fn_vt)) {
@@ -7494,7 +7538,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         }
     }
 
-    {
+    if (!tl_aob_collect) {
         if (const uint32_t d_fn = ResolveUniqueStringFn(pe, "country.daily_parallel", 22u, false)) {
             const uint32_t str_rva = pe.FindUniqueStringRdata("country.daily_parallel", 23u);
             const uint32_t dsz = fn_size_of(d_fn, 0x2000u);
@@ -7567,6 +7611,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
     }
 
     {
+        if (!tl_aob_collect) {
         out.rva_trig_ret_false         = rtti_vslot(".?AVCAndTrigger@@", 2u);
         out.rva_trig_req_zero          = rtti_vslot(".?AVCAndTrigger@@", 14u);
         out.rva_scripted_trig_eval     = rtti_vslot(".?AVCScriptedTrigger@@", 22u);
@@ -7622,6 +7667,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 });
             }
         }
+        }
         if (tl_aob_collect || out.rva_flag_container_find) {
             static constexpr uint8_t kPatFlagAdd[] = {
                 0x48, 0x63, 0x41, 0x14, 0x45, 0x33, 0xFF, 0x8B, 0xDA, 0x48, 0x8B, 0xE9
@@ -7655,7 +7701,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         }
     }
 
-    {
+    if (!tl_aob_collect) {
         if (const uint32_t fn = ResolveUniqueStringFn(pe, "IsReadOnly() == false", 21u, false)) {
             const uint32_t fsz = fn_size_of(fn, 0x220u);
             const uint8_t* fp = pe.RvaToPtr(fn, fsz);
@@ -7779,6 +7825,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
     }
 
     {
+        if (!tl_aob_collect) {
         if (out.rva_parfor_ai_update) {
             const uint32_t ai_drv = find_unique_call_caller(out.rva_parfor_ai_update);
             if (ai_drv) {
@@ -7868,6 +7915,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 }
             }
         }
+    }
 
         {
             static constexpr uint8_t kPatAiRoleScore[] = {
@@ -7912,7 +7960,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             out.rva_army_apply_attrition = find_unique_pat_fn(kPatArmyAttr, sizeof(kPatArmyAttr));
         }
 
-        {
+        if (!tl_aob_collect) {
             const uint32_t nm_fn = ResolveUniqueStringFn(
                 pe, "_pNavy->GetLocation()->GetStrategicRegion() == _pNavalInvasionBombardmentRegion", 79u, false);
             if (nm_fn) {
@@ -7984,7 +8032,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                 pe, "!\"The reinforcement task force is not in a reserve fleet!\"", 58u, false);
 
             if (const uint32_t tc_str = pe.FindUniqueStringRdata(
-                    "!\"Failed to find ship matching specified composition: _Fulfilled might be out of sync!\"", 86u)) {
+                    "!\"Failed to find ship matching specified composition: _Fulfilled might be out of sync!\"", 87u)) {
                 std::vector<std::vector<sig_engine::RipXrefHit>> xhits;
                 sig_engine::BatchFindRipXrefs(pe, &tc_str, 1u, xhits);
                 static constexpr uint8_t kPatTfSub[] = {
@@ -8037,7 +8085,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             }
             out.rva_ptr_arr_push_back = out.rva_arr8_push_back;
 
-            if (const uint32_t qt_str = pe.FindUniqueStringRdata(" has no attachment node named ", 31u)) {
+            if (!tl_aob_collect) if (const uint32_t qt_str = pe.FindUniqueStringRdata(" has no attachment node named ", 31u)) {
                 std::vector<std::vector<sig_engine::RipXrefHit>> xhits;
                 sig_engine::BatchFindRipXrefs(pe, &qt_str, 1u, xhits);
                 static constexpr uint8_t kProEntityQt[] = {
@@ -9553,7 +9601,7 @@ void SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
     ResolveWave18And19Targets(pe, out);
     ResolveWave20Targets(pe, out);
     ResolveWave27Targets(pe, out);
-    ResolveMpTransferTargets(pe, out);
+    ResolveMpTransferTargets(pe, rtti, out);
     ResolveLateGameEffectAndGuiTargets(pe, rtti, out);
     ResolveWaveDHotspots(pe, out);
     ResolveWaveE3Hotspots(pe, rtti, out);
@@ -9731,7 +9779,45 @@ void ApplyHoi4OverrideTable(const sig_engine::PeView& pe,
     HOI4_APPLY_RVA_OV("worker_wake_slot",        rva_worker_wake_slot)
     HOI4_APPLY_RVA_OV("resolve_handle",          rva_resolve_handle)
     HOI4_APPLY_RVA_OV("mod_children_resize",     rva_mod_children_resize)
+    HOI4_APPLY_RVA_OV("mp_op_new",               rva_mp_op_new)
+    HOI4_APPLY_RVA_OV("mp_send_chunk_ctor",      rva_mp_send_chunk_ctor)
+    HOI4_APPLY_RVA_OV("mp_post_command",         rva_mp_post_command)
+    HOI4_APPLY_RVA_OV("msvc_str_dtor",           rva_msvc_str_dtor)
+    HOI4_APPLY_RVA_OV("vfile_physfs_vtbl",       rva_vfile_physfs_vtbl)
+    HOI4_APPLY_RVA_OV("tok_init_flag",           rva_tok_init_flag)
+    HOI4_APPLY_RVA_OV("tok_max_idx",             rva_tok_max_idx)
+    HOI4_APPLY_RVA_OV("tok_empty_str",           rva_tok_empty_str)
+    HOI4_APPLY_RVA_OV("tok_rwlock",              rva_tok_rwlock)
+    HOI4_APPLY_RVA_OV("tok_str_table",           rva_tok_str_table)
 #undef HOI4_APPLY_RVA_OV
+
+    for (size_t i = 0; i < kMaxArrayInsertSites; ++i) {
+        char kshort[40]{}, kfull[48]{};
+        _snprintf_s(kshort, sizeof(kshort), _TRUNCATE, "array_insert_8_%zu", i);
+        _snprintf_s(kfull, sizeof(kfull), _TRUNCATE, "rva_array_insert_8_%zu", i);
+        apply_hooked(kshort, kfull, out.rva_array_insert_8[i], out.near_array_insert_8[i]);
+        if (out.rva_array_insert_8[i] && out.array_insert_8_count <= static_cast<uint32_t>(i)) {
+            out.array_insert_8_count = static_cast<uint32_t>(i + 1u);
+        }
+    }
+    for (size_t i = 0; i < kMaxFindHashStrSites; ++i) {
+        char kshort[40]{}, kfull[48]{};
+        _snprintf_s(kshort, sizeof(kshort), _TRUNCATE, "find_hash_str_%zu", i);
+        _snprintf_s(kfull, sizeof(kfull), _TRUNCATE, "rva_find_hash_str_%zu", i);
+        apply_hooked(kshort, kfull, out.rva_find_hash_str[i], out.near_find_hash_str[i]);
+        if (out.rva_find_hash_str[i] && out.find_hash_str_count <= static_cast<uint32_t>(i)) {
+            out.find_hash_str_count = static_cast<uint32_t>(i + 1u);
+        }
+    }
+    for (size_t i = 0; i < ResolvedSigs::kMaxFindObjById8Sites; ++i) {
+        char kshort[40]{}, kfull[48]{};
+        _snprintf_s(kshort, sizeof(kshort), _TRUNCATE, "find_obj_by_id8_%zu", i);
+        _snprintf_s(kfull, sizeof(kfull), _TRUNCATE, "rva_find_obj_by_id8_%zu", i);
+        apply_hooked(kshort, kfull, out.rva_find_obj_by_id8[i], out.near_find_obj_by_id8[i]);
+        if (out.rva_find_obj_by_id8[i] && out.find_obj_by_id8_count <= static_cast<uint32_t>(i)) {
+            out.find_obj_by_id8_count = static_cast<uint32_t>(i + 1u);
+        }
+    }
 
     auto apply_off = [&](const char* key, uint32_t& field) noexcept {
         uint32_t v = 0u;
@@ -9827,10 +9913,10 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
         pe, L"hoi4_overrides.json", cache_dir,
         reinterpret_cast<const void*>(&ResolveHoi4Sigs), true, ov);
 
-    uint64_t table_hash = ComputeSchemaHash();
-    if (has_override && ov.matched_pe && ov.override_hash != 0u) {
-        table_hash = sig_engine::Fnv1a64(&ov.override_hash, sizeof(ov.override_hash), table_hash);
-    }
+    const uint64_t table_hash = ComputeSchemaHash();
+
+    sig_engine::PeFingerprint fp{};
+    const bool has_fp = sig_engine::ComputePeFingerprint(pe, fp, false, nullptr);
 
     sig_engine::DiskCacheConfig dcfg{};
     dcfg.cache_dir      = cache_dir;
@@ -9841,23 +9927,39 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     if (cache_dir && cache_dir[0]) {
         std::vector<uint32_t> cached_rvas, cached_offs;
         uint8_t extra[kExtraBytes]{};
-        if (sig_engine::RvaDiskCache::Load(dcfg, pe.timestamp, pe.size_of_image, pe.checksum,
-                                           table_hash, kRvaSlotCount, kOffSlotCount, kExtraBytes,
-                                           cached_rvas, cached_offs, extra)) {
-            UnpackFromVectors(cached_rvas, cached_offs, extra, out);
-            AuditCoreStructOffsets(out);
-            ApplyBodyContracts(pe, out, body_contract_mode);
-            if (has_override) {
-                ApplyHoi4OverrideTable(pe, ov, out);
+        const bool loaded = has_fp
+            ? sig_engine::RvaDiskCache::LoadWithAnchors(
+                  dcfg, fp, pe, table_hash, kRvaSlotCount, kOffSlotCount, kExtraBytes,
+                  cached_rvas, cached_offs, extra)
+            : sig_engine::RvaDiskCache::Load(
+                  dcfg, pe.timestamp, pe.size_of_image, pe.checksum,
+                  table_hash, kRvaSlotCount, kOffSlotCount, kExtraBytes,
+                  cached_rvas, cached_offs, extra);
+        if (loaded) {
+            bool warm_rvas_ok = (cached_rvas.size() == kRvaSlotCount &&
+                                 cached_offs.size() == kOffSlotCount);
+            for (uint32_t v : cached_rvas) {
+                if (v >= pe.size_of_image) {
+                    warm_rvas_ok = false;
+                    break;
+                }
             }
-            if (out.IsCoreReady() &&
-                pe.IsTextRva(out.rva_task_wait, 8) &&
-                pe.IsTextRva(out.rva_hourly_tick, 8)) {
-                QueryPerformanceCounter(&t1);
-                out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
-                               static_cast<double>(freq.QuadPart);
-                out.from_disk_cache = true;
-                return true;
+            if (warm_rvas_ok) {
+                UnpackFromVectors(cached_rvas, cached_offs, extra, out);
+                AuditCoreStructOffsets(out);
+                ApplyBodyContracts(pe, out, body_contract_mode);
+                if (has_override) {
+                    ApplyHoi4OverrideTable(pe, ov, out);
+                }
+                if (out.IsCoreReady() &&
+                    pe.IsTextRva(out.rva_task_wait, 8) &&
+                    pe.IsTextRva(out.rva_hourly_tick, 8)) {
+                    QueryPerformanceCounter(&t1);
+                    out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                                   static_cast<double>(freq.QuadPart);
+                    out.from_disk_cache = true;
+                    return true;
+                }
             }
             out = ResolvedSigs{};
             g_override_disabled_subsystems.clear();
@@ -10196,8 +10298,46 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     }
 
     if (want_save && out.IsCoreReady()) {
-        sig_engine::RvaDiskCache::Save(dcfg, pe.timestamp, pe.size_of_image, pe.checksum,
-                                       table_hash, pre_rvas, pre_offs, pre_extra, kExtraBytes);
+        std::vector<sig_engine::CacheAnchorCheck> anchors;
+        auto add_anchor = [&](uint32_t rva) {
+            if (!rva || !pe.IsTextRva(rva, 16u)) return;
+            const uint8_t* p = pe.RvaToPtr(rva, 16u);
+            if (!p) return;
+            sig_engine::CacheAnchorCheck a{};
+            a.rva = rva;
+            a.len = 16u;
+            std::memcpy(a.bytes, p, 16u);
+            anchors.push_back(a);
+        };
+        const uint32_t kAnchorRvas[] = {
+            out.rva_task_wait,
+            out.rva_worker_entry,
+            out.rva_task_init,
+            out.rva_hourly_tick,
+            out.rva_ingame_idler_rndr,
+            out.rva_swapchain_present,
+            out.rva_modifier_get_value,
+            out.rva_var_map_find,
+            out.rva_supply_heap_sift,
+            out.rva_script_val_eval,
+            out.rva_mp_send_chunks,
+            out.rva_mp_on_chunk_rx,
+            out.rva_file_logger_flush,
+            out.rva_prod_hourly_update,
+            out.rva_land_astar,
+            out.rva_render_2d_tree,
+            out.rva_mod_copy_scaled,
+        };
+        for (uint32_t rva : kAnchorRvas) {
+            add_anchor(rva);
+        }
+        if (has_fp && !anchors.empty()) {
+            sig_engine::RvaDiskCache::SaveWithAnchors(
+                dcfg, fp, table_hash, pre_rvas, pre_offs, pre_extra, kExtraBytes, anchors);
+        } else {
+            sig_engine::RvaDiskCache::Save(dcfg, pe.timestamp, pe.size_of_image, pe.checksum,
+                                           table_hash, pre_rvas, pre_offs, pre_extra, kExtraBytes);
+        }
     }
 
     QueryPerformanceCounter(&t1);

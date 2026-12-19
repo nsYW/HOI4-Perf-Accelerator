@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
-project(HOI4PerfAccelerator LANGUAGES C CXX)
 
 # Enforce static CRT (/MT) across every target and third-party subproject
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 if(POLICY CMP0091)
     cmake_policy(SET CMP0091 NEW)
 endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+
+project(HOI4PerfAccelerator LANGUAGES C CXX)
 
 set(OUT_DIR "${CMAKE_SOURCE_DIR}/src/build")
 set(PDX_PGO_MODE "OFF" CACHE STRING "Optional MSVC PGO mode: OFF|GEN|USE")
@@ -37,11 +38,11 @@ else()
     set(_DEFAULT_TP_ROOT  "${CMAKE_SOURCE_DIR}/../EU4-Perf-Accelerator/src/third_party")
 endif()
 
-set(ALGO_CORE_DIR      "${_DEFAULT_SDK_ROOT}/algo_core"      CACHE PATH "" FORCE)
-set(SIG_ENGINE_DIR     "${_DEFAULT_SDK_ROOT}/sig_engine"     CACHE PATH "" FORCE)
-set(ENGINE_CORE_DIR    "${_DEFAULT_SDK_ROOT}/engine_core"    CACHE PATH "" FORCE)
-set(CLAUSEWITZ_KIT_DIR "${_DEFAULT_SDK_ROOT}/clausewitz_kit" CACHE PATH "" FORCE)
-set(THIRD_PARTY_DIR    "${_DEFAULT_TP_ROOT}"                 CACHE PATH "" FORCE)
+set(ALGO_CORE_DIR      "${_DEFAULT_SDK_ROOT}/algo_core"      CACHE PATH "")
+set(SIG_ENGINE_DIR     "${_DEFAULT_SDK_ROOT}/sig_engine"     CACHE PATH "")
+set(ENGINE_CORE_DIR    "${_DEFAULT_SDK_ROOT}/engine_core"    CACHE PATH "")
+set(CLAUSEWITZ_KIT_DIR "${_DEFAULT_SDK_ROOT}/clausewitz_kit" CACHE PATH "")
+set(THIRD_PARTY_DIR    "${_DEFAULT_TP_ROOT}"                 CACHE PATH "")
 
 add_subdirectory("${ALGO_CORE_DIR}"      "${CMAKE_BINARY_DIR}/algo_core")
 add_subdirectory("${SIG_ENGINE_DIR}"     "${CMAKE_BINARY_DIR}/sig_engine")
@@ -110,6 +111,7 @@ add_executable(test_hoi4_offline
     src/games/hoi4/hoi4_save_accel.cpp
     src/games/hoi4/hoi4_mp_accel.cpp
     src/games/hoi4/hoi4_threadpool.cpp
+    src/games/hoi4/hoi4_frame_gov.cpp
     src/games/hoi4/hoi4_sim_accel.cpp
     src/games/hoi4/hoi4_supply_pwch.cpp
     src/games/hoi4/hoi4_kswi_jit.cpp

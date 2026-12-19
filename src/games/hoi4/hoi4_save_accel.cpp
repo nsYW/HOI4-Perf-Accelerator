@@ -87,13 +87,18 @@ bool IsLocalHoi4SavePath(const char* fname) noexcept {
     static constexpr char kPrefix[] = "save games/";
     constexpr size_t kPrefixLen = sizeof(kPrefix) - 1u;
     size_t len = 0u;
+    bool at_seg_start = true;
     for (const char* p = fname; *p; ++p) {
         if (*p == ':' || *p == '*' || *p == '?') return false;
-        if (p[0] == '.' && p[1] == '.') return false;
+        if (at_seg_start && p[0] == '.' && p[1] == '.' &&
+            (p[2] == '\0' || p[2] == '/' || p[2] == '\\')) {
+            return false;
+        }
+        at_seg_start = (*p == '/' || *p == '\\');
         ++len;
         if (len > 512u) return false;
     }
-    if (len <= kPrefixLen + 5u) return false;
+    if (len < kPrefixLen + 5u) return false;
 
     for (size_t i = 0u; i < kPrefixLen; ++i) {
         char c = ToLowerAscii(fname[i]);

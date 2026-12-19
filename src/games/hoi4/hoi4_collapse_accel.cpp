@@ -9,7 +9,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <emmintrin.h>
 #include <vector>
 
 namespace hoi4_sim {
@@ -81,26 +83,30 @@ bool CanEnterTheatreBundle() noexcept {
     return true;
 }
 
-void CallEndBundleOnly() {
+void EndBundleGuarded() {
     t_in_end_bundle = true;
     __try {
-        g_fn_end_bundle();
+        const bool can_end = g_fn_end_bundle && g_gamestate_slot && *g_gamestate_slot &&
+                             g_theatre_refcount && g_theatre_refcount2 &&
+                             *g_theatre_refcount > 0 && *g_theatre_refcount2 > 0;
+        if (can_end) {
+            const bool will_flush = g_pre_theatre_flush &&
+                                    (*g_theatre_refcount <= 1 || *g_theatre_refcount2 <= 1);
+            if (will_flush) {
+                __try {
+                    g_pre_theatre_flush();
+                } __finally {
+                    if (g_gamestate_slot && *g_gamestate_slot &&
+                        *g_theatre_refcount > 0 && *g_theatre_refcount2 > 0) {
+                        g_fn_end_bundle();
+                    }
+                }
+            } else {
+                g_fn_end_bundle();
+            }
+        }
     } __finally {
         t_in_end_bundle = false;
-    }
-}
-
-void EndBundleGuarded() {
-    const bool will_flush = g_pre_theatre_flush && g_theatre_refcount && g_theatre_refcount2 &&
-                            (*g_theatre_refcount <= 1 || *g_theatre_refcount2 <= 1);
-    if (!will_flush) {
-        CallEndBundleOnly();
-        return;
-    }
-    __try {
-        g_pre_theatre_flush();
-    } __finally {
-        CallEndBundleOnly();
     }
 }
 
@@ -136,12 +142,246 @@ uint64_t __fastcall DetourSelectEventOption(void* cmd, void* a2, void* a3, void*
     return RunWithCollapseTheatreBundleU64(&CallOrigSelectOpt, &args);
 }
 
+[[nodiscard]] inline int32_t FindPtrSse2Unrolled(const void* const* arr,
+                                                 int32_t count,
+                                                 const void* needle) noexcept {
+    if (!arr || count <= 0) return -1;
+    const uintptr_t target = reinterpret_cast<uintptr_t>(needle);
+    const __m128i v_target = _mm_set1_epi64x(static_cast<long long>(target));
+
+    int32_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const __m128i c0 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i)), v_target);
+        const __m128i c1 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i + 2)), v_target);
+        const __m128i c2 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i + 4)), v_target);
+        const __m128i c3 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i + 6)), v_target);
+        const __m128i m0 = _mm_and_si128(c0, _mm_shuffle_epi32(c0, _MM_SHUFFLE(2, 3, 0, 1)));
+        const __m128i m1 = _mm_and_si128(c1, _mm_shuffle_epi32(c1, _MM_SHUFFLE(2, 3, 0, 1)));
+        const __m128i m2 = _mm_and_si128(c2, _mm_shuffle_epi32(c2, _MM_SHUFFLE(2, 3, 0, 1)));
+        const __m128i m3 = _mm_and_si128(c3, _mm_shuffle_epi32(c3, _MM_SHUFFLE(2, 3, 0, 1)));
+        const __m128i any = _mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3));
+        if (_mm_movemask_epi8(any) != 0) {
+            const int k0 = _mm_movemask_epi8(m0);
+            if (k0 != 0) return (k0 & 0x00FF) ? i : (i + 1);
+            const int k1 = _mm_movemask_epi8(m1);
+            if (k1 != 0) return (k1 & 0x00FF) ? (i + 2) : (i + 3);
+            const int k2 = _mm_movemask_epi8(m2);
+            if (k2 != 0) return (k2 & 0x00FF) ? (i + 4) : (i + 5);
+            const int k3 = _mm_movemask_epi8(m3);
+            return (k3 & 0x00FF) ? (i + 6) : (i + 7);
+        }
+    }
+    for (; i + 2 <= count; i += 2) {
+        const __m128i c = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i)), v_target);
+        const int mask = _mm_movemask_epi8(c);
+        if ((mask & 0x00FF) == 0x00FF) return i;
+        if ((mask & 0xFF00) == 0xFF00) return i + 1;
+    }
+    if (i < count && arr[i] == needle) return i;
+    return -1;
+}
+
+[[nodiscard]] inline uint32_t HashPairKey64(uint64_t k0, uint64_t k1) noexcept {
+    uint64_t h = k0 * 0x9E3779B97F4A7C15ull ^ (k1 * 0xBF58476D1CE4E5B9ull);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27;
+    return static_cast<uint32_t>(h ^ (h >> 32));
+}
+
+class CappedPairKeyIndex {
+public:
+    static constexpr uint32_t kMinCap = 64u;
+    static constexpr uint32_t kMaxCap = 131072u;
+
+    struct Slot {
+        uint64_t k0  = 0u;
+        uint64_t k1  = 0u;
+        int32_t  val = -1;
+        uint32_t gen = 0u;
+    };
+
+    ~CappedPairKeyIndex() noexcept {
+        std::free(slots_);
+    }
+
+    bool Reset(uint32_t expected_entries) noexcept {
+        uint32_t need = kMinCap;
+        const uint64_t target = static_cast<uint64_t>(expected_entries) * 2ull + 8ull;
+        while (need < kMaxCap && static_cast<uint64_t>(need) < target) {
+            need <<= 1;
+        }
+        if (static_cast<uint64_t>(need) < target) {
+            return false;
+        }
+        if (cap_ < need) {
+            auto* next = static_cast<Slot*>(std::calloc(need, sizeof(Slot)));
+            if (!next) {
+                return false;
+            }
+            std::free(slots_);
+            slots_ = next;
+            cap_   = need;
+            mask_  = need - 1u;
+            gen_   = 1u;
+            return true;
+        }
+        mask_ = need - 1u;
+        ++gen_;
+        if (gen_ == 0u) {
+            for (uint32_t i = 0u; i < cap_; ++i) {
+                slots_[i].gen = 0u;
+            }
+            gen_ = 1u;
+        }
+        return true;
+    }
+
+    bool InsertFirst(uint64_t k0, uint64_t k1, int32_t val) noexcept {
+        if (!slots_ || gen_ == 0u) return false;
+        uint32_t idx = HashPairKey64(k0, k1) & mask_;
+        for (uint32_t p = 0u; p <= mask_; ++p) {
+            Slot& s = slots_[idx];
+            if (s.gen != gen_) {
+                s.k0  = k0;
+                s.k1  = k1;
+                s.val = val;
+                s.gen = gen_;
+                return true;
+            }
+            if (s.k0 == k0 && s.k1 == k1) {
+                return true;
+            }
+            idx = (idx + 1u) & mask_;
+        }
+        return false;
+    }
+
+    [[nodiscard]] int32_t Find(uint64_t k0, uint64_t k1) const noexcept {
+        if (!slots_ || gen_ == 0u) return -1;
+        uint32_t idx = HashPairKey64(k0, k1) & mask_;
+        for (uint32_t p = 0u; p <= mask_; ++p) {
+            const Slot& s = slots_[idx];
+            if (s.gen != gen_) return -1;
+            if (s.k0 == k0 && s.k1 == k1) return s.val;
+            idx = (idx + 1u) & mask_;
+        }
+        return -1;
+    }
+
+private:
+    Slot*    slots_ = nullptr;
+    uint32_t cap_   = 0u;
+    uint32_t mask_  = 0u;
+    uint32_t gen_   = 0u;
+};
+
+template <typename Finder>
+void RunCAreaMatchLoop(uint8_t* existing_areas,
+                       void* mgr,
+                       uint8_t* new_data,
+                       Finder&& find_key) {
+    using FnDeletingDtor = void(__fastcall*)(void*, int32_t);
+    int32_t i = 0;
+    for (;;) {
+        const int32_t sz = *reinterpret_cast<const int32_t*>(existing_areas + 0x0C);
+        if (i >= sz) break;
+        uint8_t** const data = *reinterpret_cast<uint8_t***>(existing_areas);
+        if (!data) break;
+        uint8_t* const area = data[i];
+        if (!area) {
+            ++i;
+            continue;
+        }
+        const uint64_t ptr70 = *reinterpret_cast<const uint64_t*>(area + 0x70);
+        int32_t match = find_key(ptr70, 0u);
+        if (match < 0) {
+            void* const alt = g_fn_carea_resolve_alt(reinterpret_cast<void*>(ptr70), mgr);
+            if (alt) {
+                match = find_key(0u, reinterpret_cast<uint64_t>(alt));
+            }
+        }
+        if (match >= 0) {
+            uint8_t* const slot = new_data + static_cast<size_t>(match) * 0xC0u;
+            auto** const slot_area = reinterpret_cast<uint8_t**>(slot + 0x10);
+            if (*slot_area != nullptr) {
+                int32_t& cur_sz = *reinterpret_cast<int32_t*>(existing_areas + 0x0C);
+                uint8_t** const cur_data = *reinterpret_cast<uint8_t***>(existing_areas);
+                if (cur_data && cur_sz > 0 && i < cur_sz) {
+                    uint8_t* const dead = cur_data[i];
+                    cur_data[i] = cur_data[cur_sz - 1];
+                    --cur_sz;
+                    if (dead) {
+                        auto* const* vtbl = *reinterpret_cast<FnDeletingDtor* const*>(dead);
+                        vtbl[0](dead, 1);
+                    }
+                }
+                continue;
+            }
+            *slot_area = area;
+        }
+        ++i;
+    }
+}
+
+template <uint32_t kCap>
+__declspec(noinline) bool MatchCAreaEntriesStackHash(uint8_t* existing_areas,
+                                                     void* mgr,
+                                                     uint8_t* new_data,
+                                                     int32_t n_new) {
+    static_assert((kCap & (kCap - 1u)) == 0u && kCap >= 64u);
+    constexpr uint32_t kMask = kCap - 1u;
+    uint64_t keys[kCap][2];
+    int32_t  vals[kCap];
+    uint64_t occ[kCap / 64u]{};
+
+    for (int32_t j = 0; j < n_new; ++j) {
+        const uint8_t* const entry = new_data + static_cast<size_t>(j) * 0xC0u;
+        uint64_t k0 = 0u, k1 = 0u;
+        std::memcpy(&k0, entry, 8u);
+        std::memcpy(&k1, entry + 8u, 8u);
+        uint32_t idx = HashPairKey64(k0, k1) & kMask;
+        bool inserted = false;
+        for (uint32_t p = 0u; p < kCap; ++p) {
+            const uint64_t bit = 1ULL << (idx & 63u);
+            if ((occ[idx >> 6] & bit) == 0ULL) {
+                occ[idx >> 6] |= bit;
+                keys[idx][0] = k0;
+                keys[idx][1] = k1;
+                vals[idx]    = j;
+                inserted     = true;
+                break;
+            }
+            if (keys[idx][0] == k0 && keys[idx][1] == k1) {
+                inserted = true;
+                break;
+            }
+            idx = (idx + 1u) & kMask;
+        }
+        if (!inserted) return false;
+    }
+
+    auto find_key = [&](uint64_t k0, uint64_t k1) noexcept -> int32_t {
+        uint32_t idx = HashPairKey64(k0, k1) & kMask;
+        for (uint32_t p = 0u; p < kCap; ++p) {
+            const uint64_t bit = 1ULL << (idx & 63u);
+            if ((occ[idx >> 6] & bit) == 0ULL) return -1;
+            if (keys[idx][0] == k0 && keys[idx][1] == k1) return vals[idx];
+            idx = (idx + 1u) & kMask;
+        }
+        return -1;
+    };
+
+    RunCAreaMatchLoop(existing_areas, mgr, new_data, find_key);
+    return true;
+}
+
 void __fastcall DetourCAreaAddProvince(uint8_t* area, void* prov) {
     if (!area) return;
     const int32_t cnt = *reinterpret_cast<const int32_t*>(area + 0x2C);
     if (cnt > 0) {
         void* const* arr = *reinterpret_cast<void* const* const*>(area + 0x20);
-        if (arr && eng::algo::FindPtrSse2(arr, cnt, prov) >= 0) {
+        if (arr && FindPtrSse2Unrolled(arr, cnt, prov) >= 0) {
             return;
         }
     }
@@ -168,9 +408,24 @@ void __fastcall DetourCAreaMatchEntries(uint8_t* existing_areas, void* mgr, uint
         return;
     }
 
-    uint8_t* new_data = *reinterpret_cast<uint8_t**>(new_entries);
-    uint8_t* const* areas_data = *reinterpret_cast<uint8_t* const**>(existing_areas);
+    uint8_t* const new_data = *reinterpret_cast<uint8_t**>(new_entries);
+    uint8_t* const* const areas_data = *reinterpret_cast<uint8_t* const**>(existing_areas);
     if (!new_data || !areas_data) {
+        g_orig_carea_match(existing_areas, mgr, new_entries);
+        return;
+    }
+
+    if (n_new <= 64) {
+        if (MatchCAreaEntriesStackHash<128u>(existing_areas, mgr, new_data, n_new)) {
+            return;
+        }
+        g_orig_carea_match(existing_areas, mgr, new_entries);
+        return;
+    }
+    if (n_new <= 256) {
+        if (MatchCAreaEntriesStackHash<512u>(existing_areas, mgr, new_data, n_new)) {
+            return;
+        }
         g_orig_carea_match(existing_areas, mgr, new_entries);
         return;
     }
@@ -181,7 +436,7 @@ void __fastcall DetourCAreaMatchEntries(uint8_t* existing_areas, void* mgr, uint
         return;
     }
 
-    thread_local eng::algo::PairKeyIndex t_idx;
+    thread_local CappedPairKeyIndex t_idx;
     if (!t_idx.Reset(static_cast<uint32_t>(n_new))) {
         g_orig_carea_match(existing_areas, mgr, new_entries);
         return;
@@ -194,7 +449,7 @@ void __fastcall DetourCAreaMatchEntries(uint8_t* existing_areas, void* mgr, uint
     } rguard(t_in_match);
 
     for (int32_t j = 0; j < n_new; ++j) {
-        const uint8_t* entry = new_data + static_cast<size_t>(j) * 0xC0u;
+        const uint8_t* const entry = new_data + static_cast<size_t>(j) * 0xC0u;
         uint64_t k0 = 0u, k1 = 0u;
         std::memcpy(&k0, entry, 8u);
         std::memcpy(&k1, entry + 8u, 8u);
@@ -204,45 +459,9 @@ void __fastcall DetourCAreaMatchEntries(uint8_t* existing_areas, void* mgr, uint
         }
     }
 
-    thread_local std::vector<int32_t> t_remove;
-    t_remove.clear();
-
-    for (int32_t i = 0; i < n_areas; ++i) {
-        uint8_t* area = areas_data[i];
-        if (!area) continue;
-        const uint64_t ptr70 = *reinterpret_cast<const uint64_t*>(area + 0x70);
-        int32_t match = t_idx.Find(ptr70, 0u);
-        if (match < 0) {
-            void* alt = g_fn_carea_resolve_alt(reinterpret_cast<void*>(ptr70), mgr);
-            if (alt) {
-                match = t_idx.Find(0u, reinterpret_cast<uint64_t>(alt));
-            }
-        }
-        if (match >= 0) {
-            uint8_t* slot = new_data + static_cast<size_t>(match) * 0xC0u;
-            auto** slot_area = reinterpret_cast<uint8_t**>(slot + 0x10);
-            if (*slot_area != nullptr) {
-                t_remove.push_back(i);
-            } else {
-                *slot_area = area;
-            }
-        }
-    }
-
-    using FnDeletingDtor = void(__fastcall*)(void*, int32_t);
-    for (size_t k = t_remove.size(); k-- > 0;) {
-        const int32_t idx = t_remove[k];
-        uint8_t** data = *reinterpret_cast<uint8_t***>(existing_areas);
-        int32_t& sz = *reinterpret_cast<int32_t*>(existing_areas + 0x0C);
-        if (!data || sz <= 0 || idx < 0 || idx >= sz) continue;
-        uint8_t* dead = data[idx];
-        data[idx] = data[sz - 1];
-        --sz;
-        if (dead) {
-            auto* const* vtbl = *reinterpret_cast<FnDeletingDtor* const*>(dead);
-            vtbl[0](dead, 1);
-        }
-    }
+    RunCAreaMatchLoop(existing_areas, mgr, new_data, [&](uint64_t k0, uint64_t k1) noexcept -> int32_t {
+        return t_idx.Find(k0, k1);
+    });
 }
 
 uint8_t __fastcall DetourCAreaHasCommonPair16(const uint8_t* obj_a, const uint8_t* arr_b) {
@@ -251,8 +470,48 @@ uint8_t __fastcall DetourCAreaHasCommonPair16(const uint8_t* obj_a, const uint8_
     if (nb <= 0) return 0u;
     const int32_t na = *reinterpret_cast<const int32_t*>(obj_a + 0x54);
     if (na <= 0) return 0u;
-    const void* pa = *reinterpret_cast<const void* const*>(obj_a + 0x48);
-    const void* pb = *reinterpret_cast<const void* const*>(arr_b);
+    const void* const pa = *reinterpret_cast<const void* const*>(obj_a + 0x48);
+    const void* const pb = *reinterpret_cast<const void* const*>(arr_b);
+    if (!pa || !pb) return 0u;
+
+    const int32_t small_n = (na <= nb) ? na : nb;
+    if (small_n > 256) {
+        thread_local bool t_in_pair16 = false;
+        if (!t_in_pair16) {
+            thread_local CappedPairKeyIndex t_pair16_idx;
+            if (t_pair16_idx.Reset(static_cast<uint32_t>(small_n))) {
+                struct Pair16Guard {
+                    bool& f;
+                    explicit Pair16Guard(bool& flag) noexcept : f(flag) { f = true; }
+                    ~Pair16Guard() noexcept { f = false; }
+                } guard(t_in_pair16);
+
+                const auto* const small_arr = static_cast<const uint8_t*>((na <= nb) ? pa : pb);
+                const auto* const large_arr = static_cast<const uint8_t*>((na <= nb) ? pb : pa);
+                const int32_t large_n = (na <= nb) ? nb : na;
+
+                bool all_ok = true;
+                for (int32_t i = 0; i < small_n; ++i) {
+                    uint64_t k0 = 0u, k1 = 0u;
+                    std::memcpy(&k0, small_arr + static_cast<size_t>(i) * 16u, 8u);
+                    std::memcpy(&k1, small_arr + static_cast<size_t>(i) * 16u + 8u, 8u);
+                    if (!t_pair16_idx.InsertFirst(k0, k1, i)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) {
+                    for (int32_t j = 0; j < large_n; ++j) {
+                        uint64_t k0 = 0u, k1 = 0u;
+                        std::memcpy(&k0, large_arr + static_cast<size_t>(j) * 16u, 8u);
+                        std::memcpy(&k1, large_arr + static_cast<size_t>(j) * 16u + 8u, 8u);
+                        if (t_pair16_idx.Find(k0, k1) >= 0) return 1u;
+                    }
+                    return 0u;
+                }
+            }
+        }
+    }
     return eng::algo::HasCommonPair16Sse2(pa, na, pb, nb) ? 1u : 0u;
 }
 
@@ -585,6 +844,141 @@ bool RunCollapseAccelUnitTests() {
         if (s_depth != 1 || s_flushes != 0) return false;
     }
     if (s_depth != 0 || s_flushes != 1) return false;
+
+    // Test FindPtrSse2Unrolled across sizes 0..17
+    {
+        const void* big_ptrs[17]{};
+        for (int32_t i = 0; i < 17; ++i) {
+            big_ptrs[i] = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x10000ull + static_cast<uintptr_t>(i) * 0x101ull));
+        }
+        for (int32_t sz = 0; sz <= 17; ++sz) {
+            for (int32_t k = 0; k < sz; ++k) {
+                if (FindPtrSse2Unrolled(big_ptrs, sz, big_ptrs[k]) != k) return false;
+            }
+            if (FindPtrSse2Unrolled(big_ptrs, sz, reinterpret_cast<const void*>(0x999999ull)) != -1) return false;
+        }
+        if (FindPtrSse2Unrolled(ptrs, 9, reinterpret_cast<const void*>(0x3003ull)) != 2) return false;
+        if (FindPtrSse2Unrolled(nullptr, 4, reinterpret_cast<const void*>(0x1001ull)) != -1) return false;
+    }
+
+    // Test CappedPairKeyIndex grow/shrink and InsertFirst semantics
+    {
+        CappedPairKeyIndex cidx;
+        if (!cidx.Reset(512u)) return false;
+        for (int32_t i = 0; i < 400; ++i) {
+            if (!cidx.InsertFirst(static_cast<uint64_t>(i + 1), 0u, i)) return false;
+        }
+        if (cidx.Find(250u, 0u) != 249) return false;
+        if (!cidx.Reset(20u)) return false;
+        if (cidx.Find(250u, 0u) != -1) return false;
+        if (!cidx.InsertFirst(77u, 88u, 5)) return false;
+        if (!cidx.InsertFirst(77u, 88u, 99)) return false;
+        if (cidx.Find(77u, 88u) != 5) return false;
+    }
+
+    // Test DetourCAreaMatchEntries inline forward swap-remove order (D2-BUG-02)
+    {
+        struct FakeArea {
+            void* const* vtbl;
+            uint8_t pad[0x68]{};
+            uint64_t key70;
+            int32_t id;
+        };
+        static_assert(offsetof(FakeArea, key70) == 0x70u);
+
+        static int32_t s_deleted_ids[8]{};
+        static int32_t s_deleted_cnt = 0;
+        s_deleted_cnt = 0;
+        static auto fake_dtor = +[](void* raw, int32_t) noexcept {
+            auto* a = reinterpret_cast<FakeArea*>(raw);
+            if (s_deleted_cnt < 8) s_deleted_ids[s_deleted_cnt++] = a->id;
+        };
+        static void* const kFakeVtbl[1] = { reinterpret_cast<void*>(fake_dtor) };
+
+        FakeArea a[5]{};
+        // A0(k=100), A1(k=100 collides), A2(k=200), A3(k=300), A4(k=200 collides with A2)
+        // Inline forward swap-remove:
+        // i=0: A0 claims slot for k=100
+        // i=1: A1 collides -> swap A4 into slot 1, delete A1 -> [A0, A4, A2, A3]
+        // i=1: A4 claims slot for k=200!
+        // i=2: A2 collides with A4 -> swap A3 into slot 2, delete A2 -> [A0, A4, A3]
+        // i=2: A3 claims slot for k=300!
+        const uint64_t keys[5] = { 100u, 100u, 200u, 300u, 200u };
+        uint8_t* area_ptrs[5]{};
+        for (int i = 0; i < 5; ++i) {
+            a[i].vtbl  = kFakeVtbl;
+            a[i].key70 = keys[i];
+            a[i].id    = i;
+            area_ptrs[i] = reinterpret_cast<uint8_t*>(&a[i]);
+        }
+
+        alignas(8) uint8_t existing_hdr[0x18]{};
+        *reinterpret_cast<uint8_t***>(existing_hdr) = area_ptrs;
+        *reinterpret_cast<int32_t*>(existing_hdr + 0x0C) = 5;
+
+        std::vector<uint8_t> entries(16u * 0xC0u, 0u);
+        for (int j = 0; j < 16; ++j) {
+            uint64_t k0 = (j == 0) ? 100u : (j == 1) ? 200u : (j == 2) ? 300u : static_cast<uint64_t>(1000 + j);
+            std::memcpy(entries.data() + static_cast<size_t>(j) * 0xC0u, &k0, 8u);
+        }
+        alignas(8) uint8_t new_hdr[0x18]{};
+        *reinterpret_cast<uint8_t**>(new_hdr) = entries.data();
+        *reinterpret_cast<int32_t*>(new_hdr + 0x0C) = 16;
+
+        const auto saved_alt = g_fn_carea_resolve_alt;
+        g_fn_carea_resolve_alt = +[](void*, void*) noexcept -> void* { return nullptr; };
+        DetourCAreaMatchEntries(existing_hdr, nullptr, new_hdr);
+        g_fn_carea_resolve_alt = saved_alt;
+
+        const int32_t rem_sz = *reinterpret_cast<const int32_t*>(existing_hdr + 0x0C);
+        const uint8_t* slot1_area = *reinterpret_cast<uint8_t* const*>(entries.data() + 1u * 0xC0u + 0x10u);
+        if (rem_sz != 3 ||
+            area_ptrs[0] != reinterpret_cast<uint8_t*>(&a[0]) ||
+            area_ptrs[1] != reinterpret_cast<uint8_t*>(&a[4]) ||
+            area_ptrs[2] != reinterpret_cast<uint8_t*>(&a[3]) ||
+            slot1_area != reinterpret_cast<uint8_t*>(&a[4]) ||
+            s_deleted_cnt != 2 || s_deleted_ids[0] != 1 || s_deleted_ids[1] != 2) {
+            return false;
+        }
+    }
+
+    // Test EndBundleGuarded re-entrancy & underflow guards (D2-BUG-04)
+    {
+        const auto saved_end = g_fn_end_bundle;
+        const auto saved_pre = g_pre_theatre_flush;
+        const auto saved_rc1 = g_theatre_refcount;
+        const auto saved_rc2 = g_theatre_refcount2;
+        const auto saved_gs  = g_gamestate_slot;
+
+        static int32_t s_rc1 = 0, s_rc2 = 0;
+        static int32_t s_end_calls = 0;
+        static bool s_reentry_blocked = false;
+        static const uint8_t s_dummy_gs_byte = 1u;
+        static const uint8_t* s_dummy_gs_ptr = &s_dummy_gs_byte;
+
+        g_gamestate_slot    = &s_dummy_gs_ptr;
+        g_theatre_refcount  = &s_rc1;
+        g_theatre_refcount2 = &s_rc2;
+        g_fn_end_bundle     = +[]() { --s_rc1; --s_rc2; ++s_end_calls; };
+        g_pre_theatre_flush = +[]() { s_reentry_blocked = t_in_end_bundle; };
+
+        // Case 1: refcounts == 0 -> must NOT underflow or call g_fn_end_bundle
+        s_rc1 = 0; s_rc2 = 0; s_end_calls = 0; s_reentry_blocked = false;
+        EndBundleGuarded();
+        bool ok = (s_rc1 == 0 && s_rc2 == 0 && s_end_calls == 0);
+
+        // Case 2: refcounts == 1 -> pre-flush runs with t_in_end_bundle == true, then end_bundle once
+        s_rc1 = 1; s_rc2 = 1; s_end_calls = 0; s_reentry_blocked = false;
+        EndBundleGuarded();
+        ok = ok && (s_rc1 == 0 && s_rc2 == 0 && s_end_calls == 1 && s_reentry_blocked && !t_in_end_bundle);
+
+        g_fn_end_bundle     = saved_end;
+        g_pre_theatre_flush = saved_pre;
+        g_theatre_refcount  = saved_rc1;
+        g_theatre_refcount2 = saved_rc2;
+        g_gamestate_slot    = saved_gs;
+        if (!ok) return false;
+    }
 
     return true;
 }

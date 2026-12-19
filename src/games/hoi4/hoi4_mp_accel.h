@@ -35,7 +35,7 @@ struct MpAccelStats {
 class TransferWindowController {
 public:
     static constexpr size_t   kMaxSlots            = 64u;
-    static constexpr size_t   kRttRingSize         = 64u;
+    static constexpr size_t   kRttRingSize         = 256u;
     static constexpr size_t   kRttRingMask         = kRttRingSize - 1u;
     static constexpr uint32_t kVanillaMinWindow    = 8u;
     static constexpr uint32_t kHardMaxWindow       = 128u;
@@ -50,6 +50,7 @@ public:
         uint32_t  retransmit_rounds   = 0;
         double    last_progress_sec   = 0.0;
         int32_t   last_acked_total    = 0;
+        int32_t   bw_last_acked_total = 0;
         double    last_ack_sec        = 0.0;
         double    last_dispatch_sec   = 0.0;
         double    min_rtt_sec         = 0.05;
@@ -113,7 +114,7 @@ private:
 };
 
 bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg);
-void ShutdownMpAccel();
-MpAccelStats GetMpAccelStats();
+void ShutdownMpAccel(bool process_terminating = false);
+MpAccelStats GetMpAccelStats(bool process_terminating = false);
 
 }

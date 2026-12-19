@@ -31,6 +31,7 @@ set "VSLANG=1033"
 set "PDX_PGO_MODE=OFF"
 if /i "%~1"=="pgo-gen" set "PDX_PGO_MODE=GEN"
 if /i "%~1"=="pgo-opt" set "PDX_PGO_MODE=USE"
+if /i "%~1"=="pgo-use" set "PDX_PGO_MODE=USE"
 
 set "CMAKE_GEN=NMake Makefiles"
 where ninja >nul 2>&1

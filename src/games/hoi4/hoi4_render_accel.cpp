@@ -33,9 +33,9 @@ struct alignas(64) RenderStatShard {
     std::atomic<uint64_t> dec_cat_bucket_hits{0u};
     std::atomic<uint64_t> overlay_gather_hits{0u};
     std::atomic<uint64_t> loc_hash_hits{0u};
+    std::atomic<uint64_t> quadtree_calls{0u};
     std::atomic<uint64_t> quadtree_empty_skip{0u};
     std::atomic<uint64_t> att_node_hit{0u};
-    uint8_t               pad[8]{};
 };
 static_assert(sizeof(RenderStatShard) == 64u, "RenderStatShard must fit one 64B cache line");
 
@@ -44,7 +44,7 @@ std::atomic<uint32_t>       g_next_stat_shard{0u};
 std::atomic<uint32_t>       g_hooks_installed{0u};
 std::atomic<uint32_t>       g_hooks_failed{0u};
 alignas(64) std::atomic<uint32_t> g_session_epoch{1u};
-alignas(64) uint64_t              g_bdr_arg3_skip_cnt = 0u;
+alignas(64) std::atomic<uint64_t> g_bdr_arg3_skip_cnt{0u};
 alignas(64) std::atomic<uint64_t> g_bdr_hl_fast_cnt{0u};
 
 thread_local uint32_t t_stat_shard_id = 0xFFFFFFFFu;
@@ -59,7 +59,7 @@ __forceinline RenderStatShard& LocalStats() noexcept {
 }
 
 __forceinline void AddStat(std::atomic<uint64_t>& counter, uint64_t delta) noexcept {
-    counter.store(counter.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+    counter.fetch_add(delta, std::memory_order_relaxed);
 }
 
 __forceinline bool InstallOneInlineHook(uintptr_t base,
@@ -248,12 +248,15 @@ void* __fastcall DetourDecMgrDtor(void* self, uint32_t flags) noexcept {
 
 class DecisionCatBucketIndex {
 public:
+    static constexpr int32_t kMaxIndexedDecisions = 32767;
+
     struct Slot {
-        uint32_t  epoch   = 0u;
         uintptr_t cat_key = 0u;
-        int32_t   head    = -1;
-        int32_t   tail    = -1;
+        uint32_t  epoch   = 0u;
+        int16_t   head    = -1;
+        int16_t   tail    = -1;
     };
+    static_assert(sizeof(Slot) == 16u, "DecisionCatBucketIndex::Slot must be 16B (4 slots per cache line)");
 
     struct Node {
         uint8_t* dec  = nullptr;
@@ -269,6 +272,10 @@ public:
         dec_mgr_epoch_  = 0u;
         built_          = false;
         session_epoch_  = g_session_epoch.load(std::memory_order_acquire);
+    }
+
+    bool IsBuilt() const noexcept {
+        return built_;
     }
 
     bool Matches(const uint8_t* mgr,
@@ -300,14 +307,14 @@ public:
             return false;
         }
         Build(mgr, decisions, count, cat_off, dec_mgr_epoch, cur_sess, first_ptr, last_ptr);
-        return true;
+        return built_;
     }
 
     int32_t FindHead(uintptr_t cat_key) const noexcept {
-        if (!built_ || unique_cats_ == 0u || slots_.empty()) {
+        if (!built_ || unique_cats_ == 0u || !slots_ || slots_cap_ == 0u) {
             return -1;
         }
-        const uint32_t mask = static_cast<uint32_t>(slots_.size() - 1u);
+        const uint32_t mask = static_cast<uint32_t>(slots_cap_ - 1u);
         const uint32_t ep   = epoch_;
         uint32_t idx = HashKey(cat_key, mask);
         for (;;) {
@@ -316,14 +323,14 @@ public:
                 return -1;
             }
             if (s.cat_key == cat_key) {
-                return s.head;
+                return static_cast<int32_t>(s.head);
             }
             idx = (idx + 1u) & mask;
         }
     }
 
     const Node* Nodes() const noexcept {
-        return nodes_.data();
+        return nodes_.get();
     }
 
 private:
@@ -335,37 +342,52 @@ private:
                uint32_t cur_sess,
                const uint8_t* first_ptr,
                const uint8_t* last_ptr) noexcept {
-        cached_mgr_    = mgr;
-        cached_data_   = decisions;
-        cached_count_  = count;
-        cached_first_  = first_ptr;
-        cached_last_   = last_ptr;
-        dec_mgr_epoch_ = dec_mgr_epoch;
-        session_epoch_ = cur_sess;
-        built_         = true;
+        built_ = false;
+        if (count < 0 || count > kMaxIndexedDecisions) {
+            return;
+        }
 
-        if (slots_.empty()) {
-            slots_.resize(1024u);
+        if (!slots_ || slots_cap_ == 0u) {
+            auto* mem = new (std::nothrow) Slot[1024u]{};
+            if (!mem) return;
+            slots_.reset(mem);
+            slots_cap_ = 1024u;
             epoch_ = 1u;
         } else {
             ++epoch_;
             if (epoch_ == 0u) {
-                for (Slot& s : slots_) {
-                    s.epoch = 0u;
+                for (size_t i = 0u; i < slots_cap_; ++i) {
+                    slots_[i].epoch = 0u;
                 }
                 epoch_ = 1u;
             }
         }
         unique_cats_ = 0u;
 
-        if (count <= 0 || decisions == nullptr) {
-            nodes_.clear();
+        if (count == 0 || decisions == nullptr) {
+            cached_mgr_    = mgr;
+            cached_data_   = decisions;
+            cached_count_  = count;
+            cached_first_  = first_ptr;
+            cached_last_   = last_ptr;
+            dec_mgr_epoch_ = dec_mgr_epoch;
+            session_epoch_ = cur_sess;
+            built_         = true;
             return;
         }
 
-        nodes_.resize(static_cast<size_t>(count));
-        const uint32_t ep = epoch_;
+        if (static_cast<size_t>(count) > nodes_cap_) {
+            size_t new_ncap = (nodes_cap_ > 0u) ? nodes_cap_ : 256u;
+            while (new_ncap < static_cast<size_t>(count)) {
+                new_ncap *= 2u;
+            }
+            auto* nmem = new (std::nothrow) Node[new_ncap]{};
+            if (!nmem) return;
+            nodes_.reset(nmem);
+            nodes_cap_ = new_ncap;
+        }
 
+        const uint32_t ep = epoch_;
         for (int32_t i = 0; i < count; ++i) {
             if (i < count - 4) {
                 const uint8_t* const pf = decisions[i + 4];
@@ -382,30 +404,41 @@ private:
             }
 
             const uintptr_t cat = *reinterpret_cast<const uintptr_t*>(dec + cat_off);
-            if ((unique_cats_ + 1u) * 2u > static_cast<uint32_t>(slots_.size())) {
-                GrowSlots();
+            if ((unique_cats_ + 1u) * 2u > static_cast<uint32_t>(slots_cap_)) {
+                if (!GrowSlots()) {
+                    return;
+                }
             }
 
-            const uint32_t mask = static_cast<uint32_t>(slots_.size() - 1u);
+            const uint32_t mask = static_cast<uint32_t>(slots_cap_ - 1u);
             uint32_t idx = HashKey(cat, mask);
             for (;;) {
                 Slot& s = slots_[idx];
                 if (s.epoch != ep) {
                     s.epoch   = ep;
                     s.cat_key = cat;
-                    s.head    = i;
-                    s.tail    = i;
+                    s.head    = static_cast<int16_t>(i);
+                    s.tail    = static_cast<int16_t>(i);
                     ++unique_cats_;
                     break;
                 }
                 if (s.cat_key == cat) {
                     nodes_[static_cast<size_t>(s.tail)].next = i;
-                    s.tail = i;
+                    s.tail = static_cast<int16_t>(i);
                     break;
                 }
                 idx = (idx + 1u) & mask;
             }
         }
+
+        cached_mgr_    = mgr;
+        cached_data_   = decisions;
+        cached_count_  = count;
+        cached_first_  = first_ptr;
+        cached_last_   = last_ptr;
+        dec_mgr_epoch_ = dec_mgr_epoch;
+        session_epoch_ = cur_sess;
+        built_         = true;
     }
 
     static __forceinline uint32_t HashKey(uintptr_t key, uint32_t mask) noexcept {
@@ -416,24 +449,31 @@ private:
         return static_cast<uint32_t>(x) & mask;
     }
 
-    void GrowSlots() noexcept {
-        const size_t new_cap = slots_.size() * 2u;
-        std::vector<Slot> next_slots(new_cap);
+    bool GrowSlots() noexcept {
+        const size_t new_cap = slots_cap_ * 2u;
+        if (new_cap <= slots_cap_) return false;
+        auto* next_mem = new (std::nothrow) Slot[new_cap]{};
+        if (!next_mem) return false;
         const uint32_t mask = static_cast<uint32_t>(new_cap - 1u);
         const uint32_t ep   = epoch_;
-        for (const Slot& old_s : slots_) {
+        for (size_t i = 0u; i < slots_cap_; ++i) {
+            const Slot& old_s = slots_[i];
             if (old_s.epoch != ep) continue;
             uint32_t idx = HashKey(old_s.cat_key, mask);
-            while (next_slots[idx].epoch == ep) {
+            while (next_mem[idx].epoch == ep) {
                 idx = (idx + 1u) & mask;
             }
-            next_slots[idx] = old_s;
+            next_mem[idx] = old_s;
         }
-        slots_.swap(next_slots);
+        slots_.reset(next_mem);
+        slots_cap_ = new_cap;
+        return true;
     }
 
-    std::vector<Slot> slots_;
-    std::vector<Node> nodes_;
+    std::unique_ptr<Slot[]> slots_;
+    std::unique_ptr<Node[]> nodes_;
+    size_t            slots_cap_     = 0u;
+    size_t            nodes_cap_     = 0u;
     const uint8_t*    cached_mgr_    = nullptr;
     uint8_t* const*   cached_data_   = nullptr;
     const uint8_t*    cached_first_  = nullptr;
@@ -529,12 +569,29 @@ void __fastcall DetourDecisionCatAlertUpdate(uint8_t* cat_ui, uint8_t* icon_widg
         return;
     }
 
-    uint8_t* const* const decisions = *reinterpret_cast<uint8_t* const* const*>(dec_mgr + 0x38);
-    const int32_t count = *reinterpret_cast<const int32_t*>(dec_mgr + 0x44);
-
     const uint32_t cur_dec_ep = g_dec_mgr_epoch.load(std::memory_order_acquire);
     const uint32_t cur_sess   = g_session_epoch.load(std::memory_order_acquire);
+    if (g_dec_mgr_mutating.load(std::memory_order_acquire) != 0u) {
+        g_orig_decision_cat_alert_upd(cat_ui, icon_widget);
+        return;
+    }
+
+    uint8_t* const* const decisions = *reinterpret_cast<uint8_t* const* const*>(dec_mgr + 0x38);
+    const int32_t count = *reinterpret_cast<const int32_t*>(dec_mgr + 0x44);
+    if (count < 0 || count > DecisionCatBucketIndex::kMaxIndexedDecisions) {
+        g_orig_decision_cat_alert_upd(cat_ui, icon_widget);
+        return;
+    }
+
     t_dec_cat_index.EnsureBuilt(dec_mgr, decisions, count, g_off_decision_cat, cur_dec_ep, cur_sess);
+    if (!t_dec_cat_index.IsBuilt() ||
+        g_dec_mgr_mutating.load(std::memory_order_acquire) != 0u ||
+        g_dec_mgr_epoch.load(std::memory_order_acquire) != cur_dec_ep ||
+        g_session_epoch.load(std::memory_order_acquire) != cur_sess) {
+        t_dec_cat_index.Reset();
+        g_orig_decision_cat_alert_upd(cat_ui, icon_widget);
+        return;
+    }
 
     const uintptr_t want_cat = *reinterpret_cast<const uintptr_t*>(cat_ui + 0x608);
     int32_t idx = t_dec_cat_index.FindHead(want_cat);
@@ -626,9 +683,15 @@ bool ExtractDecisionAlertHelpers(uintptr_t base, const hoi4_sigs::ResolvedSigs& 
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(chk_fn + coff, 0x30u - coff);
         if (ins.len == 0u) break;
         if (!ins.has_rip_rel && ins.disp_size == 4u &&
+            ins.opcode_off >= 1u && ins.modrm_off > ins.opcode_off &&
             chk_fn[coff + ins.opcode_off] == 0x39u && ins.base_reg == 1u && ins.disp32 > 0) {
-            extracted_cat_off = static_cast<uint32_t>(ins.disp32);
-            break;
+            const uint8_t rex   = chk_fn[coff + ins.opcode_off - 1u];
+            const uint8_t modrm = chk_fn[coff + ins.modrm_off];
+            // Require REX.W (64-bit pointer compare), REX.R==0, and reg==2 (rdx = want_cat)
+            if ((rex & 0xFCu) == 0x48u && ((modrm >> 3) & 7u) == 2u) {
+                extracted_cat_off = static_cast<uint32_t>(ins.disp32);
+                break;
+            }
         }
         coff += ins.len;
     }
@@ -711,7 +774,7 @@ const char* __fastcall DetourLocFindByHash(const uint8_t* self, uint64_t hash64)
         g_loc_buf_field_off,
         g_loc_mutating,
         g_loc_epoch,
-        0u,
+        g_session_epoch.load(std::memory_order_acquire),
         [](const uint8_t* s, uint64_t h) noexcept -> const char* {
             return g_orig_loc_find_by_hash(s, h);
         },
@@ -1825,9 +1888,24 @@ struct LocatorCacheEntry {
     char           name_copy[48]{};
 };
 
-thread_local BoneCacheEntry    t_bone_cache[kAttCacheSlots]{};
-thread_local LocatorCacheEntry t_loc_cache[kAttCacheSlots]{};
-thread_local uint32_t          t_att_hit_batch = 0u;
+template <typename T, size_t kCount>
+struct TlsArrayBox {
+    T* ptr = nullptr;
+    TlsArrayBox() noexcept = default;
+    ~TlsArrayBox() noexcept { delete[] ptr; }
+    T* Get() noexcept {
+        if (!ptr) {
+            ptr = new (std::nothrow) T[kCount]{};
+        }
+        return ptr;
+    }
+    TlsArrayBox(const TlsArrayBox&) = delete;
+    TlsArrayBox& operator=(const TlsArrayBox&) = delete;
+};
+
+thread_local TlsArrayBox<BoneCacheEntry, kAttCacheSlots>    t_bone_cache;
+thread_local TlsArrayBox<LocatorCacheEntry, kAttCacheSlots> t_loc_cache;
+thread_local uint32_t                                       t_att_hit_batch = 0u;
 
 __forceinline void RecordAttHit() noexcept {
     if ((++t_att_hit_batch & 63u) == 0u) {
@@ -1847,25 +1925,26 @@ int32_t FindBoneByNameFast(const uint8_t* skel, const char* name, size_t len, ui
     }
 
     const uint32_t cur_sess = g_session_epoch.load(std::memory_order_acquire);
-    const uint32_t slot_idx = (MixPtrU32(skel) ^ nhash) & kAttCacheMask;
-    BoneCacheEntry& e = t_bone_cache[slot_idx];
+    BoneCacheEntry* const cache_arr = t_bone_cache.Get();
+    BoneCacheEntry* const e = cache_arr ? &cache_arr[(MixPtrU32(skel) ^ nhash) & kAttCacheMask] : nullptr;
 
-    if (e.session_epoch == cur_sess &&
-        e.skel == skel &&
-        e.base == base &&
-        e.count == count &&
-        e.name_hash == nhash &&
-        e.name_len == static_cast<uint16_t>(len)) {
-        if (e.result >= 0 && e.result < count) {
-            if (std::memcmp(base + static_cast<size_t>(e.result) * 0x20u, name, len + 1u) == 0) {
+    if (e &&
+        e->session_epoch == cur_sess &&
+        e->skel == skel &&
+        e->base == base &&
+        e->count == count &&
+        e->name_hash == nhash &&
+        e->name_len == static_cast<uint16_t>(len)) {
+        if (e->result >= 0 && e->result < count) {
+            if (std::memcmp(base + static_cast<size_t>(e->result) * 0x20u, name, len + 1u) == 0) {
                 RecordAttHit();
-                return e.result;
+                return e->result;
             }
-        } else if (e.result == -1) {
+        } else if (e->result == -1) {
             const uint64_t fq = ReadU64Unaligned(base);
             const uint64_t lq = ReadU64Unaligned(base + static_cast<size_t>(count - 1) * 0x20u);
-            if (e.first_q == fq && e.last_q == lq &&
-                (len == 0u || std::memcmp(e.name_copy, name, len) == 0)) {
+            if (e->first_q == fq && e->last_q == lq &&
+                (len == 0u || std::memcmp(e->name_copy, name, len) == 0)) {
                 RecordAttHit();
                 return -1;
             }
@@ -1882,16 +1961,18 @@ int32_t FindBoneByNameFast(const uint8_t* skel, const char* name, size_t len, ui
         }
     }
 
-    e.skel          = skel;
-    e.base          = base;
-    e.first_q       = ReadU64Unaligned(base);
-    e.last_q        = ReadU64Unaligned(base + static_cast<size_t>(count - 1) * 0x20u);
-    e.session_epoch = cur_sess;
-    e.name_hash     = nhash;
-    e.count         = count;
-    e.result        = found;
-    e.name_len      = static_cast<uint16_t>(len);
-    if (len > 0u) std::memcpy(e.name_copy, name, len);
+    if (e) {
+        e->skel          = skel;
+        e->base          = base;
+        e->first_q       = ReadU64Unaligned(base);
+        e->last_q        = ReadU64Unaligned(base + static_cast<size_t>(count - 1) * 0x20u);
+        e->session_epoch = cur_sess;
+        e->name_hash     = nhash;
+        e->count         = count;
+        e->result        = found;
+        e->name_len      = static_cast<uint16_t>(len);
+        if (len > 0u) std::memcpy(e->name_copy, name, len);
+    }
     return found;
 }
 
@@ -1922,38 +2003,42 @@ uint8_t __fastcall DetourFindLocatorOrBone(const uint8_t* mesh_type,
     const char* skel_base   = (skel_ptr && skel_cnt > 0) ? *reinterpret_cast<const char* const*>(skel_ptr + 0x10) : nullptr;
 
     const uint32_t cur_sess = g_session_epoch.load(std::memory_order_acquire);
-    const uint32_t slot_idx = (MixPtrU32(mesh_type) ^ nhash) & kAttCacheMask;
-    LocatorCacheEntry& e    = t_loc_cache[slot_idx];
+    LocatorCacheEntry* const loc_arr = t_loc_cache.Get();
+    LocatorCacheEntry* const e = loc_arr ? &loc_arr[(MixPtrU32(mesh_type) ^ nhash) & kAttCacheMask] : nullptr;
 
-    if (e.session_epoch == cur_sess &&
-        e.mesh_type == mesh_type &&
-        e.loc_data == loc_data &&
-        e.loc_cnt == loc_cnt &&
-        e.skel_ptr == skel_ptr &&
-        e.skel_base == skel_base &&
-        e.skel_cnt == skel_cnt &&
-        e.name_hash == nhash &&
-        e.name_len == static_cast<uint16_t>(len)) {
-        if (e.out_loc >= 0 && loc_data && e.out_loc < loc_cnt) {
-            if (MsvcStdStrEquals(loc_data + static_cast<size_t>(e.out_loc) * 0x70u, name, len)) {
-                *out_loc = e.out_loc;
+    if (e &&
+        e->session_epoch == cur_sess &&
+        e->mesh_type == mesh_type &&
+        e->loc_data == loc_data &&
+        e->loc_cnt == loc_cnt &&
+        e->skel_ptr == skel_ptr &&
+        e->skel_base == skel_base &&
+        e->skel_cnt == skel_cnt &&
+        e->name_hash == nhash &&
+        e->name_len == static_cast<uint16_t>(len)) {
+        if (e->out_loc >= 0 && loc_data && e->out_loc < loc_cnt) {
+            if (MsvcStdStrEquals(loc_data + static_cast<size_t>(e->out_loc) * 0x70u, name, len)) {
+                *out_loc = e->out_loc;
                 RecordAttHit();
                 return 1u;
             }
-        } else if (e.out_bone >= 0 && skel_base && e.out_bone < skel_cnt && len < 32u) {
-            if (std::memcmp(skel_base + static_cast<size_t>(e.out_bone) * 0x20u, name, len + 1u) == 0) {
-                *out_bone = e.out_bone;
+        } else if (e->out_bone >= 0 && skel_base && e->out_bone < skel_cnt && len < 32u) {
+            const uint64_t lfp0 = (loc_data && loc_cnt > 0) ? StdStrFingerprint(loc_data) : 0ULL;
+            const uint64_t lfpl = (loc_data && loc_cnt > 0) ? StdStrFingerprint(loc_data + static_cast<size_t>(loc_cnt - 1) * 0x70u) : 0ULL;
+            if (e->loc_fp0 == lfp0 && e->loc_fp_last == lfpl &&
+                std::memcmp(skel_base + static_cast<size_t>(e->out_bone) * 0x20u, name, len + 1u) == 0) {
+                *out_bone = e->out_bone;
                 RecordAttHit();
                 return 1u;
             }
-        } else if (e.out_loc == -1 && e.out_bone == -1 && len <= sizeof(e.name_copy)) {
+        } else if (e->out_loc == -1 && e->out_bone == -1 && len <= sizeof(e->name_copy)) {
             const uint64_t lfp0  = (loc_data && loc_cnt > 0) ? StdStrFingerprint(loc_data) : 0ULL;
             const uint64_t lfpl  = (loc_data && loc_cnt > 0) ? StdStrFingerprint(loc_data + static_cast<size_t>(loc_cnt - 1) * 0x70u) : 0ULL;
             const uint64_t sfp0  = (skel_base && skel_cnt > 0) ? ReadU64Unaligned(skel_base) : 0ULL;
             const uint64_t sfpl  = (skel_base && skel_cnt > 0) ? ReadU64Unaligned(skel_base + static_cast<size_t>(skel_cnt - 1) * 0x20u) : 0ULL;
-            if (e.loc_fp0 == lfp0 && e.loc_fp_last == lfpl &&
-                e.skel_fp0 == sfp0 && e.skel_fp_last == sfpl &&
-                (len == 0u || std::memcmp(e.name_copy, name, len) == 0)) {
+            if (e->loc_fp0 == lfp0 && e->loc_fp_last == lfpl &&
+                e->skel_fp0 == sfp0 && e->skel_fp_last == sfpl &&
+                (len == 0u || std::memcmp(e->name_copy, name, len) == 0)) {
                 RecordAttHit();
                 return 0u;
             }
@@ -1971,26 +2056,31 @@ uint8_t __fastcall DetourFindLocatorOrBone(const uint8_t* mesh_type,
         }
     }
     if (found_loc < 0 && skel_ptr) {
+        if (len >= 32u && !g_orig_find_bone_by_name && g_orig_find_locator_or_bone) {
+            return g_orig_find_locator_or_bone(mesh_type, name, out_bone, out_loc);
+        }
         found_bone = FindBoneByNameFast(skel_ptr, name, len, nhash);
     }
 
-    e.mesh_type     = mesh_type;
-    e.loc_data      = loc_data;
-    e.skel_ptr      = skel_ptr;
-    e.skel_base     = skel_base;
-    e.loc_fp0       = (loc_data && loc_cnt > 0) ? StdStrFingerprint(loc_data) : 0ULL;
-    e.loc_fp_last   = (loc_data && loc_cnt > 0) ? StdStrFingerprint(loc_data + static_cast<size_t>(loc_cnt - 1) * 0x70u) : 0ULL;
-    e.skel_fp0      = (skel_base && skel_cnt > 0) ? ReadU64Unaligned(skel_base) : 0ULL;
-    e.skel_fp_last  = (skel_base && skel_cnt > 0) ? ReadU64Unaligned(skel_base + static_cast<size_t>(skel_cnt - 1) * 0x20u) : 0ULL;
-    e.session_epoch = cur_sess;
-    e.name_hash     = nhash;
-    e.loc_cnt       = loc_cnt;
-    e.skel_cnt      = skel_cnt;
-    e.out_bone      = found_bone;
-    e.out_loc       = found_loc;
-    e.name_len      = static_cast<uint16_t>(len);
-    if (len > 0u && len <= sizeof(e.name_copy)) {
-        std::memcpy(e.name_copy, name, len);
+    if (e) {
+        e->mesh_type     = mesh_type;
+        e->loc_data      = loc_data;
+        e->skel_ptr      = skel_ptr;
+        e->skel_base     = skel_base;
+        e->loc_fp0       = (loc_data && loc_cnt > 0) ? StdStrFingerprint(loc_data) : 0ULL;
+        e->loc_fp_last   = (loc_data && loc_cnt > 0) ? StdStrFingerprint(loc_data + static_cast<size_t>(loc_cnt - 1) * 0x70u) : 0ULL;
+        e->skel_fp0      = (skel_base && skel_cnt > 0) ? ReadU64Unaligned(skel_base) : 0ULL;
+        e->skel_fp_last  = (skel_base && skel_cnt > 0) ? ReadU64Unaligned(skel_base + static_cast<size_t>(skel_cnt - 1) * 0x20u) : 0ULL;
+        e->session_epoch = cur_sess;
+        e->name_hash     = nhash;
+        e->loc_cnt       = loc_cnt;
+        e->skel_cnt      = skel_cnt;
+        e->out_bone      = found_bone;
+        e->out_loc       = found_loc;
+        e->name_len      = static_cast<uint16_t>(len);
+        if (len > 0u && len <= sizeof(e->name_copy)) {
+            std::memcpy(e->name_copy, name, len);
+        }
     }
 
     if (found_loc >= 0) {
@@ -2028,6 +2118,65 @@ __forceinline uint8_t EvalQuadTreeNodeVisible(const float* aabb, const uint8_t* 
     return (depth == 0) ? 1u : 0u;
 }
 
+struct HoistedFrustumSse2 {
+    __m128 px;
+    __m128 py;
+    __m128 pz;
+    __m128 pw;
+    __m128 mx;
+    __m128 my;
+    __m128 mz;
+    bool   valid = false;
+
+    void Load(const uint8_t* cam) noexcept {
+        if (!cam) {
+            valid = false;
+            return;
+        }
+        const float* const p = reinterpret_cast<const float*>(cam + 0x1B8);
+        __m128 r0 = _mm_loadu_ps(p + 0);
+        __m128 r1 = _mm_loadu_ps(p + 4);
+        __m128 r2 = _mm_loadu_ps(p + 8);
+        __m128 r3 = _mm_loadu_ps(p + 12);
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        px = r0;
+        py = r1;
+        pz = r2;
+        pw = r3;
+        const __m128 zero = _mm_setzero_ps();
+        mx = _mm_cmpgt_ps(px, zero);
+        my = _mm_cmpgt_ps(py, zero);
+        mz = _mm_cmpgt_ps(pz, zero);
+        valid = true;
+    }
+
+    __forceinline uint8_t EvalNodeVisible(const float* aabb, int32_t depth, uint8_t parent_vis) const noexcept {
+        if (parent_vis != 0u) {
+            if (!valid) return 1u;
+            const __m128 minx = _mm_set1_ps(aabb[0]);
+            const __m128 miny = _mm_set1_ps(aabb[1]);
+            const __m128 minz = _mm_set1_ps(aabb[2]);
+            const __m128 maxx = _mm_set1_ps(aabb[3]);
+            const __m128 maxy = _mm_set1_ps(aabb[4]);
+            const __m128 maxz = _mm_set1_ps(aabb[5]);
+
+            const __m128 vx = _mm_or_ps(_mm_and_ps(mx, minx), _mm_andnot_ps(mx, maxx));
+            const __m128 vy = _mm_or_ps(_mm_and_ps(my, miny), _mm_andnot_ps(my, maxy));
+            const __m128 vz = _mm_or_ps(_mm_and_ps(mz, minz), _mm_andnot_ps(mz, maxz));
+
+            // Exact IEEE-754 order matching scalar: ((py * vy + px * vx) + pz * vz) + plane[3]
+            const __m128 sum_yx = _mm_add_ps(_mm_mul_ps(py, vy), _mm_mul_ps(px, vx));
+            const __m128 sum_z  = _mm_add_ps(sum_yx, _mm_mul_ps(pz, vz));
+            const __m128 d      = _mm_add_ps(sum_z, pw);
+            const __m128 out    = _mm_cmpgt_ps(d, _mm_setzero_ps());
+            if (_mm_movemask_ps(out) == 0) {
+                return 1u;
+            }
+        }
+        return (depth == 0) ? 1u : 0u;
+    }
+};
+
 void __fastcall DetourEntityQuadTreeUpdate(int32_t node_idx,
                                            int32_t depth,
                                            const uint8_t* tree,
@@ -2036,40 +2185,93 @@ void __fastcall DetourEntityQuadTreeUpdate(int32_t node_idx,
                                            double dt,
                                            const uint8_t* cam,
                                            int32_t render_mask) noexcept {
-    if (tree && node_idx >= 0) {
-        const uint8_t* const nodes_base = *reinterpret_cast<const uint8_t* const*>(tree + 0x10);
-        if (nodes_base) {
-            const uint8_t* const node = nodes_base + static_cast<int64_t>(node_idx) * 0x30;
-            if (*reinterpret_cast<const int32_t*>(node + 0x24) <= 0) {
-                const uint32_t max_depth  = *reinterpret_cast<const uint32_t*>(tree);
-                const uint32_t next_depth = static_cast<uint32_t>(depth + 1);
-                static thread_local uint32_t tl_qt_skip = 0u;
-                if (next_depth >= max_depth) {
-                    if ((++tl_qt_skip & 255u) == 0u) {
-                        AddStat(LocalStats().quadtree_empty_skip, 256u);
-                    }
-                    return;
+    AddStat(LocalStats().quadtree_calls, 1u);
+
+    if (!tree || node_idx < 0 || depth < 0) {
+        g_orig_entity_quadtree_upd(node_idx, depth, tree, visible, sys, dt, cam, render_mask);
+        return;
+    }
+
+    const uint32_t max_depth = *reinterpret_cast<const uint32_t*>(tree);
+    if (max_depth == 0u || max_depth > 12u || static_cast<uint32_t>(depth) >= max_depth) {
+        g_orig_entity_quadtree_upd(node_idx, depth, tree, visible, sys, dt, cam, render_mask);
+        return;
+    }
+
+    const uint8_t* const nodes_base = *reinterpret_cast<const uint8_t* const*>(tree + 0x10);
+    const uint32_t max_nodes = ((1u << (2u * max_depth)) - 1u) / 3u;
+    if (!nodes_base || static_cast<uint32_t>(node_idx) >= max_nodes) {
+        g_orig_entity_quadtree_upd(node_idx, depth, tree, visible, sys, dt, cam, render_mask);
+        return;
+    }
+
+    const uint8_t* const root_node = nodes_base + static_cast<int64_t>(node_idx) * 0x30;
+    if (*reinterpret_cast<const int32_t*>(root_node + 0x24) > 0) {
+        g_orig_entity_quadtree_upd(node_idx, depth, tree, visible, sys, dt, cam, render_mask);
+        return;
+    }
+
+    static thread_local uint32_t tl_qt_skip = 0u;
+    if (static_cast<uint32_t>(depth) + 1u >= max_depth) {
+        if ((++tl_qt_skip & 255u) == 0u) {
+            AddStat(LocalStats().quadtree_empty_skip, 256u);
+        }
+        return;
+    }
+
+    HoistedFrustumSse2 frustum;
+    frustum.Load(cam);
+
+    struct QtFrame {
+        int32_t node_idx;
+        int32_t depth;
+        uint8_t visible;
+    };
+    constexpr uint32_t kQtStackCap = 64u; // 4-ary DFS for max_depth <= 12 needs at most 3*12 + 1 = 37 entries
+    QtFrame stack[kQtStackCap];
+    uint32_t sp = 0u;
+    stack[sp++] = { node_idx, depth, visible };
+
+    while (sp > 0u) {
+        const QtFrame cur = stack[--sp];
+        const uint8_t* const node = nodes_base + static_cast<int64_t>(cur.node_idx) * 0x30;
+        if (*reinterpret_cast<const int32_t*>(node + 0x24) > 0) {
+            g_orig_entity_quadtree_upd(cur.node_idx, cur.depth, tree, cur.visible, sys, dt, cam, render_mask);
+            continue;
+        }
+        const uint32_t next_depth = static_cast<uint32_t>(cur.depth) + 1u;
+        if (next_depth >= max_depth) {
+            if ((++tl_qt_skip & 255u) == 0u) {
+                AddStat(LocalStats().quadtree_empty_skip, 256u);
+            }
+            continue;
+        }
+        const uint8_t child_vis = frustum.EvalNodeVisible(
+            reinterpret_cast<const float*>(node), cur.depth, cur.visible);
+        const uint32_t base_child = static_cast<uint32_t>(cur.node_idx) * 4u + 1u;
+        const bool child_is_leaf = (next_depth + 1u >= max_depth);
+
+        // Push in reverse order (k = 3..0) so LIFO stack pops in exact vanilla order (0..3).
+        for (int32_t k = 3; k >= 0; --k) {
+            const uint32_t cu = base_child + static_cast<uint32_t>(k);
+            if (cu >= max_nodes) {
+                continue;
+            }
+            const int32_t c = static_cast<int32_t>(cu);
+            if (child_is_leaf &&
+                *reinterpret_cast<const int32_t*>(nodes_base + static_cast<int64_t>(c) * 0x30 + 0x24) <= 0) {
+                if ((++tl_qt_skip & 255u) == 0u) {
+                    AddStat(LocalStats().quadtree_empty_skip, 256u);
                 }
-                const uint8_t child_vis = EvalQuadTreeNodeVisible(
-                    reinterpret_cast<const float*>(node), cam, depth, visible);
-                const int32_t base_child = node_idx * 4 + 1;
-                const bool child_is_leaf = (next_depth + 1u >= max_depth);
-                for (int32_t k = 0; k < 4; ++k) {
-                    const int32_t c = base_child + k;
-                    if (child_is_leaf &&
-                        *reinterpret_cast<const int32_t*>(nodes_base + static_cast<int64_t>(c) * 0x30 + 0x24) <= 0) {
-                        if ((++tl_qt_skip & 255u) == 0u) {
-                            AddStat(LocalStats().quadtree_empty_skip, 256u);
-                        }
-                        continue;
-                    }
-                    DetourEntityQuadTreeUpdate(c, depth + 1, tree, child_vis, sys, dt, cam, render_mask);
-                }
-                return;
+                continue;
+            }
+            if (sp < kQtStackCap) {
+                stack[sp++] = { c, cur.depth + 1, child_vis };
+            } else {
+                g_orig_entity_quadtree_upd(c, cur.depth + 1, tree, child_vis, sys, dt, cam, render_mask);
             }
         }
     }
-    g_orig_entity_quadtree_upd(node_idx, depth, tree, visible, sys, dt, cam, render_mask);
 }
 
 bool TestAttachmentNodeLookupCache() noexcept {
@@ -2112,11 +2314,28 @@ bool TestAttachmentNodeLookupCache() noexcept {
     if (DetourFindLocatorOrBone(mesh, kLongLoc, &bone, &loc) != 1u || bone != -1 || loc != 1) return false;
     if (DetourFindLocatorOrBone(mesh, "Turret_Joint", &bone, &loc) != 1u || bone != 1 || loc != -1) return false;
     if (DetourFindLocatorOrBone(mesh, "Turret_Joint", &bone, &loc) != 1u || bone != 1 || loc != -1) return false;
+    // E-BUG-22: renaming a locator to match a cached bone name must invalidate the bone hit and return the locator
+    make_loc(locs + 0 * 0x70, "Turret_Joint");
+    if (DetourFindLocatorOrBone(mesh, "Turret_Joint", &bone, &loc) != 1u || bone != -1 || loc != 0) return false;
+    make_loc(locs + 0 * 0x70, "root_loc");
     if (DetourFindLocatorOrBone(mesh, "nonexistent_node", &bone, &loc) != 0u || bone != -1 || loc != -1) return false;
     if (DetourFindLocatorOrBone(mesh, "nonexistent_node", &bone, &loc) != 0u || bone != -1 || loc != -1) return false;
     make_loc(locs + 1 * 0x70, "renamed_loc");
     make_loc(locs + 2 * 0x70, kLongLoc);
     if (DetourFindLocatorOrBone(mesh, kLongLoc, &bone, &loc) != 1u || bone != -1 || loc != 2) return false;
+    // E-BUG-22: len >= 32 without FindBoneByName hook must fall back to g_orig_find_locator_or_bone
+    {
+        const auto saved_orig_loc  = g_orig_find_locator_or_bone;
+        const auto saved_orig_bone = g_orig_find_bone_by_name;
+        g_orig_find_bone_by_name = nullptr;
+        g_orig_find_locator_or_bone = +[](const uint8_t*, const char*, int32_t* ob, int32_t* ol) noexcept -> uint8_t {
+            *ob = 7; *ol = -1; return 1u;
+        };
+        const uint8_t r = DetourFindLocatorOrBone(mesh, "very_long_bone_name_exceeding_32_characters_here", &bone, &loc);
+        g_orig_find_locator_or_bone = saved_orig_loc;
+        g_orig_find_bone_by_name    = saved_orig_bone;
+        if (r != 1u || bone != 7 || loc != -1) return false;
+    }
     if (DetourFindBoneByName(skel, "Barrel_End") != 2) return false;
     if (DetourFindBoneByName(skel, "Barrel_End") != 2) return false;
     std::memcpy(bones + 2 * 0x20, "Other_Bone", 11u);
@@ -2126,13 +2345,12 @@ bool TestAttachmentNodeLookupCache() noexcept {
 
 bool TestEntityQuadTreeEmptyBypass() noexcept {
     static uint32_t s_orig_calls = 0u;
-    static int32_t  s_seen_node  = -1;
+    static int32_t  s_seen_nodes[8]{};
     s_orig_calls = 0u;
-    s_seen_node  = -1;
     const auto saved = g_orig_entity_quadtree_upd;
     g_orig_entity_quadtree_upd = +[](int32_t idx, int32_t, const uint8_t*, uint8_t, void*, double, const uint8_t*, int32_t) noexcept {
+        if (s_orig_calls < 8u) s_seen_nodes[s_orig_calls] = idx;
         ++s_orig_calls;
-        s_seen_node = idx;
     };
 
     alignas(16) uint8_t nodes[5 * 0x30]{};
@@ -2141,9 +2359,78 @@ bool TestEntityQuadTreeEmptyBypass() noexcept {
     *reinterpret_cast<uint32_t*>(tree + 0x00) = 2u;
     *reinterpret_cast<uint8_t**>(tree + 0x10) = nodes;
 
+    RenderAccelStats st_before{};
+    GetRenderAccelStats(st_before);
     DetourEntityQuadTreeUpdate(0, 0, tree, 1u, nullptr, 0.016, nullptr, 0);
+    RenderAccelStats st_after{};
+    GetRenderAccelStats(st_after);
+    if (s_orig_calls != 1u || s_seen_nodes[0] != 3 || st_after.quadtree_calls <= st_before.quadtree_calls) {
+        g_orig_entity_quadtree_upd = saved;
+        return false;
+    }
+
+    // E-BUG-16: invalid max_depth (>12) or negative depth must fall back cleanly to g_orig_entity_quadtree_upd
+    s_orig_calls = 0u;
+    *reinterpret_cast<uint32_t*>(tree + 0x00) = 20u;
+    DetourEntityQuadTreeUpdate(0, 0, tree, 1u, nullptr, 0.016, nullptr, 0);
+    if (s_orig_calls != 1u || s_seen_nodes[0] != 0) {
+        g_orig_entity_quadtree_upd = saved;
+        return false;
+    }
+
+    // E-OPT-06: verify HoistedFrustumSse2 bit-exact parity with scalar EvalQuadTreeNodeVisible
+    alignas(4) uint8_t cam_unaligned[0x200 + 4]{};
+    uint8_t* const cam = cam_unaligned + 4; // intentionally not 16B aligned
+    float* const planes = reinterpret_cast<float*>(cam + 0x1B8);
+    const float kTestPlanes[16] = {
+         1.0f,  0.0f,  0.0f, -10.0f,
+        -1.0f,  0.0f,  0.0f, -10.0f,
+        -0.0f,  0.5f, -0.25f, -2.0f,
+         0.25f, -0.5f,  1.0f, -5.0f
+    };
+    std::memcpy(planes, kTestPlanes, sizeof(kTestPlanes));
+    HoistedFrustumSse2 hoisted;
+    hoisted.Load(cam);
+
+    const float aabbs[4][6] = {
+        { -5.0f, -5.0f, -5.0f,  5.0f,  5.0f,  5.0f },
+        { 15.0f,  0.0f,  0.0f, 20.0f,  2.0f,  2.0f },
+        { -20.0f, -20.0f, -20.0f, -15.0f, -15.0f, -15.0f },
+        { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 1.0f, 1.0f, 1.0f }
+    };
+    for (int i = 0; i < 4; ++i) {
+        for (int d = 0; d <= 1; ++d) {
+            for (uint8_t pv = 0u; pv <= 1u; ++pv) {
+                const uint8_t ref = EvalQuadTreeNodeVisible(aabbs[i], cam, d, pv);
+                const uint8_t sse = hoisted.EvalNodeVisible(aabbs[i], d, pv);
+                if (ref != sse) {
+                    g_orig_entity_quadtree_upd = saved;
+                    return false;
+                }
+            }
+        }
+    }
+
+    // E-OPT-06: deep 6-level quadtree (1365 nodes) exercises iterative stack (>16 frames) & exact child order
+    {
+        constexpr uint32_t kDeepLevels = 6u;
+        constexpr uint32_t kDeepNodes  = ((1u << (2u * kDeepLevels)) - 1u) / 3u;
+        std::vector<uint8_t> deep_nodes(static_cast<size_t>(kDeepNodes) * 0x30u, 0u);
+        // Mark two leaves at depth 5: indices 341 (leftmost) and 1364 (rightmost)
+        *reinterpret_cast<int32_t*>(deep_nodes.data() + static_cast<size_t>(341u) * 0x30u + 0x24u)  = 1;
+        *reinterpret_cast<int32_t*>(deep_nodes.data() + static_cast<size_t>(1364u) * 0x30u + 0x24u) = 1;
+        *reinterpret_cast<uint32_t*>(tree + 0x00) = kDeepLevels;
+        *reinterpret_cast<uint8_t**>(tree + 0x10) = deep_nodes.data();
+        s_orig_calls = 0u;
+        DetourEntityQuadTreeUpdate(0, 0, tree, 1u, nullptr, 0.016, nullptr, 0);
+        if (s_orig_calls != 2u || s_seen_nodes[0] != 341 || s_seen_nodes[1] != 1364) {
+            g_orig_entity_quadtree_upd = saved;
+            return false;
+        }
+    }
+
     g_orig_entity_quadtree_upd = saved;
-    return (s_orig_calls == 1u && s_seen_node == 3);
+    return true;
 }
 
 struct BdrPdxArrU16 {
@@ -2154,23 +2441,112 @@ struct BdrPdxArrU16 {
 };
 static_assert(sizeof(BdrPdxArrU16) == 24u, "BdrPdxArrU16 must be 24B");
 
-struct TlsBorderHlMask {
-    uint32_t              mask[65536]{};
-    std::vector<uint16_t> dirty;
-    uint32_t              batch_hits = 0u;
-    bool                  active     = false;
+struct BorderHlData {
+    uint32_t mask[65536]{};
+    uint16_t dirty[65536]{};
+    uint32_t dirty_count = 0u;
+    uint32_t batch_hits  = 0u;
+    bool     active      = false;
 };
-thread_local TlsBorderHlMask t_bdr_hl;
+
+struct TlsBorderHlBox {
+    BorderHlData* ptr = nullptr;
+    TlsBorderHlBox() noexcept = default;
+    ~TlsBorderHlBox() noexcept { delete ptr; }
+    BorderHlData* Get() noexcept {
+        if (!ptr) {
+            ptr = new (std::nothrow) BorderHlData();
+        }
+        return ptr;
+    }
+    BorderHlData* Peek() const noexcept { return ptr; }
+    TlsBorderHlBox(const TlsBorderHlBox&) = delete;
+    TlsBorderHlBox& operator=(const TlsBorderHlBox&) = delete;
+};
+thread_local TlsBorderHlBox t_bdr_hl;
+
+// Single-owner fast publication for inline leaf stub HOI4_BorderHlFastLookup:
+// g_bdr_hl_owner_mask is published once before g_bdr_hl_owner_tid (immutable thereafter).
+// g_bdr_hl_owner_active is mutated only by the owner thread (0 when disabled/invalid, 1 when valid).
+alignas(64) std::atomic<uint32_t> g_bdr_hl_owner_tid{0u};
+alignas(64) std::atomic<uint32_t> g_bdr_hl_owner_active{0u};
+alignas(64) const uint32_t*       g_bdr_hl_owner_mask = nullptr;
+BorderHlData*                     g_bdr_hl_owner_data = nullptr;
+std::atomic<uint32_t>             g_bdr_hl_owner_init_lock{0u};
+
+struct alignas(64) BdrP3Mailbox {
+    const BdrPdxArrU16*   arrs      = nullptr; // +0x00
+    int32_t               count     = 0;       // +0x08
+    int32_t               p3_cnt    = 0;       // +0x0C
+    uint64_t              saved_rdx = 0ULL;    // +0x10
+    std::atomic<uint32_t> lock{0u};            // +0x18
+    uint8_t               enable    = 0u;      // +0x1C
+    uint8_t               pad[3]{};            // +0x1D..0x1F
+};
+static_assert(offsetof(BdrP3Mailbox, arrs)      == 0x00u, "BdrP3Mailbox::arrs offset");
+static_assert(offsetof(BdrP3Mailbox, count)     == 0x08u, "BdrP3Mailbox::count offset");
+static_assert(offsetof(BdrP3Mailbox, p3_cnt)    == 0x0Cu, "BdrP3Mailbox::p3_cnt offset");
+static_assert(offsetof(BdrP3Mailbox, saved_rdx) == 0x10u, "BdrP3Mailbox::saved_rdx offset");
+static_assert(offsetof(BdrP3Mailbox, lock)      == 0x18u, "BdrP3Mailbox::lock offset");
+static_assert(offsetof(BdrP3Mailbox, enable)    == 0x1Cu, "BdrP3Mailbox::enable offset");
+static_assert(sizeof(std::atomic<uint32_t>) == 4u, "atomic<uint32_t> must be 4B");
+
+alignas(64) BdrP3Mailbox g_bdr_p3_mbox{};
+
+BorderHlData* AcquireThreadBorderHlData(bool& out_is_owner, bool allocate_if_missing) noexcept {
+    const uint32_t tid = static_cast<uint32_t>(GetCurrentThreadId());
+    uint32_t owner_tid = g_bdr_hl_owner_tid.load(std::memory_order_acquire);
+    if (owner_tid == 0u && allocate_if_missing && tid != 0u) {
+        if (g_bdr_hl_owner_init_lock.exchange(1u, std::memory_order_acq_rel) == 0u) {
+            owner_tid = g_bdr_hl_owner_tid.load(std::memory_order_relaxed);
+            if (owner_tid == 0u) {
+                auto* mem = new (std::nothrow) BorderHlData();
+                if (mem) {
+                    g_bdr_hl_owner_data = mem;
+                    g_bdr_hl_owner_mask = mem->mask;
+                    g_bdr_hl_owner_tid.store(tid, std::memory_order_release);
+                    owner_tid = tid;
+                }
+            }
+            g_bdr_hl_owner_init_lock.store(0u, std::memory_order_release);
+        } else {
+            owner_tid = g_bdr_hl_owner_tid.load(std::memory_order_acquire);
+        }
+    }
+    if (owner_tid != 0u && owner_tid == tid && g_bdr_hl_owner_data != nullptr) {
+        out_is_owner = true;
+        return g_bdr_hl_owner_data;
+    }
+    out_is_owner = false;
+    return allocate_if_missing ? t_bdr_hl.Get() : t_bdr_hl.Peek();
+}
 
 void __fastcall BuildBorderHighlightMask(const BdrPdxArrU16* arrs, int32_t count) noexcept {
-    for (uint16_t p : t_bdr_hl.dirty) {
-        t_bdr_hl.mask[p] = 0u;
-    }
-    t_bdr_hl.dirty.clear();
-    if (!arrs || count <= 0 || count > 32) {
-        t_bdr_hl.active = false;
+    bool is_owner = false;
+    const bool want_build = (arrs != nullptr && count > 0 && count <= 32);
+    BorderHlData* const data = AcquireThreadBorderHlData(is_owner, want_build);
+    if (!data) {
+        if (is_owner) {
+            g_bdr_hl_owner_active.store(0u, std::memory_order_release);
+        }
         return;
     }
+
+    const uint32_t prev_dirty = data->dirty_count;
+    for (uint32_t i = 0u; i < prev_dirty; ++i) {
+        data->mask[data->dirty[i]] = 0u;
+    }
+    data->dirty_count = 0u;
+
+    if (!want_build) {
+        data->active = false;
+        if (is_owner) {
+            g_bdr_hl_owner_active.store(0u, std::memory_order_release);
+        }
+        return;
+    }
+
+    uint32_t dc = 0u;
     for (int32_t k = 0; k < count; ++k) {
         const uint16_t* const pdata = arrs[k].data;
         const int32_t sz = arrs[k].size;
@@ -2178,25 +2554,178 @@ void __fastcall BuildBorderHighlightMask(const BdrPdxArrU16* arrs, int32_t count
         const uint32_t bit = 1u << static_cast<uint32_t>(k);
         for (int32_t i = 0; i < sz; ++i) {
             const uint16_t pid = pdata[i];
-            if (t_bdr_hl.mask[pid] == 0u) {
-                t_bdr_hl.dirty.push_back(pid);
+            const uint32_t old = data->mask[pid];
+            if (old == 0u && dc < 65536u) {
+                data->dirty[dc++] = pid;
             }
-            t_bdr_hl.mask[pid] |= bit;
+            data->mask[pid] = old | bit;
         }
     }
-    t_bdr_hl.active = true;
+    data->dirty_count = dc;
+    data->active = true;
+    if (is_owner) {
+        g_bdr_hl_owner_active.store(1u, std::memory_order_release);
+    }
+}
+
+void __fastcall BuildBorderHighlightMaskTramp() noexcept {
+    const BdrPdxArrU16* const arrs = g_bdr_p3_mbox.arrs;
+    const int32_t count            = g_bdr_p3_mbox.count;
+    const int32_t p3_cnt           = g_bdr_p3_mbox.p3_cnt;
+    const uint8_t enable           = g_bdr_p3_mbox.enable;
+    g_bdr_p3_mbox.lock.store(0u, std::memory_order_release);
+
+    if (enable == 0u || p3_cnt <= 0 || count <= 0 || count > 32) {
+        BuildBorderHighlightMask(nullptr, 0);
+        return;
+    }
+    BuildBorderHighlightMask(arrs, count);
 }
 
 int32_t __fastcall LookupBorderHighlightDiff(uint32_t prov_a, uint32_t prov_b) noexcept {
-    if (++t_bdr_hl.batch_hits >= 256u) {
-        g_bdr_hl_fast_cnt.fetch_add(t_bdr_hl.batch_hits, std::memory_order_relaxed);
-        t_bdr_hl.batch_hits = 0u;
+    bool is_owner = false;
+    BorderHlData* const data = AcquireThreadBorderHlData(is_owner, false);
+    if (!data || !data->active) {
+        return -1;
     }
-    const uint32_t diff = t_bdr_hl.mask[prov_a & 0xFFFFu] ^ t_bdr_hl.mask[prov_b & 0xFFFFu];
+    if (++data->batch_hits >= 256u) {
+        g_bdr_hl_fast_cnt.fetch_add(data->batch_hits, std::memory_order_relaxed);
+        data->batch_hits = 0u;
+    }
+    const uint32_t diff = data->mask[prov_a & 0xFFFFu] ^ data->mask[prov_b & 0xFFFFu];
     if (!diff) return -1;
     unsigned long idx = 0;
     _BitScanForward(&idx, diff);
     return static_cast<int32_t>(idx);
+}
+
+bool EmitRel32JmpChecked(uint8_t* buf, size_t pos, uintptr_t stub_base, uintptr_t target) noexcept {
+    const int64_t rel = static_cast<int64_t>(target) - static_cast<int64_t>(stub_base + pos + 5u);
+    if (rel < -0x7FFF0000LL || rel > 0x7FFF0000LL) return false;
+    buf[pos] = 0xE9u;
+    const int32_t r32 = static_cast<int32_t>(rel);
+    std::memcpy(buf + pos + 1u, &r32, 4u);
+    return true;
+}
+
+bool EmitBorderP3Stub(uint8_t* stub_p3,
+                      uintptr_t sb,
+                      uintptr_t p3_site,
+                      uintptr_t wrapper_addr,
+                      size_t& out_len) noexcept {
+    static constexpr uint8_t kExpP3[5] = { 0x48, 0x63, 0x44, 0x24, 0x38 };
+    size_t pos = 0u;
+
+    // Only uses rax (dead at p3_site, overwritten immediately by kExpP3 `movsxd rax, [rsp+0x38]`).
+    // Never modifies rsp before calling wrapper_addr (EmitLtcgSafeLeafWrapper preserves rcx..r11, xmm0..5 with exact UNWIND_INFO).
+    const uintptr_t mbox_addr = reinterpret_cast<uintptr_t>(&g_bdr_p3_mbox);
+    stub_p3[pos++] = 0x48u; stub_p3[pos++] = 0xB8u;
+    std::memcpy(stub_p3 + pos, &mbox_addr, 8u); pos += 8u;
+
+    static constexpr uint8_t kMboxFill[] = {
+        0xF0, 0x0F, 0xBA, 0x68, 0x18, 0x00, // lock bts dword ptr [rax+0x18], 0
+        0x73, 0x04,                         // jnc +4
+        0xF3, 0x90,                         // pause
+        0xEB, 0xF4,                         // jmp -12 (back to lock bts)
+        0x4C, 0x89, 0x28,                   // mov [rax+0x00], r13
+        0x48, 0x89, 0x50, 0x10,             // mov [rax+0x10], rdx
+        0x8B, 0x55, 0xA0,                   // mov edx, [rbp-0x60]
+        0x89, 0x50, 0x08,                   // mov [rax+0x08], edx
+        0x8B, 0x54, 0x24, 0x38,             // mov edx, [rsp+0x38]
+        0x89, 0x50, 0x0C,                   // mov [rax+0x0C], edx
+        0x0F, 0xB6, 0x54, 0x24, 0x30,       // movzx edx, byte ptr [rsp+0x30]
+        0x88, 0x50, 0x1C,                   // mov [rax+0x1C], dl
+        0x48, 0x8B, 0x50, 0x10,             // mov rdx, [rax+0x10]
+        0x48, 0xB8                          // mov rax, wrapper_addr
+    };
+    std::memcpy(stub_p3 + pos, kMboxFill, sizeof(kMboxFill)); pos += sizeof(kMboxFill);
+    std::memcpy(stub_p3 + pos, &wrapper_addr, 8u); pos += 8u;
+    stub_p3[pos++] = 0xFFu; stub_p3[pos++] = 0xD0u; // call rax (wrapper saves/restores all volatiles + XMM0..5)
+
+    std::memcpy(stub_p3 + pos, kExpP3, sizeof(kExpP3)); pos += sizeof(kExpP3);
+    if (!EmitRel32JmpChecked(stub_p3, pos, sb, p3_site + 5u)) {
+        return false;
+    }
+    pos += 5u;
+    out_len = pos;
+    return true;
+}
+
+bool EmitBorderHlLookupStub(uint8_t* stub_hl,
+                            uintptr_t sb,
+                            uintptr_t hl_site,
+                            uintptr_t hl_hit,
+                            uintptr_t hl_miss,
+                            size_t& out_len) noexcept {
+    static constexpr uint8_t kExpHl[7] = { 0x49, 0x63, 0xC2, 0x4C, 0x8D, 0x04, 0x40 };
+    size_t pos = 0u;
+
+    // Pure leaf inline lookup (zero calls, zero stack changes, zero XMM clobber, preserves r10/r11/edi/r12/r13/rsi/r9).
+    // Only uses dead scratch registers rax, rcx, r8 (and writes edx on hl_hit only).
+    stub_hl[pos++] = 0x41u; stub_hl[pos++] = 0x83u; stub_hl[pos++] = 0xFCu; stub_hl[pos++] = 0x20u; // cmp r12d, 0x20
+    stub_hl[pos++] = 0x77u; const size_t fix_ja = pos++;                                           // ja lbl_van
+
+    const uintptr_t active_addr = reinterpret_cast<uintptr_t>(&g_bdr_hl_owner_active);
+    stub_hl[pos++] = 0x48u; stub_hl[pos++] = 0xB8u;
+    std::memcpy(stub_hl + pos, &active_addr, 8u); pos += 8u;
+    stub_hl[pos++] = 0x83u; stub_hl[pos++] = 0x38u; stub_hl[pos++] = 0x00u;                        // cmp dword ptr [rax], 0
+    stub_hl[pos++] = 0x74u; const size_t fix_je_act = pos++;                                       // je lbl_van
+
+    static constexpr uint8_t kReadTid[] = { 0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00 };      // mov eax, gs:[0x48]
+    std::memcpy(stub_hl + pos, kReadTid, sizeof(kReadTid)); pos += sizeof(kReadTid);
+    const uintptr_t tid_addr = reinterpret_cast<uintptr_t>(&g_bdr_hl_owner_tid);
+    stub_hl[pos++] = 0x48u; stub_hl[pos++] = 0xB9u;
+    std::memcpy(stub_hl + pos, &tid_addr, 8u); pos += 8u;
+    stub_hl[pos++] = 0x39u; stub_hl[pos++] = 0x01u;                                                // cmp [rcx], eax
+    stub_hl[pos++] = 0x75u; const size_t fix_jne_tid = pos++;                                      // jne lbl_van
+
+    const uintptr_t mask_ptr_addr = reinterpret_cast<uintptr_t>(&g_bdr_hl_owner_mask);
+    stub_hl[pos++] = 0x49u; stub_hl[pos++] = 0xB8u;
+    std::memcpy(stub_hl + pos, &mask_ptr_addr, 8u); pos += 8u;
+    stub_hl[pos++] = 0x4Du; stub_hl[pos++] = 0x8Bu; stub_hl[pos++] = 0x00u;                        // mov r8, [r8]
+    stub_hl[pos++] = 0x4Du; stub_hl[pos++] = 0x85u; stub_hl[pos++] = 0xC0u;                        // test r8, r8
+    stub_hl[pos++] = 0x74u; const size_t fix_je_mask = pos++;                                      // je lbl_van
+
+    static constexpr uint8_t kMaskDiff[] = {
+        0x41, 0x0F, 0xB7, 0xC3, // movzx eax, r11w
+        0x41, 0x8B, 0x04, 0x80, // mov   eax, dword ptr [r8 + rax*4]
+        0x0F, 0xB7, 0xCF,       // movzx ecx, di
+        0x41, 0x33, 0x04, 0x88  // xor   eax, dword ptr [r8 + rcx*4]
+    };
+    std::memcpy(stub_hl + pos, kMaskDiff, sizeof(kMaskDiff)); pos += sizeof(kMaskDiff);
+
+    const uintptr_t cnt_addr = reinterpret_cast<uintptr_t>(&g_bdr_hl_fast_cnt);
+    stub_hl[pos++] = 0x49u; stub_hl[pos++] = 0xB8u;
+    std::memcpy(stub_hl + pos, &cnt_addr, 8u); pos += 8u;
+    stub_hl[pos++] = 0x49u; stub_hl[pos++] = 0xFFu; stub_hl[pos++] = 0x00u;                        // inc qword ptr [r8] (single owner thread)
+
+    static constexpr uint8_t kBsfBranch[] = {
+        0x0F, 0xBC, 0xC0,       // bsf eax, eax (ZF=1 iff diff==0)
+        0x74, 0x08,             // jz lbl_miss (+8 skips lea + jmp)
+        0x8D, 0x50, 0x0A        // lea edx, [rax + 0x0A]
+    };
+    std::memcpy(stub_hl + pos, kBsfBranch, sizeof(kBsfBranch)); pos += sizeof(kBsfBranch);
+
+    bool ok_emit = EmitRel32JmpChecked(stub_hl, pos, sb, hl_hit);
+    pos += 5u;
+    ok_emit = ok_emit && EmitRel32JmpChecked(stub_hl, pos, sb, hl_miss);
+    pos += 5u;
+
+    const size_t lbl_van = pos;
+    auto patch_rel8 = [&](size_t disp_pos) noexcept -> bool {
+        const int64_t rel = static_cast<int64_t>(lbl_van) - static_cast<int64_t>(disp_pos + 1u);
+        if (rel < -128 || rel > 127) return false;
+        stub_hl[disp_pos] = static_cast<uint8_t>(static_cast<int8_t>(rel));
+        return true;
+    };
+    ok_emit = ok_emit && patch_rel8(fix_ja) && patch_rel8(fix_je_act) &&
+              patch_rel8(fix_jne_tid) && patch_rel8(fix_je_mask);
+
+    std::memcpy(stub_hl + pos, kExpHl, sizeof(kExpHl)); pos += sizeof(kExpHl);
+    ok_emit = ok_emit && EmitRel32JmpChecked(stub_hl, pos, sb, hl_site + 7u);
+    pos += 5u;
+    out_len = pos;
+    return ok_emit;
 }
 
 bool InstallUpdateBordersE2Stubs(uintptr_t base,
@@ -2204,15 +2733,6 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
                                  uint32_t& hooks_installed) noexcept {
     if (!sigs.rva_update_borders_fn || sigs.near_update_borders_fn < 5u) return false;
     bool any = false;
-
-    auto emit_jmp32 = [](uint8_t* buf, size_t pos, uintptr_t stub_base, uintptr_t target) noexcept -> bool {
-        const int64_t rel = static_cast<int64_t>(target) - static_cast<int64_t>(stub_base + pos + 5u);
-        if (rel < -0x7FFF0000LL || rel > 0x7FFF0000LL) return false;
-        buf[pos] = 0xE9u;
-        const int32_t r32 = static_cast<int32_t>(rel);
-        std::memcpy(buf + pos + 1u, &r32, 4u);
-        return true;
-    };
 
     if (sigs.rva_bdr_arg3_entry && sigs.rva_bdr_arg3_skip) {
         const uintptr_t site = base + sigs.rva_bdr_arg3_entry;
@@ -2252,15 +2772,15 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
                 const uintptr_t ctr_addr = reinterpret_cast<uintptr_t>(&g_bdr_arg3_skip_cnt);
                 stub[pos++] = 0x48u; stub[pos++] = 0xB9u;
                 std::memcpy(stub + pos, &ctr_addr, 8u); pos += 8u;
-                stub[pos++] = 0x48u; stub[pos++] = 0xFFu; stub[pos++] = 0x01u;
-                bool ok_emit = emit_jmp32(stub, pos, sb, skip);
+                stub[pos++] = 0xF0u; stub[pos++] = 0x48u; stub[pos++] = 0xFFu; stub[pos++] = 0x01u; // lock inc qword ptr [rcx]
+                bool ok_emit = EmitRel32JmpChecked(stub, pos, sb, skip);
                 pos += 5u;
 
                 const size_t lbl_found = pos;
                 stub[fix_jne_found] = static_cast<uint8_t>(static_cast<int8_t>(
                     static_cast<int64_t>(lbl_found) - static_cast<int64_t>(fix_jne_found + 1u)));
                 stub[pos++] = 0x48u; stub[pos++] = 0x89u; stub[pos++] = 0xCFu;
-                ok_emit = ok_emit && emit_jmp32(stub, pos, sb, site + 9u);
+                ok_emit = ok_emit && EmitRel32JmpChecked(stub, pos, sb, site + 9u);
 
                 if (ok_emit && eng::patch::InstallRawNear5Jump("HOI4_BorderArg3Skip", site, exp9, 9u, stub)) {
                     ++hooks_installed;
@@ -2291,9 +2811,9 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
                 0x44, 0x0F, 0xB6, 0xF6
             };
             std::memcpy(stub + pos, kBody, sizeof(kBody)); pos += sizeof(kBody);
-            bool ok_emit = emit_jmp32(stub, pos, sb, site + 7u);
+            bool ok_emit = EmitRel32JmpChecked(stub, pos, sb, site + 7u);
             pos += 5u;
-            ok_emit = ok_emit && emit_jmp32(stub, pos, sb, next);
+            ok_emit = ok_emit && EmitRel32JmpChecked(stub, pos, sb, next);
             if (ok_emit && eng::patch::InstallRawNear5Jump("HOI4_BorderArg3LoopSkip", site, kExp7, 7u, stub)) {
                 ++hooks_installed;
                 g_hooks_installed.fetch_add(1u, std::memory_order_relaxed);
@@ -2314,85 +2834,37 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
         static constexpr uint8_t kExpP3[5] = { 0x48, 0x63, 0x44, 0x24, 0x38 };
         static constexpr uint8_t kExpHl[7] = { 0x49, 0x63, 0xC2, 0x4C, 0x8D, 0x04, 0x40 };
 
-        bool is_near_p3 = false;
-        auto* stub_p3 = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(p3_site, 80u, &is_near_p3));
+        const uintptr_t p3_wrapper = eng::patch::EmitLtcgSafeLeafWrapper(
+            reinterpret_cast<uintptr_t>(&BuildBorderHighlightMaskTramp), 0u);
         bool ok_p3 = false;
-        if (stub_p3 && is_near_p3) {
-            const uintptr_t sb = reinterpret_cast<uintptr_t>(stub_p3);
-            size_t pos = 0u;
-            static constexpr uint8_t kPre[] = {
-                0x80, 0x7C, 0x24, 0x30, 0x00,
-                0x74, 0x00,
-                0x8B, 0x55, 0xA0,
-                0x85, 0xD2,
-                0x7E, 0x00,
-                0x83, 0x7C, 0x24, 0x38, 0x00,
-                0x7E, 0x00,
-                0x4C, 0x89, 0xE9,
-                0x48, 0x83, 0xEC, 0x20,
-                0x48, 0xB8
-            };
-            std::memcpy(stub_p3 + pos, kPre, sizeof(kPre)); pos += sizeof(kPre);
-            const uintptr_t fn_build = reinterpret_cast<uintptr_t>(&BuildBorderHighlightMask);
-            std::memcpy(stub_p3 + pos, &fn_build, 8u); pos += 8u;
-            static constexpr uint8_t kCallPost[] = {
-                0xFF, 0xD0,
-                0x48, 0x83, 0xC4, 0x20
-            };
-            std::memcpy(stub_p3 + pos, kCallPost, sizeof(kCallPost)); pos += sizeof(kCallPost);
-            const size_t lbl_done = pos;
-            stub_p3[6]  = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(lbl_done) - 7));
-            stub_p3[13] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(lbl_done) - 14));
-            stub_p3[20] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(lbl_done) - 21));
-            std::memcpy(stub_p3 + pos, kExpP3, sizeof(kExpP3)); pos += sizeof(kExpP3);
-            if (emit_jmp32(stub_p3, pos, sb, p3_site + 5u) &&
-                eng::patch::InstallRawNear5Jump("HOI4_BorderBuildHlMask", p3_site, kExpP3, 5u, stub_p3)) {
-                ok_p3 = true;
-                ++hooks_installed;
-                g_hooks_installed.fetch_add(1u, std::memory_order_relaxed);
-                any = true;
+        if (p3_wrapper != 0u) {
+            bool is_near_p3 = false;
+            auto* stub_p3 = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(p3_site, 96u, &is_near_p3));
+            if (stub_p3 && is_near_p3) {
+                const uintptr_t sb = reinterpret_cast<uintptr_t>(stub_p3);
+                size_t stub_len = 0u;
+                if (EmitBorderP3Stub(stub_p3, sb, p3_site, p3_wrapper, stub_len) && stub_len <= 96u &&
+                    eng::patch::InstallRawNear5Jump("HOI4_BorderBuildHlMask", p3_site, kExpP3, 5u, stub_p3)) {
+                    ok_p3 = true;
+                    ++hooks_installed;
+                    g_hooks_installed.fetch_add(1u, std::memory_order_relaxed);
+                    any = true;
+                } else {
+                    eng::patch::SealNearPool();
+                }
             } else {
                 eng::patch::SealNearPool();
             }
-        } else {
-            eng::patch::SealNearPool();
         }
 
         if (ok_p3) {
             bool is_near_hl = false;
-            auto* stub_hl = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(hl_site, 80u, &is_near_hl));
+            auto* stub_hl = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(hl_site, 144u, &is_near_hl));
             if (stub_hl && is_near_hl) {
                 const uintptr_t sb = reinterpret_cast<uintptr_t>(stub_hl);
-                size_t pos = 0u;
-                static constexpr uint8_t kHlPre[] = {
-                    0x41, 0x83, 0xFC, 0x20,
-                    0x77, 0x00,
-                    0x44, 0x89, 0xD9,
-                    0x89, 0xFA,
-                    0x48, 0x83, 0xEC, 0x20,
-                    0x48, 0xB8
-                };
-                std::memcpy(stub_hl + pos, kHlPre, sizeof(kHlPre)); pos += sizeof(kHlPre);
-                const uintptr_t fn_lk = reinterpret_cast<uintptr_t>(&LookupBorderHighlightDiff);
-                std::memcpy(stub_hl + pos, &fn_lk, 8u); pos += 8u;
-                static constexpr uint8_t kHlPost[] = {
-                    0xFF, 0xD0,
-                    0x48, 0x83, 0xC4, 0x20,
-                    0x85, 0xC0,
-                    0x78, 0x08,
-                    0x8D, 0x50, 0x0A
-                };
-                std::memcpy(stub_hl + pos, kHlPost, sizeof(kHlPost)); pos += sizeof(kHlPost);
-                bool ok_emit = emit_jmp32(stub_hl, pos, sb, hl_hit);
-                pos += 5u;
-                ok_emit = ok_emit && emit_jmp32(stub_hl, pos, sb, hl_miss);
-                pos += 5u;
-                const size_t lbl_van = pos;
-                stub_hl[5] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(lbl_van) - 6));
-                std::memcpy(stub_hl + pos, kExpHl, sizeof(kExpHl)); pos += sizeof(kExpHl);
-                ok_emit = ok_emit && emit_jmp32(stub_hl, pos, sb, hl_site + 7u);
-
-                if (ok_emit && eng::patch::InstallRawNear5Jump("HOI4_BorderHlFastLookup", hl_site, kExpHl, 7u, stub_hl)) {
+                size_t stub_len = 0u;
+                if (EmitBorderHlLookupStub(stub_hl, sb, hl_site, hl_hit, hl_miss, stub_len) && stub_len <= 144u &&
+                    eng::patch::InstallRawNear5Jump("HOI4_BorderHlFastLookup", hl_site, kExpHl, 7u, stub_hl)) {
                     ++hooks_installed;
                     g_hooks_installed.fetch_add(1u, std::memory_order_relaxed);
                     any = true;
@@ -2406,6 +2878,16 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
     }
 
     return any;
+}
+
+bool VerifyStubDecodesCleanly(const uint8_t* code, size_t len) noexcept {
+    size_t off = 0u;
+    while (off < len) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + off, len - off);
+        if (ins.len == 0u || off + ins.len > len) return false;
+        off += ins.len;
+    }
+    return off == len;
 }
 
 bool TestBorderHighlightMaskO1() noexcept {
@@ -2430,6 +2912,26 @@ bool TestBorderHighlightMaskO1() noexcept {
     BuildBorderHighlightMask(arrs2, 1);
     if (LookupBorderHighlightDiff(10u, 99u) != -1) return false;
     if (LookupBorderHighlightDiff(500u, 10u) != 0) return false;
+
+    // E-BUG-02: clearing/disabling mask must reset active and return -1 (no stale highlights)
+    BuildBorderHighlightMask(nullptr, 0);
+    if (LookupBorderHighlightDiff(500u, 10u) != -1) return false;
+    if (g_bdr_hl_owner_active.load(std::memory_order_acquire) != 0u) return false;
+
+    // E-BUG-01: verify emitted stub_p3 and inline leaf stub_hl decode instruction-exact
+    uint8_t p3_buf[96]{};
+    uint8_t hl_buf[144]{};
+    size_t p3_len = 0u, hl_len = 0u;
+    const uintptr_t fake_base = reinterpret_cast<uintptr_t>(p3_buf);
+    if (!EmitBorderP3Stub(p3_buf, fake_base, fake_base + 0x100u, fake_base + 0x200u, p3_len) ||
+        p3_len == 0u || p3_len > sizeof(p3_buf) || !VerifyStubDecodesCleanly(p3_buf, p3_len)) {
+        return false;
+    }
+    const uintptr_t fake_hl = reinterpret_cast<uintptr_t>(hl_buf);
+    if (!EmitBorderHlLookupStub(hl_buf, fake_hl, fake_hl + 0x100u, fake_hl + 0x200u, fake_hl + 0x240u, hl_len) ||
+        hl_len == 0u || hl_len > sizeof(hl_buf) || !VerifyStubDecodesCleanly(hl_buf, hl_len)) {
+        return false;
+    }
     return true;
 }
 
@@ -2612,10 +3114,11 @@ void GetRenderAccelStats(RenderAccelStats& out) noexcept {
         out.dec_cat_bucket_hits += g_stat_shards[i].dec_cat_bucket_hits.load(std::memory_order_relaxed);
         out.overlay_gather_hits += g_stat_shards[i].overlay_gather_hits.load(std::memory_order_relaxed);
         out.loc_hash_hits       += g_stat_shards[i].loc_hash_hits.load(std::memory_order_relaxed);
+        out.quadtree_calls      += g_stat_shards[i].quadtree_calls.load(std::memory_order_relaxed);
         out.quadtree_empty_skip += g_stat_shards[i].quadtree_empty_skip.load(std::memory_order_relaxed);
         out.att_node_hit        += g_stat_shards[i].att_node_hit.load(std::memory_order_relaxed);
     }
-    out.bdr_arg3_skip = g_bdr_arg3_skip_cnt;
+    out.bdr_arg3_skip = g_bdr_arg3_skip_cnt.load(std::memory_order_relaxed);
     out.bdr_hl_fast   = g_bdr_hl_fast_cnt.load(std::memory_order_relaxed);
 }
 

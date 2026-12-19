@@ -11,6 +11,7 @@
 #include "hoi4_late_accel.h"
 #include "hoi4_lpt_sched.h"
 #include "hoi4_threadpool.h"
+#include "hoi4_frame_gov.h"
 #include "hoi4_supply_pwch.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_jzmc_accel.h"
@@ -48,23 +49,38 @@ bool MapPeImageOffline(const char* path, std::vector<uint8_t>& out_img) {
     std::vector<uint8_t> raw(static_cast<size_t>(sz));
     const size_t nread = fread(raw.data(), 1, raw.size(), fp);
     fclose(fp);
-    if (nread != raw.size()) return false;
+    if (nread != raw.size() || raw.size() < sizeof(IMAGE_DOS_HEADER)) return false;
 
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(raw.data());
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(raw.data() + dos->e_lfanew);
+    if (dos->e_lfanew < 0) return false;
+    const uint64_t lfanew = static_cast<uint64_t>(dos->e_lfanew);
+    if (lfanew + sizeof(IMAGE_NT_HEADERS64) > raw.size()) return false;
+
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(raw.data() + lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE ||
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+    if (nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64)) return false;
+
+    const uint64_t sec_off = lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                             static_cast<uint64_t>(nt->FileHeader.SizeOfOptionalHeader);
+    const uint64_t sec_end = sec_off +
+                             static_cast<uint64_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (sec_end > raw.size()) return false;
 
     const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
     const uint32_t hdr_sz = nt->OptionalHeader.SizeOfHeaders;
+    if (img_sz == 0u || hdr_sz > img_sz) return false;
+
     out_img.assign(img_sz, 0);
     std::memcpy(out_img.data(), raw.data(), std::min<size_t>(hdr_sz, raw.size()));
 
     const auto* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         if (sec[i].SizeOfRawData == 0) continue;
-        if (sec[i].PointerToRawData + sec[i].SizeOfRawData > raw.size()) continue;
+        const uint64_t raw_end = static_cast<uint64_t>(sec[i].PointerToRawData) +
+                                 static_cast<uint64_t>(sec[i].SizeOfRawData);
+        if (raw_end > raw.size()) continue;
         if (sec[i].VirtualAddress >= img_sz) continue;
         const size_t copy_len = std::min<size_t>(
             sec[i].SizeOfRawData, static_cast<size_t>(img_sz - sec[i].VirtualAddress));
@@ -73,6 +89,45 @@ bool MapPeImageOffline(const char* path, std::vector<uint8_t>& out_img) {
     }
     return true;
 }
+
+void RemoveDirectoryRecursiveW(const std::wstring& dir) noexcept {
+    if (dir.empty()) return;
+    std::wstring base = dir;
+    if (base.back() != L'\\' && base.back() != L'/') base.push_back(L'\\');
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((base + L"*").c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            const std::wstring child = base + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+                RemoveDirectoryRecursiveW(child);
+            } else {
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryW(base.c_str());
+}
+
+struct ScopedTempDirW {
+    std::wstring path;
+    explicit ScopedTempDirW(const wchar_t* prefix) {
+        wchar_t tmp_base[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp_base);
+        wchar_t dir_buf[MAX_PATH]{};
+        _snwprintf_s(dir_buf, _TRUNCATE, L"%s%s_%lu\\", tmp_base, prefix, static_cast<unsigned long>(GetCurrentProcessId()));
+        path = dir_buf;
+        RemoveDirectoryRecursiveW(path);
+        CreateDirectoryW(path.c_str(), nullptr);
+    }
+    ~ScopedTempDirW() noexcept {
+        RemoveDirectoryRecursiveW(path);
+    }
+    ScopedTempDirW(const ScopedTempDirW&) = delete;
+    ScopedTempDirW& operator=(const ScopedTempDirW&) = delete;
+};
 
 bool RunMimallocUnitTest() {
     if (!eng::slab::InitSlabArenaForTest()) {
@@ -193,19 +248,38 @@ bool RunBatch1LockContentionUnitTest() {
         return false;
     }
 
-    volatile uint8_t state = 0u;
+    static_assert(sizeof(std::atomic<uint8_t>) == 1u, "atomic<uint8_t> must be 1 byte");
+    std::atomic<uint8_t> state{0u};
     std::atomic<uint64_t> fast_hits{0u};
     std::atomic<uint64_t> spin_hits{0u};
     std::atomic<uint64_t> yield_loops{0u};
     std::thread releaser([&]() {
         Sleep(10);
-        state = 2u;
+        state.store(2u, std::memory_order_release);
     });
-    eng::waitpkg::WaitByteRangeV2(&state, 2u, 1u, 3500ULL, false, false, &fast_hits, &spin_hits, &yield_loops);
+    eng::waitpkg::WaitByteRangeV2(
+        reinterpret_cast<const volatile uint8_t*>(&state),
+        2u, 1u, 3500ULL, false, false, &fast_hits, &spin_hits, &yield_loops);
     releaser.join();
     if (yield_loops.load(std::memory_order_relaxed) == 0u) {
         printf("[FAIL] WaitByteRangeV2 did not record batched yields on 10ms wait\n");
         return false;
+    }
+
+    // E-BUG-03 / E-BUG-17: exercise production WaitTaskStateSlow path directly (uses WaitByteRangeV2 escalation)
+    {
+        const uint64_t yields_before = hoi4_tp::GetThreadPoolStats().wait_yield_loops;
+        std::atomic<uint8_t> prod_state{0u};
+        std::thread prod_releaser([&]() {
+            Sleep(10);
+            prod_state.store(2u, std::memory_order_release);
+        });
+        hoi4_tp::WaitTaskStateSlowForTest(reinterpret_cast<const volatile uint8_t*>(&prod_state), false);
+        prod_releaser.join();
+        if (hoi4_tp::GetThreadPoolStats().wait_yield_loops <= yields_before) {
+            printf("[FAIL] Production WaitTaskStateSlowForTest did not escalate/record yields on 10ms wait\n");
+            return false;
+        }
     }
 
     ckit::vfs::VfsDirectoryIndex vfs_idx;
@@ -713,6 +787,10 @@ int main(int argc, char** argv) {
 
     if (!RunMimallocUnitTest()) return 1;
     if (!RunFrameGovernorPureTest()) return 1;
+    if (!hoi4_frame::RunFrameGovernorUnitTests()) {
+        printf("[FAIL] FrameGovernor unit tests failed!\n");
+        return 1;
+    }
     if (!RunStartupAccelUnitTest()) return 1;
     if (!RunBatch1LockContentionUnitTest()) return 1;
     if (!hoi4_tp::RunThreadPoolUnitTests()) {
@@ -914,23 +992,8 @@ int main(int argc, char** argv) {
     }
     printf("[INFO] Mapped %s (SizeOfImage=0x%zX)\n", exe_path, img.size());
 
-    wchar_t tmp_dir[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, tmp_dir);
-    wcscat_s(tmp_dir, L"hoi4_perf_test_cache\\");
-    CreateDirectoryW(tmp_dir, nullptr);
-
-    WIN32_FIND_DATAW fd{};
-    wchar_t pat[MAX_PATH]{};
-    _snwprintf_s(pat, _TRUNCATE, L"%s*", tmp_dir);
-    HANDLE hFind = FindFirstFileW(pat, &fd);
-    if (hFind != INVALID_HANDLE_VALUE) {
-        do {
-            wchar_t fpath[MAX_PATH]{};
-            _snwprintf_s(fpath, _TRUNCATE, L"%s%s", tmp_dir, fd.cFileName);
-            DeleteFileW(fpath);
-        } while (FindNextFileW(hFind, &fd));
-        FindClose(hFind);
-    }
+    ScopedTempDirW cache_tmp_guard(L"hoi4_perf_test_cache");
+    const wchar_t* const tmp_dir = cache_tmp_guard.path.c_str();
 
     hoi4_sigs::ResolvedSigs cold{};
     if (!hoi4_sigs::ResolveHoi4Sigs(reinterpret_cast<uintptr_t>(img.data()), false, tmp_dir, cold)) {
@@ -2662,16 +2725,46 @@ int main(int argc, char** argv) {
         warm.near_unit_str_cap != cold.near_unit_str_cap ||
         warm.near_airbase_metric_vfunc != cold.near_airbase_metric_vfunc ||
         warm.near_calc_air_score != cold.near_calc_air_score ||
-        warm.near_collect_mission_wings != cold.near_collect_mission_wings) {
+        warm.near_collect_mission_wings != cold.near_collect_mission_wings ||
+        warm.rva_worker_wake_n != cold.rva_worker_wake_n ||
+        warm.rva_worker_wake_slot != cold.rva_worker_wake_slot ||
+        warm.rva_weather_mod_add != cold.rva_weather_mod_add ||
+        warm.rva_lambda_ai_update != cold.rva_lambda_ai_update ||
+        warm.rva_lambda_ctry_hourly != cold.rva_lambda_ctry_hourly ||
+        warm.rva_lambda_ctry_daily != cold.rva_lambda_ctry_daily ||
+        warm.rva_lambda_sup_ctry != cold.rva_lambda_sup_ctry ||
+        warm.rva_lambda_sup_nonlocal != cold.rva_lambda_sup_nonlocal ||
+        warm.rva_fb_sup_nonlocal != cold.rva_fb_sup_nonlocal ||
+        warm.rva_lambda_ctry_daily2 != cold.rva_lambda_ctry_daily2 ||
+        warm.rva_fb_ctry_daily2 != cold.rva_fb_ctry_daily2 ||
+        warm.rva_lambda_active_ctry != cold.rva_lambda_active_ctry ||
+        warm.rva_fb_active_ctry != cold.rva_fb_active_ctry ||
+        warm.rva_lambda_trade_p2 != cold.rva_lambda_trade_p2 ||
+        warm.rva_fb_trade_p2 != cold.rva_fb_trade_p2 ||
+        warm.rva_lambda_sup_score != cold.rva_lambda_sup_score ||
+        warm.rva_fb_sup_score != cold.rva_fb_sup_score ||
+        warm.rva_lambda_sup_rail != cold.rva_lambda_sup_rail ||
+        warm.rva_fb_sup_rail != cold.rva_fb_sup_rail ||
+        warm.rva_lambda_ai_update_v3 != cold.rva_lambda_ai_update_v3 ||
+        warm.rva_lambda_sup_consumer != cold.rva_lambda_sup_consumer ||
+        warm.rva_lambda_sup_prov != cold.rva_lambda_sup_prov ||
+        warm.rva_lambda_sup_hub != cold.rva_lambda_sup_hub ||
+        warm.rva_lambda_sup_ctry2 != cold.rva_lambda_sup_ctry2 ||
+        warm.rva_lambda_trade_p1 != cold.rva_lambda_trade_p1 ||
+        warm.rva_bdr_p3_entry != cold.rva_bdr_p3_entry ||
+        warm.rva_bdr_hl_scan != cold.rva_bdr_hl_scan ||
+        warm.rva_bdr_hl_miss != cold.rva_bdr_hl_miss ||
+        warm.rva_bdr_hl_hit != cold.rva_bdr_hl_hit ||
+        warm.off_access_list[1] != cold.off_access_list[1] ||
+        warm.off_access_list[2] != cold.off_access_list[2] ||
+        warm.off_access_list[3] != cold.off_access_list[3]) {
         printf("[FAIL] Warm cache mismatch! from_disk_cache=%d\n", warm.from_disk_cache ? 1 : 0);
         return 6;
     }
     {
-        wchar_t tmp_base[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, tmp_base);
-        std::wstring root = std::wstring(tmp_base) + L"hoi4_vfs_neg_test\\";
+        ScopedTempDirW vfs_tmp_guard(L"hoi4_vfs_neg_test");
+        const std::wstring& root = vfs_tmp_guard.path;
         std::wstring dlc_dir = root + L"dlc01\\";
-        CreateDirectoryW(root.c_str(), nullptr);
         CreateDirectoryW(dlc_dir.c_str(), nullptr);
         std::wstring real_file = dlc_dir + L"dlc01.dlc";
         HANDLE hf = CreateFileW(real_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
