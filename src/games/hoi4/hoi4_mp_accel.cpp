@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <vector>
 
 namespace hoi4_mp {
 
@@ -234,12 +235,15 @@ uint32_t TransferWindowController::CheckStallRetransmit(uintptr_t key,
                                                         int32_t total_chunks,
                                                         double now_sec) noexcept {
     if (key == 0u || max_retransmits_ == 0u) return 0u;
-    if (pending_count > 0 || in_flight <= 0 || total_chunks <= 0 || acked_total >= total_chunks) {
+    if (in_flight <= 0 || total_chunks <= 0 || acked_total >= total_chunks) {
         return 0u;
     }
     const int idx = FindSlot(key);
     if (idx < 0) return 0u;
     Slot& s = slots_[idx];
+    if (pending_count > 0 && in_flight < static_cast<int32_t>(s.target_window)) {
+        return 0u;
+    }
     if (s.retransmit_rounds >= max_retransmits_) return 0u;
     if ((now_sec - s.last_progress_sec) < retransmit_sec_) return 0u;
 
@@ -391,7 +395,8 @@ void PumpPendingChunks(void* self) {
     {
         SrwExGuard g(&g_ctrl_lock);
         target_win = g_ctrl.GetTargetWindow(key, total_chunks, now);
-        if (*pend_cnt_ptr <= 0 && *in_flight_ptr > 0) {
+        if (*in_flight_ptr > 0 &&
+            (*pend_cnt_ptr <= 0 || *in_flight_ptr >= static_cast<int32_t>(target_win))) {
             requeue_budget = g_ctrl.CheckStallRetransmit(
                 key, *pend_cnt_ptr, *in_flight_ptr, acked_total, total_chunks, now);
             if (requeue_budget > 0u) {
@@ -403,16 +408,31 @@ void PumpPendingChunks(void* self) {
 
     if (requeue_budget > 0u && pend_cap > 0) {
         const int32_t max_scan = (std::min)({total_chunks, acked_cnt, chunks_cnt});
-        const int32_t max_push = (std::min)(static_cast<int32_t>(requeue_budget), pend_cap);
+        const int32_t cur_pend = (*pend_cnt_ptr > 0) ? (std::min)(*pend_cnt_ptr, pend_cap) : 0;
+        const int32_t pend_room = pend_cap - cur_pend;
+        const int32_t max_push = (std::min)(static_cast<int32_t>(requeue_budget), pend_room);
+        std::vector<uint8_t> in_pend;
+        if (cur_pend > 0 && max_scan > 0) {
+            in_pend.assign(static_cast<size_t>(max_scan), 0u);
+            for (int32_t j = 0; j < cur_pend; ++j) {
+                const int32_t cid = pend_ptr[j];
+                if (cid >= 0 && cid < max_scan) in_pend[static_cast<size_t>(cid)] = 1u;
+            }
+        }
         int32_t pushed = 0;
         for (int32_t i = max_scan - 1; i >= 0 && pushed < max_push; --i) {
-            if (acked_ptr[i] == 0u) {
-                pend_ptr[pushed++] = i;
+            if (acked_ptr[i] == 0u && (in_pend.empty() || in_pend[static_cast<size_t>(i)] == 0u)) {
+                pend_ptr[cur_pend + pushed] = i;
+                ++pushed;
             }
         }
         if (pushed > 0) {
-            *pend_cnt_ptr = pushed;
+            *pend_cnt_ptr = cur_pend + pushed;
             const int32_t new_flt = *in_flight_ptr - pushed;
+            *in_flight_ptr = (new_flt > 0) ? new_flt : 0;
+            g_timeout_retransmits.fetch_add(1u, std::memory_order_relaxed);
+        } else if (cur_pend > 0 && *in_flight_ptr >= static_cast<int32_t>(target_win)) {
+            const int32_t new_flt = *in_flight_ptr - static_cast<int32_t>(requeue_budget);
             *in_flight_ptr = (new_flt > 0) ? new_flt : 0;
             g_timeout_retransmits.fetch_add(1u, std::memory_order_relaxed);
         }

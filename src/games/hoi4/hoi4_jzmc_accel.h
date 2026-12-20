@@ -42,6 +42,8 @@ void SetModAddBatchEnabled(bool enabled) noexcept;
 uint8_t* ResolveVarMapFastForDetour(const uint8_t* sv, void* scope_ctx) noexcept;
 
 void OnJzmcSessionReset() noexcept;
+void RefreshJzmcModFlagsIfNeeded() noexcept;
+void BumpTradeCanonEpoch() noexcept;
 
 void GetJzmcAccelStats(JzmcAccelStats& out) noexcept;
 

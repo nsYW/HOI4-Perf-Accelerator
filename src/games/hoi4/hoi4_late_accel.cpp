@@ -331,11 +331,12 @@ struct RobinHoodVarMap {
 
 __forceinline uint8_t* ProbeVarMapWithHash(
     const RobinHoodVarMap* map, const char* key_ptr, uint64_t key_len64, uint32_t h) noexcept {
+    if (!map || !map->buckets || map->mask < 0) return nullptr;
     const int64_t mask = static_cast<int64_t>(map->mask);
     const int64_t idx  = mask & static_cast<int64_t>(static_cast<int32_t>(h));
     uint8_t* b = map->buckets + idx * 0x30;
     uint32_t psl = 1u;
-    if (static_cast<uint32_t>(b[4]) >= psl) {
+    if (static_cast<uint32_t>(b[4]) >= psl && b[4] != 0xFFu) {
         do {
             const uint64_t blen = *reinterpret_cast<const uint64_t*>(b + 0x18);
             if (blen == key_len64) {
@@ -350,7 +351,7 @@ __forceinline uint8_t* ProbeVarMapWithHash(
             }
             b += 0x30;
             ++psl;
-        } while (psl <= static_cast<uint32_t>(b[4]));
+        } while (psl <= static_cast<uint32_t>(b[4]) && b[4] != 0xFFu);
     }
     return nullptr;
 }
@@ -462,17 +463,7 @@ uint8_t __fastcall DetourIsInArrayTrigger(const uint8_t* self, void* scope) noex
             }
             buf[prefix_pos++] = '^';
 
-            const bool has_explicit_scope =
-                arr_sv[0x0C] != 0u ||
-                *reinterpret_cast<const int32_t*>(arr_sv + 0x10) != 0 ||
-                *reinterpret_cast<const int32_t*>(arr_sv + 0x18) > 0 ||
-                *reinterpret_cast<const uint64_t*>(arr_sv + 0x20) != 0ULL ||
-                *reinterpret_cast<const int32_t*>(arr_sv + 0x28) > 0 ||
-                *reinterpret_cast<const int32_t*>(arr_sv + 0x2C) != 0 ||
-                *reinterpret_cast<const int32_t*>(arr_sv + 0x30) != 0 ||
-                *reinterpret_cast<const uint64_t*>(arr_sv + 0x50) != 0ULL ||
-                *reinterpret_cast<const int32_t*>(arr_sv + 0x64) != 0;
-            const bool check_temp = is_temp_only || !has_explicit_scope;
+            const bool check_temp = is_temp_only || (*reinterpret_cast<const int32_t*>(arr_sv + 0x64) == 0);
             const uint8_t* const tmap = check_temp ? GetTempVarMapFast() : nullptr;
             if (check_temp && tmap == nullptr) {
                 return g_orig_is_in_array_trig(self, scope);
@@ -1417,12 +1408,19 @@ uint8_t** __fastcall DetourCaseInsensitiveRHLookup(
 
     uint8_t* const buckets = *reinterpret_cast<uint8_t* const*>(table + 0x08);
     const int32_t mask     = *reinterpret_cast<const int32_t*>(table + 0x14);
+    if (!buckets || mask < 0) {
+        if (g_orig_ci_rh_lookup) {
+            return g_orig_ci_rh_lookup(table, out_iter, key_view);
+        }
+        *out_iter = nullptr;
+        return out_iter;
+    }
     const int64_t idx      = static_cast<int64_t>(mask) & static_cast<int64_t>(static_cast<int32_t>(h));
     uint8_t* b             = buckets + idx * 0x30;
     _mm_prefetch(reinterpret_cast<const char*>(b), _MM_HINT_T0);
 
-    uint8_t psl = 1u;
-    if (b[4] >= psl) {
+    uint32_t psl = 1u;
+    if (static_cast<uint32_t>(b[4]) >= psl && b[4] != 0xFFu) {
         do {
             const uint64_t blen = *reinterpret_cast<const uint64_t*>(b + 0x18);
             if (blen == key_len64) {
@@ -1440,7 +1438,7 @@ uint8_t** __fastcall DetourCaseInsensitiveRHLookup(
             }
             b += 0x30;
             ++psl;
-        } while (psl <= b[4]);
+        } while (psl <= static_cast<uint32_t>(b[4]) && b[4] != 0xFFu);
     }
 
     const uint32_t max_psl = static_cast<uint32_t>(table[0x18]);

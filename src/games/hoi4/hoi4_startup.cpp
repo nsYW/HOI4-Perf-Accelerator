@@ -451,87 +451,85 @@ void __fastcall DetourFileLoggerFlush(void* logger) {
             if (mtx) g_fn_unlock_logger_mutex(mtx);
         }
     };
-    LoggerMutexGuard logger_guard;
+    bool call_orig = true;
+    {
+        LoggerMutexGuard logger_guard;
 
-    void* physfs_file = nullptr;
-    const uint8_t* const archive_file = *reinterpret_cast<const uint8_t* const*>(lg + 0x48);
-    if (archive_file != nullptr && g_vfile_physfs_vtbl != 0u) {
-        const uint8_t* const vfile = *reinterpret_cast<const uint8_t* const*>(archive_file + 0x08);
-        if (vfile != nullptr && *reinterpret_cast<const uintptr_t*>(vfile) == g_vfile_physfs_vtbl) {
-            void* const pf = *reinterpret_cast<void* const*>(vfile + 0x10);
-            if (pf != nullptr && !hoi4_save::IsSpoolHandle(pf)) {
-                const uint8_t for_reading = *reinterpret_cast<const uint8_t*>(
-                    reinterpret_cast<const uint8_t*>(pf) + 8u);
-                if (for_reading == 0u) {
-                    physfs_file = pf;
+        void* physfs_file = nullptr;
+        const uint8_t* const archive_file = *reinterpret_cast<const uint8_t* const*>(lg + 0x48);
+        if (archive_file != nullptr && g_vfile_physfs_vtbl != 0u) {
+            const uint8_t* const vfile = *reinterpret_cast<const uint8_t* const*>(archive_file + 0x08);
+            if (vfile != nullptr && *reinterpret_cast<const uintptr_t*>(vfile) == g_vfile_physfs_vtbl) {
+                void* const pf = *reinterpret_cast<void* const*>(vfile + 0x10);
+                if (pf != nullptr && !hoi4_save::IsSpoolHandle(pf)) {
+                    const uint8_t for_reading = *reinterpret_cast<const uint8_t*>(
+                        reinterpret_cast<const uint8_t*>(pf) + 8u);
+                    if (for_reading == 0u) {
+                        physfs_file = pf;
+                    }
                 }
+            }
+        }
+
+        if (physfs_file != nullptr) {
+            LARGE_INTEGER now_li{};
+            QueryPerformanceCounter(&now_li);
+            const int64_t now_qpc = now_li.QuadPart;
+
+            bool need_set_buf = false;
+            bool skip_flush   = false;
+
+            AcquireSRWLockExclusive(&g_log_buf_lock);
+            size_t found_idx  = kLogBufSlots;
+            size_t empty_idx  = kLogBufSlots;
+            size_t oldest_idx = 0u;
+            int64_t oldest_ts = g_log_buf_slots[0].last_flush_qpc;
+            for (size_t i = 0u; i < kLogBufSlots; ++i) {
+                if (g_log_buf_slots[i].logger == logger) {
+                    found_idx = i;
+                    break;
+                }
+                if (empty_idx == kLogBufSlots && g_log_buf_slots[i].logger == nullptr) {
+                    empty_idx = i;
+                }
+                if (g_log_buf_slots[i].last_flush_qpc < oldest_ts) {
+                    oldest_ts = g_log_buf_slots[i].last_flush_qpc;
+                    oldest_idx = i;
+                }
+            }
+            const size_t slot_idx = (found_idx < kLogBufSlots) ? found_idx
+                                  : ((empty_idx < kLogBufSlots) ? empty_idx : oldest_idx);
+            LogBufSlot& slot = g_log_buf_slots[slot_idx];
+            if (slot.logger != logger || slot.physfs_file != physfs_file) {
+                slot.logger         = logger;
+                slot.physfs_file    = physfs_file;
+                slot.last_flush_qpc = now_qpc;
+                need_set_buf        = true;
+            } else if (g_log_flush_interval_qpc > 0 &&
+                       now_qpc >= slot.last_flush_qpc &&
+                       (now_qpc - slot.last_flush_qpc) < g_log_flush_interval_qpc) {
+                skip_flush = true;
+            } else {
+                slot.last_flush_qpc = now_qpc;
+            }
+            ReleaseSRWLockExclusive(&g_log_buf_lock);
+
+            if (need_set_buf) {
+                const FnPhysfsSetBuffer setbuf_fn = g_orig_physfs_set_buffer ? g_orig_physfs_set_buffer : g_raw_physfs_set_buffer;
+                if (setbuf_fn) {
+                    setbuf_fn(physfs_file, 65536ULL);
+                    g_log_buf_applied.fetch_add(1u, std::memory_order_relaxed);
+                }
+            } else if (skip_flush) {
+                g_log_flush_skipped.fetch_add(1u, std::memory_order_relaxed);
+                call_orig = false;
             }
         }
     }
 
-    if (physfs_file == nullptr) {
+    if (call_orig) {
         g_orig_file_logger_flush(logger);
-        return;
     }
-
-    LARGE_INTEGER now_li{};
-    QueryPerformanceCounter(&now_li);
-    const int64_t now_qpc = now_li.QuadPart;
-
-    bool need_set_buf = false;
-    bool skip_flush   = false;
-
-    AcquireSRWLockExclusive(&g_log_buf_lock);
-    size_t found_idx  = kLogBufSlots;
-    size_t empty_idx  = kLogBufSlots;
-    size_t oldest_idx = 0u;
-    int64_t oldest_ts = g_log_buf_slots[0].last_flush_qpc;
-    for (size_t i = 0u; i < kLogBufSlots; ++i) {
-        if (g_log_buf_slots[i].logger == logger) {
-            found_idx = i;
-            break;
-        }
-        if (empty_idx == kLogBufSlots && g_log_buf_slots[i].logger == nullptr) {
-            empty_idx = i;
-        }
-        if (g_log_buf_slots[i].last_flush_qpc < oldest_ts) {
-            oldest_ts = g_log_buf_slots[i].last_flush_qpc;
-            oldest_idx = i;
-        }
-    }
-    const size_t slot_idx = (found_idx < kLogBufSlots) ? found_idx
-                          : ((empty_idx < kLogBufSlots) ? empty_idx : oldest_idx);
-    LogBufSlot& slot = g_log_buf_slots[slot_idx];
-    if (slot.logger != logger || slot.physfs_file != physfs_file) {
-        slot.logger         = logger;
-        slot.physfs_file    = physfs_file;
-        slot.last_flush_qpc = now_qpc;
-        need_set_buf        = true;
-    } else if (g_log_flush_interval_qpc > 0 &&
-               now_qpc >= slot.last_flush_qpc &&
-               (now_qpc - slot.last_flush_qpc) < g_log_flush_interval_qpc) {
-        skip_flush = true;
-    } else {
-        slot.last_flush_qpc = now_qpc;
-    }
-    ReleaseSRWLockExclusive(&g_log_buf_lock);
-
-    if (need_set_buf) {
-        const FnPhysfsSetBuffer setbuf_fn = g_orig_physfs_set_buffer ? g_orig_physfs_set_buffer : g_raw_physfs_set_buffer;
-        if (setbuf_fn) {
-            setbuf_fn(physfs_file, 65536ULL);
-            g_log_buf_applied.fetch_add(1u, std::memory_order_relaxed);
-        }
-        g_orig_file_logger_flush(logger);
-        return;
-    }
-
-    if (skip_flush) {
-        g_log_flush_skipped.fetch_add(1u, std::memory_order_relaxed);
-        return;
-    }
-
-    g_orig_file_logger_flush(logger);
 }
 
 }

@@ -28,6 +28,8 @@
 #include "block_cut_tree.h"
 #include "correlated_predicate_opt.h"
 #include "graph_coloring.h"
+#include "robin_hood_flat.h"
+#include "hashed_str_index.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -806,7 +808,79 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        printf("[PASS] Red-Team regression tests (P0-1 TOCTOU Pass-2 wake, P1-1 intra-hour naval port, P1-2 CalcAirScore overflow guard, P1-3 same-address reload & sparse-retain drain)\n");
+        if (!hoi4_sim::RunMpOosRegressionUnitTests()) {
+            printf("[FAIL] MP OOS P0 regression tests (Naval binary-heap tie / 0xFF sentinel / session & DLC sync) failed!\n");
+            return 1;
+        }
+
+        {
+            const uint64_t key = algo::PackPair64(0x1111u, 0x2222u);
+            const uint32_t k0 = static_cast<uint32_t>(key);
+            const uint32_t k1 = static_cast<uint32_t>(key >> 32);
+            const uint64_t combined = (static_cast<uint64_t>(k0) << 32) | static_cast<uint64_t>(k1);
+            const uint64_t prod = combined * 0x49631A45ULL;
+            const int64_t idx = (static_cast<int64_t>(static_cast<int32_t>(prod >> 32)) ^
+                                 static_cast<int64_t>(static_cast<int32_t>(prod))) & 3LL;
+            alignas(16) uint8_t buckets[6 * 0x18]{};
+            uint8_t psl = 1u;
+            for (int64_t s = idx; s < 4; ++s, ++psl) {
+                buckets[s * 0x18 + 4] = psl;
+                const uint64_t other = key ^ 1ULL;
+                std::memcpy(buckets + s * 0x18 + 0x08, &other, sizeof(other));
+            }
+            buckets[4 * 0x18 + 4] = 0xFFu;
+            std::memcpy(buckets + 4 * 0x18 + 0x08, &key, sizeof(key));
+            buckets[5 * 0x18 + 4] = 0xFEu;
+            std::memcpy(buckets + 5 * 0x18 + 0x08, &key, sizeof(key));
+            alignas(16) uint8_t hdr[0x20]{};
+            const uint8_t* bp = buckets;
+            const int32_t m32 = 3;
+            std::memcpy(hdr + 0x08, &bp, sizeof(bp));
+            std::memcpy(hdr + 0x14, &m32, sizeof(m32));
+            if (algo::RobinHoodPair64Find(hdr, key) != nullptr) {
+                printf("[FAIL] algo::RobinHoodPair64Find did not stop at 0xFF end sentinel!\n");
+                return 1;
+            }
+        }
+
+        {
+            auto make_hkey = [](uint8_t* slot, const char* s, uint32_t h) {
+                std::memset(slot, 0, 40u);
+                const size_t len = std::strlen(s);
+                if (len <= 15u) {
+                    std::memcpy(slot, s, len + 1u);
+                    *reinterpret_cast<uint64_t*>(slot + 0x18) = 15ULL;
+                } else {
+                    *reinterpret_cast<const char**>(slot) = s;
+                    *reinterpret_cast<uint64_t*>(slot + 0x18) = 31ULL;
+                }
+                *reinterpret_cast<uint64_t*>(slot + 0x10) = len;
+                *reinterpret_cast<uint32_t*>(slot + 0x20) = h;
+            };
+            algo::TlsHashedStrIndex hidx;
+            uint8_t kbuf[24 * 40]{};
+            char knames[24][32]{};
+            for (int i = 0; i < 24; ++i) {
+                _snprintf_s(knames[i], sizeof(knames[i]), _TRUNCATE, "hkey_%02d", i);
+                make_hkey(kbuf + i * 40, knames[i], algo::Fnv1a32(knames[i], std::strlen(knames[i])));
+            }
+            const uint32_t h0 = algo::Fnv1a32(knames[0], std::strlen(knames[0]));
+            if (hidx.Find(kbuf, 24, h0, std::strlen(knames[0]), knames[0], 2ULL, 24) != 0) {
+                printf("[FAIL] TlsHashedStrIndex initial lookup failed\n");
+                return 1;
+            }
+            const char* mut_s = "mutated_non_canary_03";
+            const uint32_t mut_h = algo::Fnv1a32(mut_s, std::strlen(mut_s));
+            make_hkey(kbuf + 3 * 40, mut_s, mut_h);
+            const uint32_t old3_h = algo::Fnv1a32(knames[3], std::strlen(knames[3]));
+            if (hidx.Find(kbuf, 24, mut_h, std::strlen(mut_s), mut_s, 2ULL, 24) != 3 ||
+                hidx.Find(kbuf, 24, old3_h, std::strlen(knames[3]), knames[3], 2ULL, 24) != -1) {
+                printf("[FAIL] TlsHashedStrIndex returned stale result after in-place mutation outside canary slots!\n");
+                return 1;
+            }
+        }
+
+        printf("[PASS] Red-Team & MP OOS P0 regression tests (P0-1 TOCTOU, P1-1 naval port, P1-2 CalcAirScore, P1-3 reload, Naval binary-heap tie, 0xFF sentinels, TlsHashedStrIndex in-place mutation, session/DLC sync)\n");
     }
 
     {
@@ -2740,6 +2814,8 @@ int main(int argc, char** argv) {
         if (!hoi4_save::IsLocalHoi4SavePath("save games/autosave.hoi4") ||
             !hoi4_save::IsLocalHoi4SavePath("/save games/Ironman_Germany.hoi4.tmp") ||
             !hoi4_save::IsLocalHoi4SavePath("Save Games\\GER_1941.HOI4") ||
+            !hoi4_save::IsLocalHoi4SavePath("save games/a.tmp") ||
+            !hoi4_save::IsLocalHoi4SavePath("save games/ger..1941.hoi4") ||
             hoi4_save::IsLocalHoi4SavePath("logs/game.log") ||
             hoi4_save::IsLocalHoi4SavePath("settings.txt") ||
             hoi4_save::IsLocalHoi4SavePath("save games/../evil.hoi4") ||
@@ -2784,8 +2860,12 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer triggered stall retransmit early\n");
             return 9;
         }
-        if (ctrl.CheckStallRetransmit(k1, 0, 10, 4, 200, 12.0) != 8u) {
-            printf("[FAIL] MpTransfer stall retransmit expected budget 8\n");
+        if (ctrl.CheckStallRetransmit(k1, 5, 10, 4, 200, 12.0) != 0u) {
+            printf("[FAIL] MpTransfer stall retransmit should not fire when window has room\n");
+            return 9;
+        }
+        if (ctrl.CheckStallRetransmit(k1, 5, 16, 4, 200, 12.0) != 8u) {
+            printf("[FAIL] MpTransfer full-window stall retransmit expected budget 8\n");
             return 9;
         }
         if (ctrl.CheckStallRetransmit(k1, 0, 10, 4, 200, 23.0) != 8u ||

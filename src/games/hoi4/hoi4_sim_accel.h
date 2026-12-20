@@ -145,6 +145,8 @@ void RefreshModifierShadowIfNeeded() noexcept;
 
 void PollGameWorldLifecycle(void* game_state) noexcept;
 
+void PollCurrentGameWorldLifecycle() noexcept;
+
 void NotifyHourlyTickSimCaches() noexcept;
 
 SimAccelStats GetSimAccelStats();
@@ -153,5 +155,6 @@ bool RunSimAccelUnitTests();
 
 bool RunIntraHourNavalPortParityTest();
 bool RunSameAddressReloadLifecycleTest();
+bool RunMpOosRegressionUnitTests();
 
 }

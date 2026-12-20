@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "hoi4_frame_gov.h"
+#include "hoi4_sim_accel.h"
 #include "hoi4_sigs.h"
 #include "frame_governor_core.h"
 #include "hook_util.h"
@@ -102,6 +103,7 @@ inline bool ShouldSkipVisualFrame(double now_ms, bool& out_is_bg) noexcept {
 }
 
 void __fastcall DetourScriptedWindowMgrUpdate(void* mgr) {
+    hoi4_sim::PollCurrentGameWorldLifecycle();
     g_scripted_gui_calls.fetch_add(1, std::memory_order_relaxed);
     const double now_ms = g_gov.NowMs();
     bool is_bg = false;
@@ -171,6 +173,7 @@ void __fastcall DetourEntityAnimUpdate(void* gmap, float dt) {
 }
 
 void __fastcall DetourInGameIdlerRender(void* idler) {
+    hoi4_sim::PollCurrentGameWorldLifecycle();
     g_render_calls.fetch_add(1, std::memory_order_relaxed);
 
     if (g_gmap_hooked && g_skip_render_this_frame) {
@@ -197,6 +200,7 @@ void __fastcall DetourInGameIdlerRender(void* idler) {
 }
 
 uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
+    hoi4_sim::PollCurrentGameWorldLifecycle();
     g_present_calls.fetch_add(1, std::memory_order_relaxed);
 
     bool skip_vsync = false;
