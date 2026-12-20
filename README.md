@@ -1,4 +1,4 @@
-# HOI4 Performance Accelerator `v1.2.1` (`1.20.1+ / 1.20.2.1+ x64`)
+# HOI4 Performance Accelerator `v1.2.3` (`1.20.1+ / 1.20.2.1+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
@@ -54,7 +54,7 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 
 ---
 
-## Complete Optimization Catalog (`v1.2.0`)
+## Complete Optimization Catalog (`v1.2.3`)
 
 Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% bit-exact** equivalence.
 
@@ -125,7 +125,7 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
 - **Hearts of Iron IV Steam `1.20.1+` (Windows x64 / Steam Proton)** — and future x64 patches automatically via **100% 0-RVA semantic resolution** (if core validation ever fails on an unrecognized build, the plugin exits cleanly without modifying memory).
 
 ### Steps
-1. Download `HOI4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) (or from [`release/`](release/)).
+1. Download `HOI4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases).
 2. Extract into your HOI4 installation directory (`<HOI4_DIR>`, where `hoi4.exe` lives):
    - **Standard HOI4 (no existing `version.dll` in `<HOI4_DIR>`)**: Extract both `version.dll` and the `plugins/` folder directly into `<HOI4_DIR>`. The bundled `version.dll` is a minimal open-source proxy loader that forwards all 17 Windows `System32\version.dll` APIs transparently and loads `<HOI4_DIR>\plugins\*.dll` only inside `hoi4.exe`.
    - **Already using a third-party `version.dll` plugin loader**: **Keep your existing `version.dll` without overwriting it**, and copy only `plugins\hoi4_perf_accel.dll` and `plugins\hoi4_perf_accel.ini` into `<HOI4_DIR>\plugins\`.

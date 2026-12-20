@@ -1,4 +1,4 @@
-# HOI4 性能加速插件 `v1.2.1`（`1.20.1+ / 1.20.2.1+ x64`）
+# HOI4 性能加速插件 `v1.2.3`（`1.20.1+ / 1.20.2.1+ x64`）
 
 [English](README.md) | **简体中文**
 
@@ -54,7 +54,7 @@
 
 ---
 
-## 全部核心优化清单（`v1.2.0`）
+## 全部核心优化清单（`v1.2.3`）
 
 每项优化均针对实测剖析确认的 `hoi4.exe` 引擎瓶颈，严格保证 **100% 比特精确**。
 
@@ -125,7 +125,7 @@
 - **《钢铁雄心 4》（Hearts of Iron IV）Steam `1.20.1+`（Windows x64 / Steam Proton）** — 并通过 **100% 0-RVA 语义解析**自动兼容后续 x64 版本更新（若遇不兼容构建导致核心校验未通过，插件会安全静默退出、不修改任何内存）。
 
 ### 部署步骤
-1. 从最新 [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) 下载 `HOI4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
+1. 从最新 [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) 下载 `HOI4-Perf-Accelerator-win64.zip`。
 2. 按游戏环境二选一解压至 `<HOI4 游戏根目录>`（含 `hoi4.exe` 的目录）：
    - **未装过插件引导器（根目录无 `version.dll`）**：将 `version.dll` 与 `plugins\` 文件夹一起解压到 `<HOI4 游戏根目录>`。内置的 `version.dll` 为极简开源透明代理加载器，无损转发系统 `System32\version.dll` 的 17 个导出接口，且仅在宿主为 `hoi4.exe` 时加载 `plugins\*.dll`。
    - **已装第三方插件引导器（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\hoi4_perf_accel.dll` 和 `plugins\hoi4_perf_accel.ini` 复制进 `<HOI4 游戏根目录>\plugins\`。
