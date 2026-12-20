@@ -7,3 +7,5 @@ src/build/
 *.obj
 .vs/
 build/
+dist/
+release/

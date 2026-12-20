@@ -6,6 +6,12 @@ on:
     tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-win64:
@@ -14,7 +20,13 @@ jobs:
       - name: Checkout repository with SDK submodules
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           submodules: recursive
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -27,22 +39,55 @@ jobs:
       - name: Configure CMake (MSVC x64 Release)
         run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build hoi4_perf_accel & test_hoi4_offline
+      - name: Build hoi4_perf_accel, version.dll & test_hoi4_offline
         run: cmake --build build --config Release -- /m
 
       - name: Run Offline Unit & Parity Suite
         run: .\src\build\Release\test_hoi4_offline.exe
 
       - name: Verify Win7 SP1 x64 Clean Static IAT
-        run: python tools/audit_pe_imports.py .\src\build\Release\hoi4_perf_accel.dll
+        run: |
+          python tools/audit_pe_imports.py .\src\build\Release\hoi4_perf_accel.dll
+          python tools/audit_pe_imports.py .\src\build\Release\version.dll
 
       - name: Verify 0 Real Non-Stack Aligned SIMD Memory Operands
         run: python tools/audit_simd_alignment.py .\src\build\Release\hoi4_perf_accel.dll
+
+      - name: Package Release Archive (Win64)
+        shell: pwsh
+        run: |
+          $stage = "dist\HOI4-Perf-Accelerator"
+          New-Item -ItemType Directory -Force "$stage\plugins" | Out-Null
+          Copy-Item "src\build\Release\version.dll"             "$stage\version.dll"
+          Copy-Item "src\build\Release\hoi4_perf_accel.dll"     "$stage\plugins\hoi4_perf_accel.dll"
+          Copy-Item "config\hoi4_perf_accel.ini"                "$stage\plugins\hoi4_perf_accel.ini"
+          Copy-Item "config\安装方法.txt"                       "$stage\安装方法.txt"
+          Copy-Item "README.md","README_CN.md","LICENSE"        "$stage\"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\HOI4-Perf-Accelerator-win64.zip" -Force
+          Get-Item "dist\HOI4-Perf-Accelerator-win64.zip" | Format-Table Name,Length
+
+      - name: Attest Build Provenance (Sigstore/SLSA Trusted UTC Timestamp)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/HOI4-Perf-Accelerator-win64.zip
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: HOI4-Perf-Accelerator-win64
-          path: |
-            src/build/Release/hoi4_perf_accel.dll
-            config/hoi4_perf_accel.ini
+          path: dist/HOI4-Perf-Accelerator-win64.zip
+
+      - name: Extract Tag Release Notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $notes = git tag -l --format="%(contents)" "$env:GITHUB_REF_NAME"
+          [System.IO.File]::WriteAllText("dist\release_notes.md", ($notes -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: HOI4 Performance Accelerator ${{ github.ref_name }}
+          files: dist/HOI4-Perf-Accelerator-win64.zip
+          body_path: dist/release_notes.md
