@@ -305,6 +305,7 @@ void InitPlugin(HMODULE hMod) {
     fg_cfg.fg_idle_grace_ms      = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "fg_idle_grace_ms", 200, ini));
     fg_cfg.bg_render_interval_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
     fg_cfg.startup_skip_vsync    = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;
+    fg_cfg.menu_fps_cap          = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "menu_fps_cap", 60, ini));
     const bool fg_ok = sub_disabled("frame_gov", "frame_governor")
         ? false
         : hoi4_frame::InitFrameGovernor(hoi4_base, fg_cfg);

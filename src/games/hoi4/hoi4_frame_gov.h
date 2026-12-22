@@ -9,6 +9,7 @@ struct FrameGovConfig {
     uint32_t fg_idle_grace_ms      = 0u;
     double   bg_render_interval_ms = 350.0;
     bool     startup_skip_vsync    = true;
+    uint32_t menu_fps_cap          = 60u;
 };
 
 struct FrameGovStats {

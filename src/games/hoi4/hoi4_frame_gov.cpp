@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>
 #include "hoi4_frame_gov.h"
 #include "hoi4_sim_accel.h"
 #include "hoi4_sigs.h"
@@ -33,14 +34,18 @@ constexpr double kScriptedGuiMaxStaleMs = 100.0;
 uint32_t g_off_present_vsync = 0;
 
 std::atomic<bool>     g_seen_first_tick{false};
+std::atomic<bool>     g_startup_loading_done{false};
 std::atomic<bool>     g_speed5_active{false};
 std::atomic<uint64_t> g_last_render_bits{0};
 std::atomic<uint64_t> g_last_mp_xfer_tick_ms{0};
 
-double g_prev_tick_start_ms     = 0.0;
-double g_prev_tick_end_ms       = 0.0;
-double g_ema_period_ms          = 300.0;
-int    g_fast_streak            = 0;
+double   g_prev_tick_start_ms       = 0.0;
+double   g_prev_tick_end_ms         = 0.0;
+double   g_ema_period_ms            = 300.0;
+int      g_fast_streak              = 0;
+double   g_last_startup_present_ms  = 0.0;
+uint32_t g_fast_present_streak      = 0u;
+double   g_last_menu_present_ms     = 0.0;
 bool   g_skip_render_this_frame = false;
 bool   g_skip_was_bg            = false;
 bool   g_sgui_decision_valid    = false;
@@ -199,19 +204,60 @@ void __fastcall DetourInGameIdlerRender(void* idler) {
     g_gov.NotifyRenderCompletedAt(done_ms);
 }
 
+void PaceMainMenuFrame(double target_ms) noexcept {
+    if (target_ms <= 0.0) return;
+    double now_ms = g_gov.NowMs();
+    if (g_last_menu_present_ms > 0.0) {
+        const double elapsed_ms = now_ms - g_last_menu_present_ms;
+        if (elapsed_ms >= 0.0 && elapsed_ms < target_ms) {
+            const double rem_ms = target_ms - elapsed_ms;
+            if (rem_ms > 2.0) {
+                const DWORD sleep_ms = static_cast<DWORD>(rem_ms - 1.5);
+                if (sleep_ms > 0u) {
+                    Sleep(sleep_ms);
+                }
+            }
+            for (;;) {
+                now_ms = g_gov.NowMs();
+                if ((now_ms - g_last_menu_present_ms) >= target_ms) break;
+                _mm_pause();
+            }
+        }
+    }
+    g_last_menu_present_ms = now_ms;
+}
+
 uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
     hoi4_sim::PollCurrentGameWorldLifecycle();
     g_present_calls.fetch_add(1, std::memory_order_relaxed);
 
+    const double now_ms = g_gov.NowMs();
+    const bool seen_tick = g_seen_first_tick.load(std::memory_order_relaxed);
+    bool loading_done = g_startup_loading_done.load(std::memory_order_relaxed);
+    if (!seen_tick && !loading_done) {
+        if (g_last_startup_present_ms > 0.0) {
+            const double dt_ms = now_ms - g_last_startup_present_ms;
+            if (dt_ms >= 0.0 && dt_ms < 20.0) {
+                if (++g_fast_present_streak >= 16u) {
+                    g_startup_loading_done.store(true, std::memory_order_relaxed);
+                    loading_done = true;
+                }
+            } else {
+                g_fast_present_streak = 0u;
+            }
+        }
+        g_last_startup_present_ms = now_ms;
+    }
+
     bool skip_vsync = false;
+    const bool mp_active = IsMpTransferRecentlyActive();
     if (d3d_dev && g_off_present_vsync != 0) {
-        if (IsMpTransferRecentlyActive()) {
+        if (mp_active) {
             skip_vsync = true;
-        } else if (g_cfg.startup_skip_vsync && !g_seen_first_tick.load(std::memory_order_relaxed)) {
+        } else if (g_cfg.startup_skip_vsync && !seen_tick && !loading_done) {
             skip_vsync = true;
         } else if ((g_cfg.startup_skip_vsync || g_cfg.fg_speed5_decouple) &&
                    g_speed5_active.load(std::memory_order_relaxed)) {
-            const double now_ms = g_gov.NowMs();
             if (g_gov.IsSimRecentlyActive(now_ms, 900.0)) {
                 skip_vsync = true;
             }
@@ -226,8 +272,22 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
             const uint8_t ret = g_orig_present(d3d_dev);
             *vsync_byte = orig;
             g_present_vsync_skipped.fetch_add(1, std::memory_order_relaxed);
+            g_last_menu_present_ms = 0.0;
             return ret;
         }
+    }
+
+    if (!seen_tick && loading_done && !mp_active && g_cfg.menu_fps_cap > 0u) {
+        const bool vsync_on = (d3d_dev != nullptr && g_off_present_vsync != 0u) &&
+                              (*reinterpret_cast<const uint8_t*>(
+                                   reinterpret_cast<const uint8_t*>(d3d_dev) + g_off_present_vsync) != 0u);
+        if (!vsync_on) {
+            PaceMainMenuFrame(1000.0 / static_cast<double>(g_cfg.menu_fps_cap));
+        } else {
+            g_last_menu_present_ms = 0.0;
+        }
+    } else {
+        g_last_menu_present_ms = 0.0;
     }
     return g_orig_present(d3d_dev);
 }
@@ -236,6 +296,15 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
 
 bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     g_cfg = cfg;
+    if (g_cfg.menu_fps_cap > 0u && g_cfg.menu_fps_cap < 15u) {
+        g_cfg.menu_fps_cap = 15u;
+    } else if (g_cfg.menu_fps_cap > 1000u) {
+        g_cfg.menu_fps_cap = 1000u;
+    }
+    g_startup_loading_done.store(false, std::memory_order_relaxed);
+    g_last_startup_present_ms = 0.0;
+    g_fast_present_streak     = 0u;
+    g_last_menu_present_ms    = 0.0;
 
     ckit::frame::GovernorPolicy pol{};
     pol.unthrottle_background = true;
@@ -247,7 +316,7 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     pol.idle_input_grace_ms   = cfg.fg_idle_grace_ms;
     g_gov.Init(pol);
 
-    if (!cfg.fg_speed5_decouple && cfg.bg_render_interval_ms <= 0.0 && !cfg.startup_skip_vsync) {
+    if (!cfg.fg_speed5_decouple && cfg.bg_render_interval_ms <= 0.0 && !cfg.startup_skip_vsync && g_cfg.menu_fps_cap == 0u) {
         return false;
     }
 
@@ -318,7 +387,7 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
         }
     }
 
-    if ((cfg.startup_skip_vsync || cfg.fg_speed5_decouple) &&
+    if ((cfg.startup_skip_vsync || cfg.fg_speed5_decouple || g_cfg.menu_fps_cap > 0u) &&
         s.rva_swapchain_present && s.near_swapchain_present >= 5 && s.off_present_vsync != 0) {
         g_off_present_vsync = s.off_present_vsync;
         const uintptr_t addr = host_base + s.rva_swapchain_present;
