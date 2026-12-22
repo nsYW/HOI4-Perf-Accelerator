@@ -19,12 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-Third-Party Notices:
-- Microsoft mimalloc v2.1.9 (src/third_party/mimalloc/) is licensed under the MIT License.
-  Copyright (c) 2018-2024 Microsoft Corporation, Daan Leijen.
-- zlib-ng v2.2.4 (src/third_party/zlib-ng/) is licensed under the zlib License.
-  Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler; zlib-ng contributors.
-- libdeflate v1.23 (src/third_party/libdeflate/) is licensed under the MIT License.
-  Copyright 2016 Eric Biggers.
