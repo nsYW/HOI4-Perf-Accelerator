@@ -24,6 +24,7 @@ using FnSwapChainPresent    = uint8_t(__fastcall*)(void* d3d_dev);
 using FnScriptedWinMgrUpd   = void(__fastcall*)(void* mgr);
 
 FnIdlerRender       g_orig_render               = nullptr;
+FnIdlerRender       g_orig_frontend_render      = nullptr;
 FnGMapUpdate        g_orig_gmap_update          = nullptr;
 FnEntityAnimUpdate  g_orig_anim_update          = nullptr;
 FnSwapChainPresent  g_orig_present              = nullptr;
@@ -34,17 +35,15 @@ constexpr double kScriptedGuiMaxStaleMs = 100.0;
 uint32_t g_off_present_vsync = 0;
 
 std::atomic<bool>     g_seen_first_tick{false};
-std::atomic<bool>     g_startup_loading_done{false};
 std::atomic<bool>     g_speed5_active{false};
 std::atomic<uint64_t> g_last_render_bits{0};
+std::atomic<uint64_t> g_last_frontend_render_bits{0};
 std::atomic<uint64_t> g_last_mp_xfer_tick_ms{0};
 
 double   g_prev_tick_start_ms       = 0.0;
 double   g_prev_tick_end_ms         = 0.0;
 double   g_ema_period_ms            = 300.0;
 int      g_fast_streak              = 0;
-double   g_last_startup_present_ms  = 0.0;
-uint32_t g_fast_present_streak      = 0u;
 double   g_last_menu_present_ms     = 0.0;
 bool   g_skip_render_this_frame = false;
 bool   g_skip_was_bg            = false;
@@ -67,8 +66,9 @@ alignas(64) std::atomic<uint64_t> g_present_vsync_skipped{0};
 alignas(64) std::atomic<uint64_t> g_scripted_gui_calls{0};
 alignas(64) std::atomic<uint64_t> g_scripted_gui_skipped{0};
 
-bool g_render_hooked       = false;
-bool g_gmap_hooked         = false;
+bool g_render_hooked          = false;
+bool g_frontend_render_hooked = false;
+bool g_gmap_hooked            = false;
 bool g_anim_hooked         = false;
 bool g_present_hooked      = false;
 bool g_scripted_gui_hooked = false;
@@ -227,34 +227,29 @@ void PaceMainMenuFrame(double target_ms) noexcept {
     g_last_menu_present_ms = now_ms;
 }
 
+void __fastcall DetourFrontEndIdlerRender(void* idler) {
+    g_last_frontend_render_bits.store(DblToBits(g_gov.NowMs()), std::memory_order_relaxed);
+    g_orig_frontend_render(idler);
+}
+
 uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
     hoi4_sim::PollCurrentGameWorldLifecycle();
     g_present_calls.fetch_add(1, std::memory_order_relaxed);
 
     const double now_ms = g_gov.NowMs();
     const bool seen_tick = g_seen_first_tick.load(std::memory_order_relaxed);
-    bool loading_done = g_startup_loading_done.load(std::memory_order_relaxed);
-    if (!seen_tick && !loading_done) {
-        if (g_last_startup_present_ms > 0.0) {
-            const double dt_ms = now_ms - g_last_startup_present_ms;
-            if (dt_ms >= 0.0 && dt_ms < 20.0) {
-                if (++g_fast_present_streak >= 16u) {
-                    g_startup_loading_done.store(true, std::memory_order_relaxed);
-                    loading_done = true;
-                }
-            } else {
-                g_fast_present_streak = 0u;
-            }
-        }
-        g_last_startup_present_ms = now_ms;
-    }
+    const double last_fe_ms = BitsToDbl(g_last_frontend_render_bits.load(std::memory_order_relaxed));
+    const bool in_main_menu = g_frontend_render_hooked &&
+                              (last_fe_ms > 0.0) &&
+                              ((now_ms - last_fe_ms) >= 0.0) &&
+                              ((now_ms - last_fe_ms) < 500.0);
 
     bool skip_vsync = false;
     const bool mp_active = IsMpTransferRecentlyActive();
     if (d3d_dev && g_off_present_vsync != 0) {
         if (mp_active) {
             skip_vsync = true;
-        } else if (g_cfg.startup_skip_vsync && !seen_tick && !loading_done) {
+        } else if (g_cfg.startup_skip_vsync && !seen_tick && !in_main_menu) {
             skip_vsync = true;
         } else if ((g_cfg.startup_skip_vsync || g_cfg.fg_speed5_decouple) &&
                    g_speed5_active.load(std::memory_order_relaxed)) {
@@ -277,7 +272,7 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
         }
     }
 
-    if (!seen_tick && loading_done && !mp_active && g_cfg.menu_fps_cap > 0u) {
+    if (in_main_menu && !mp_active && g_cfg.menu_fps_cap > 0u) {
         const bool vsync_on = (d3d_dev != nullptr && g_off_present_vsync != 0u) &&
                               (*reinterpret_cast<const uint8_t*>(
                                    reinterpret_cast<const uint8_t*>(d3d_dev) + g_off_present_vsync) != 0u);
@@ -301,10 +296,8 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     } else if (g_cfg.menu_fps_cap > 1000u) {
         g_cfg.menu_fps_cap = 1000u;
     }
-    g_startup_loading_done.store(false, std::memory_order_relaxed);
-    g_last_startup_present_ms = 0.0;
-    g_fast_present_streak     = 0u;
-    g_last_menu_present_ms    = 0.0;
+    g_last_frontend_render_bits.store(0, std::memory_order_relaxed);
+    g_last_menu_present_ms = 0.0;
 
     ckit::frame::GovernorPolicy pol{};
     pol.unthrottle_background = true;
@@ -383,6 +376,23 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
                                           &orig)) {
             g_orig_anim_update = reinterpret_cast<FnEntityAnimUpdate>(orig);
             g_anim_hooked = true;
+            any = true;
+        }
+    }
+
+    if ((cfg.startup_skip_vsync || g_cfg.menu_fps_cap > 0u) &&
+        s.rva_frontend_idler_rndr && s.near_frontend_idler_rndr >= 5) {
+        const uintptr_t addr = host_base + s.rva_frontend_idler_rndr;
+        const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
+        void* orig = nullptr;
+        if (eng::patch::InstallInlineAuto("HOI4_CFrontEndIdler_Render",
+                                          addr,
+                                          s.near_frontend_idler_rndr,
+                                          abs_len ? abs_len : 14,
+                                          reinterpret_cast<void*>(&DetourFrontEndIdlerRender),
+                                          &orig)) {
+            g_orig_frontend_render   = reinterpret_cast<FnIdlerRender>(orig);
+            g_frontend_render_hooked = true;
             any = true;
         }
     }

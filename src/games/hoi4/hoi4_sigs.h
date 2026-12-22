@@ -586,6 +586,7 @@ struct ResolvedSigs {
     uint32_t rva_mod_push_child          = 0;
     uint32_t rva_mod_copy_scaled         = 0;
     uint32_t rva_mod_children_resize     = 0;
+    uint32_t rva_frontend_idler_rndr     = 0;
 
     uint32_t off_task_impl              = 0;
     uint32_t off_task_state             = 0;
@@ -617,6 +618,7 @@ struct ResolvedSigs {
     uint8_t  near_task_init         = 0;
     uint8_t  near_hourly_tick       = 0;
     uint8_t  near_ingame_idler_rndr = 0;
+    uint8_t  near_frontend_idler_rndr = 0;
     uint8_t  near_swapchain_present = 0;
     uint8_t  near_modifier_get_val  = 0;
     uint8_t  near_var_map_find      = 0;

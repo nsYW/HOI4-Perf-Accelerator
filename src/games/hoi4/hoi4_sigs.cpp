@@ -22,13 +22,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u;
-constexpr uint32_t kCacheVersion = 53u;
-constexpr uint32_t kRvaSlotCount = 563u;
+constexpr uint32_t kCacheVersion = 54u;
+constexpr uint32_t kRvaSlotCount = 564u;
 constexpr uint32_t kOffSlotCount = 28u;
 constexpr uint32_t kExtraBytes   = 336u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v53_wavee6_20261215";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v54_frontend_idler_20261222";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4641,6 +4641,7 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_mod_push_child);
     rvas.push_back(s.rva_mod_copy_scaled);
     rvas.push_back(s.rva_mod_children_resize);
+    rvas.push_back(s.rva_frontend_idler_rndr);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4972,6 +4973,7 @@ void PackToVectors(const ResolvedSigs& s,
     extra[320] = s.near_std_str_assign;
     extra[321] = s.near_mod_push_child;
     extra[322] = s.near_mod_copy_scaled;
+    extra[323] = s.near_frontend_idler_rndr;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5517,6 +5519,7 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_mod_push_child          = rvas[560];
     s.rva_mod_copy_scaled         = rvas[561];
     s.rva_mod_children_resize     = rvas[562];
+    s.rva_frontend_idler_rndr     = rvas[563];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5847,6 +5850,7 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_std_str_assign         = extra[320];
     s.near_mod_push_child         = extra[321];
     s.near_mod_copy_scaled        = extra[322];
+    s.near_frontend_idler_rndr    = extra[323];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -9468,6 +9472,14 @@ void SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
                 out.rva_ingame_idler_rndr = v29;
             }
         }
+        const auto* fe_vtables = rtti.FindByMangledName(".?AVCFrontEndIdler@@");
+        if (fe_vtables && !fe_vtables->empty()) {
+            const uint32_t vt = (*fe_vtables)[0];
+            uint32_t v29 = 0;
+            if (pe.ReadPtrRva(vt + 29u * 8u, v29) && pe.IsTextRva(v29, 16)) {
+                out.rva_frontend_idler_rndr = v29;
+            }
+        }
     }
 
     ParallelRawAobCache aob_cache;
@@ -9889,8 +9901,9 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_worker_entry      = ComputeSafeHookLen(pe, out.rva_worker_entry);
     out.near_task_init         = ComputeSafeHookLen(pe, out.rva_task_init);
     out.near_hourly_tick       = ComputeSafeHookLen(pe, out.rva_hourly_tick);
-    out.near_ingame_idler_rndr = ComputeSafeHookLen(pe, out.rva_ingame_idler_rndr);
-    out.near_swapchain_present = ComputeSafeHookLen(pe, out.rva_swapchain_present);
+    out.near_ingame_idler_rndr   = ComputeSafeHookLen(pe, out.rva_ingame_idler_rndr);
+    out.near_frontend_idler_rndr = ComputeSafeHookLen(pe, out.rva_frontend_idler_rndr);
+    out.near_swapchain_present   = ComputeSafeHookLen(pe, out.rva_swapchain_present);
     out.near_modifier_get_val  = ComputeSafeHookLen(pe, out.rva_modifier_get_value);
     out.near_var_map_find      = ComputeSafeHookLen(pe, out.rva_var_map_find);
     for (uint32_t i = 0; i < out.array_insert_8_count; ++i) {
