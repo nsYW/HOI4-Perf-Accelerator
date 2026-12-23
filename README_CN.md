@@ -140,6 +140,7 @@
        └── hoi4_perf_accel.ini
    ```
 3. 正常启动游戏。运行日志输出在 `plugins\hoi4_perf_accel.log`；如需记录逐日/逐小时基准报告（`hoi4_perf_accel_summary.txt`、`hoi4_perf_accel_days.csv`），将 `plugins\hoi4_perf_accel.ini` 中的 `log_bench` 设为 `1`。
+4. **若 Windows 下 `plugins\` 未生成 `.log`（插件未加载）**：右键 `hoi4.exe` → **属性 → 兼容性**，**取消勾选「禁用全屏优化」**（以及兼容模式选项）。开启兼容性选项会触发 Windows 加载 `System32\AcGenral.dll`，该系统库会抢先导入 `System32\version.dll`，导致游戏根目录的代理 `version.dll` 被跳过。
 
 ### Linux / Steam Deck（通过 Steam Proton 运行）
 1. 在 Steam 中打开 HOI4 **属性 → 兼容性**，强制启用 **Proton**（运行 Windows x64 版 `hoi4.exe`），将 `version.dll` 与 `plugins/` 放入游戏根目录。

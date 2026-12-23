@@ -140,6 +140,7 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
        └── hoi4_perf_accel.ini
    ```
 3. Launch HOI4 normally. Startup diagnostics are written to `plugins\hoi4_perf_accel.log`; set `log_bench = 1` in `plugins\hoi4_perf_accel.ini` to record per-day / per-hour benchmark reports (`hoi4_perf_accel_summary.txt`, `hoi4_perf_accel_days.csv`).
+4. **If no `.log` appears in `plugins\` on Windows (plugin not loading)**: right-click `hoi4.exe` → **Properties → Compatibility** and **untick "Disable fullscreen optimizations"** (as well as any compatibility mode). Windows AppCompat loads `System32\AcGenral.dll`, which imports `System32\version.dll` ahead of the game's directory and bypasses the local proxy `version.dll`.
 
 ### Linux / Steam Deck (via Steam Proton)
 1. In Steam, open HOI4 **Properties → Compatibility**, force a **Proton** version so Steam runs the Windows x64 `hoi4.exe`, and extract `version.dll` + `plugins/` into `<HOI4_DIR>`.
