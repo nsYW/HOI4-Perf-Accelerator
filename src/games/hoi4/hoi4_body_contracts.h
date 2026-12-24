@@ -1,6 +1,11 @@
 #pragma once
 #include <cstdint>
 
+// Auto-generated Normalized Body & Struct-Displacement Contracts for HOI4.
+// Source PE: ts=0x6B201DE4 img=0x38B5000
+// Refresh after any HOI4 game update via:
+//   test_hoi4_offline.exe --dump-contracts <path/to/hoi4.exe> <out_header.h>
+// Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define HOI4_BODY_CONTRACT_SLOTS(X) \
     X("ingame_idler_rndr", rva_ingame_idler_rndr, near_ingame_idler_rndr, 0x5B907BF1B9F08F82ULL, 0xB9637E2C06A19DB5ULL, 0x4536C1BADE989D34ULL, 0x418C7B1A70CEC028ULL) \
     X("var_map_find", rva_var_map_find, near_var_map_find, 0x1AA3EE461D442FF6ULL, 0xF40E1A6973EB2C16ULL, 0x8153D72F9967B624ULL, 0x0000000000000000ULL) \
@@ -264,4 +269,31 @@
     X("mod_create_breakdown", rva_mod_create_breakdown, near_mod_create_breakdown, 0x7665FACD4F8FDEB2ULL, 0xF170F0A2A40ED5EAULL, 0x7313CAB140941913ULL, 0x0000000000000000ULL) \
     X("std_str_assign", rva_std_str_assign, near_std_str_assign, 0x43B77F57E060C8ACULL, 0xDE6C25656A92B0C6ULL, 0xA0C34BB667540382ULL, 0x15D15033C25336B1ULL) \
     X("mod_push_child", rva_mod_push_child, near_mod_push_child, 0xAA09C19FD63B8783ULL, 0x9817015137FBCE3BULL, 0xADEC9B2B287B2765ULL, 0x0000000000000000ULL) \
-    X("mod_copy_scaled", rva_mod_copy_scaled, near_mod_copy_scaled, 0x863DC1E39FBC630BULL, 0x0A6FA5493F27BF27ULL, 0xFE4C95825533CBF5ULL, 0x0000000000000000ULL)
+    X("mod_copy_scaled", rva_mod_copy_scaled, near_mod_copy_scaled, 0x863DC1E39FBC630BULL, 0x0A6FA5493F27BF27ULL, 0xFE4C95825533CBF5ULL, 0x0000000000000000ULL) \
+    X("task_wait", rva_task_wait, near_task_wait, 0x7CCF308052828CC3ULL, 0x0000000000000000ULL, 0xF093A22A3AE6C8FEULL, 0x0000000000000000ULL) \
+    X("worker_entry", rva_worker_entry, near_worker_entry, 0xE484EDE81E4752D9ULL, 0x0000000000000000ULL, 0x622668D361157F67ULL, 0x0000000000000000ULL) \
+    X("task_init", rva_task_init, near_task_init, 0x00ECAC4363BEFD29ULL, 0x0000000000000000ULL, 0x46E1938860C08ABDULL, 0x0000000000000000ULL) \
+    X("hourly_tick", rva_hourly_tick, near_hourly_tick, 0xAC8CF5A300EACD29ULL, 0x0000000000000000ULL, 0x74E25F1F507BE934ULL, 0x0000000000000000ULL) \
+    X("frontend_idler_rndr", rva_frontend_idler_rndr, near_frontend_idler_rndr, 0xC9571CE0A928B1F4ULL, 0x0000000000000000ULL, 0xB6313FFD52A41E8FULL, 0x0000000000000000ULL) \
+    X("swapchain_present", rva_swapchain_present, near_swapchain_present, 0xD92B1D7D0110B913ULL, 0x0000000000000000ULL, 0xBBC59FDB47F79FE1ULL, 0x0000000000000000ULL) \
+    X("worker_try_pop", rva_worker_try_pop, near_worker_try_pop, 0x51E68D6DA70FB6FAULL, 0x0000000000000000ULL, 0xA71ED2B7FFFBB2E6ULL, 0x0000000000000000ULL) \
+    X("arr4_push_back", rva_arr4_push_back, near_arr4_push_back, 0xAA09C19FD63B8783ULL, 0x0000000000000000ULL, 0x4FB7BB402BC40788ULL, 0x0000000000000000ULL) \
+    X("tree48_clear", rva_tree48_clear, near_tree48_clear, 0x49D6A3B8EA6FBBBCULL, 0x0000000000000000ULL, 0x6C0F055948A5D921ULL, 0x0000000000000000ULL) \
+    X("fixed_sqrt", rva_fixed_sqrt, near_fixed_sqrt, 0x27CFEB515D3AEDBFULL, 0x0000000000000000ULL, 0xE7199809445F9099ULL, 0x0000000000000000ULL) \
+    X("arr4_resize", rva_arr4_resize, near_arr4_resize, 0xC06A66046A647E25ULL, 0x0000000000000000ULL, 0xCB1089C360F0D3D8ULL, 0x0000000000000000ULL) \
+    X("bsearch40", rva_bsearch40, near_bsearch40, 0x20232C48F92FD53AULL, 0x0000000000000000ULL, 0x52DD03F4095D5D08ULL, 0x0000000000000000ULL) \
+    X("sort_item16", rva_sort_item16, near_sort_item16, 0x435915E9BDB38944ULL, 0x0000000000000000ULL, 0x081EE4F03E5ED9E3ULL, 0x0000000000000000ULL) \
+    X("fill_u16", rva_fill_u16, near_fill_u16, 0x1ACCAD00EE43562BULL, 0x0000000000000000ULL, 0x71BA2C84B291A684ULL, 0x0000000000000000ULL) \
+    X("ringbuf_accum64", rva_ringbuf_accum64, near_ringbuf_accum64, 0x3D9958856823A4D2ULL, 0x0000000000000000ULL, 0x2E9A47FACABB3D60ULL, 0x0000000000000000ULL) \
+    X("gauss_mul_leaf", rva_gauss_mul_leaf, near_gauss_mul_leaf, 0x4C3C318B174DB40AULL, 0x0000000000000000ULL, 0x73FCC6CA2F79DEE1ULL, 0x0000000000000000ULL) \
+    X("md5_transform", rva_md5_transform, near_md5_transform, 0xFC92A2C3D0F35EDBULL, 0x0000000000000000ULL, 0x60EF187C0AEE7D50ULL, 0x0000000000000000ULL) \
+    X("murmurhash3_stream", rva_murmurhash3_stream, near_murmurhash3_stream, 0x1ACCAD00EE43562BULL, 0x0000000000000000ULL, 0x11E1F64712CCA7A6ULL, 0x0000000000000000ULL) \
+    X("sort_render16", rva_sort_render16, near_sort_render16, 0x1C5D85BAFEABC410ULL, 0x0000000000000000ULL, 0xC8FF70D1D0DEAFA9ULL, 0x0000000000000000ULL) \
+    X("flip_dir", rva_flip_dir, near_flip_dir, 0xE0EEEF81FC2871C8ULL, 0x0000000000000000ULL, 0xE4DCEE36447EFBC3ULL, 0x0000000000000000ULL) \
+    X("fixed_sqrt_wrap", rva_fixed_sqrt_wrap, near_fixed_sqrt_wrap, 0xAB655E9516C0B945ULL, 0x0000000000000000ULL, 0xFCE10E82392A4E2EULL, 0x0000000000000000ULL) \
+    X("remove_ptr_arr", rva_remove_ptr_arr, near_remove_ptr_arr, 0x63323CF18FCF89C6ULL, 0x0000000000000000ULL, 0xDF2CE6AC3A8887FAULL, 0x0000000000000000ULL) \
+    X("get_or_load_shader", rva_get_or_load_shader, near_get_or_load_shader, 0x684C096EA5E76890ULL, 0x0000000000000000ULL, 0xB5A078F03F7983B5ULL, 0x0000000000000000ULL) \
+    X("open_texture_file", rva_open_texture_file, near_open_texture_file, 0x0783E18DB08875F1ULL, 0x0000000000000000ULL, 0xF5A37174506717DFULL, 0x0000000000000000ULL) \
+    X("mp_steam_send_pkt", rva_mp_steam_send_pkt, near_mp_steam_send_pkt, 0xC6B916514AA4196DULL, 0x0000000000000000ULL, 0x18B770BA1548E2A3ULL, 0x0000000000000000ULL) \
+    X("locked_remove_ptr", rva_locked_remove_ptr, near_locked_remove_ptr, 0xA6A0D66B538CD461ULL, 0x0000000000000000ULL, 0x575925872F248168ULL, 0x0000000000000000ULL) \
+    X("update_targeted_dec", rva_update_targeted_dec, near_update_targeted_dec, 0xA69E14F78F3C605DULL, 0x0000000000000000ULL, 0x67A052069B674CBFULL, 0x0000000000000000ULL)

@@ -2610,13 +2610,6 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     continue;
                 }
 
-                const int32_t p8_lim = (rcnt < 8) ? rcnt : 8;
-                for (int32_t p = 0; p < p8_lim; ++p) {
-                    if (uint8_t* const rp = routes[p]) {
-                        _mm_prefetch(reinterpret_cast<const char*>(rp), _MM_HINT_T0);
-                    }
-                }
-
                 const uint64_t* const row_ti = bm_row_ready
                     ? (bm_pos + static_cast<size_t>(static_cast<uint32_t>(c_idx)) * bm_words)
                     : nullptr;
@@ -2631,54 +2624,105 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     std::memset(rel_ok,   0, static_cast<size_t>(rel_words) * sizeof(uint64_t));
                 }
 
-                for (int32_t k = 0; k < rcnt; ++k) {
-                    if (k + 8 < rcnt) {
-                        if (uint8_t* const r8 = routes[k + 8]) {
-                            _mm_prefetch(reinterpret_cast<const char*>(r8), _MM_HINT_T0);
+                struct TradeRouteStageState {
+                    uint8_t* route = nullptr;
+                    uint32_t o_raw = 0u;
+                    int32_t  o_idx = -1;
+                    bool     valid = false;
+                };
+                algo_core::GroupPrefetch8::RunMultiStage<TradeRouteStageState>(
+                    static_cast<size_t>(rcnt),
+                    3u,
+                    [&](size_t k, TradeRouteStageState& st) noexcept {
+                        st.route = routes[k];
+                        st.o_raw = 0u;
+                        st.o_idx = -1;
+                        st.valid = (st.route != nullptr);
+                        if (st.route) {
+                            algo_core::PrefetchT0(st.route);
                         }
-                    }
-
-                    uint8_t* const route = routes[k];
-                    if (!route) continue;
-                    const uint32_t o_raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
-                    const int32_t  o_idx = (o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o_raw]);
-                    if (static_cast<uint32_t>(o_idx) >= static_cast<uint32_t>(rel_cnt)) {
-                        continue;
-                    }
-
-                    const bool o_canon =
-                        (o_idx >= canon.canon_lo) &&
-                        (o_idx < canon.canon_hi) &&
-                        (!canon.skip_self || o_idx != c_idx);
-
-                    if (!o_canon) {
-                        if (!EvalCanTradeRelation(
-                                rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, all_countries,
-                                bm_pos, bm_n, bm_words)) {
-                            continue;
+                    },
+                    [&](size_t stage, TradeRouteStageState& st) {
+                        if (!st.valid) return;
+                        if (stage == 0u) {
+                            st.o_raw = *reinterpret_cast<const uint32_t*>(st.route + 0x34);
+                            st.o_idx = (st.o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[st.o_raw]);
+                            if (static_cast<uint32_t>(st.o_idx) >= static_cast<uint32_t>(rel_cnt)) {
+                                st.valid = false;
+                                return;
+                            }
+                            if (const uint8_t* const rel = rels[st.o_idx]) {
+                                algo_core::PrefetchT0(rel + 0x260);
+                                algo_core::PrefetchT0(rel + 0x2E8);
+                            }
+                            if (!row_ti || static_cast<uint32_t>(st.o_idx) >= bm_n) {
+                                if (const uint8_t* const oc = all_countries[st.o_idx]) {
+                                    algo_core::PrefetchT0(oc + 0xF0);
+                                }
+                            }
+                            return;
                         }
-                    } else {
-                        if (row_ti && static_cast<uint32_t>(o_idx) < bm_n) {
-                            const uint32_t w   = static_cast<uint32_t>(o_idx) >> 6u;
-                            const uint64_t bit = 1ULL << (static_cast<uint32_t>(o_idx) & 63u);
-                            if ((row_ti[w] & bit) == 0ULL) continue;
+                        if (stage == 1u) {
+                            if (const uint8_t* const rel = rels[st.o_idx]) {
+                                if (const uint8_t* const war = *reinterpret_cast<const uint8_t* const*>(rel + 0x2E8)) {
+                                    algo_core::PrefetchT0(war + 0x40);
+                                }
+                            }
+                            return;
+                        }
+                        uint8_t* const route = st.route;
+                        const uint32_t o_raw = st.o_raw;
+                        const int32_t  o_idx = st.o_idx;
+
+                        const bool o_canon =
+                            (o_idx >= canon.canon_lo) &&
+                            (o_idx < canon.canon_hi) &&
+                            (!canon.skip_self || o_idx != c_idx);
+
+                        if (!o_canon) {
+                            if (!EvalCanTradeRelation(
+                                    rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, all_countries,
+                                    bm_pos, bm_n, bm_words)) {
+                                return;
+                            }
                         } else {
-                            const uint8_t* const other_ctry = all_countries[o_idx];
-                            if (!other_ctry) continue;
-                            const int32_t o_ti_cnt = *reinterpret_cast<const int32_t*>(other_ctry + 0xFC);
-                            if (static_cast<uint32_t>(c_idx) >= static_cast<uint32_t>(o_ti_cnt)) continue;
-                            const int64_t* const o_ti_arr = *reinterpret_cast<const int64_t* const*>(other_ctry + 0xF0);
-                            if (!o_ti_arr || o_ti_arr[c_idx] <= 0LL) continue;
-                        }
-
-                        bool rel_pass = false;
-                        if (static_cast<uint32_t>(o_idx) < rel_cap_n) {
-                            const uint32_t rw   = static_cast<uint32_t>(o_idx) >> 6u;
-                            const uint64_t rbit = 1ULL << (static_cast<uint32_t>(o_idx) & 63u);
-                            if ((rel_seen[rw] & rbit) != 0ULL) {
-                                rel_pass = ((rel_ok[rw] & rbit) != 0ULL);
+                            if (row_ti && static_cast<uint32_t>(o_idx) < bm_n) {
+                                const uint32_t w   = static_cast<uint32_t>(o_idx) >> 6u;
+                                const uint64_t bit = 1ULL << (static_cast<uint32_t>(o_idx) & 63u);
+                                if ((row_ti[w] & bit) == 0ULL) return;
                             } else {
-                                rel_seen[rw] |= rbit;
+                                const uint8_t* const other_ctry = all_countries[o_idx];
+                                if (!other_ctry) return;
+                                const int32_t o_ti_cnt = *reinterpret_cast<const int32_t*>(other_ctry + 0xFC);
+                                if (static_cast<uint32_t>(c_idx) >= static_cast<uint32_t>(o_ti_cnt)) return;
+                                const int64_t* const o_ti_arr = *reinterpret_cast<const int64_t* const*>(other_ctry + 0xF0);
+                                if (!o_ti_arr || o_ti_arr[c_idx] <= 0LL) return;
+                            }
+
+                            bool rel_pass = false;
+                            if (static_cast<uint32_t>(o_idx) < rel_cap_n) {
+                                const uint32_t rw   = static_cast<uint32_t>(o_idx) >> 6u;
+                                const uint64_t rbit = 1ULL << (static_cast<uint32_t>(o_idx) & 63u);
+                                if ((rel_seen[rw] & rbit) != 0ULL) {
+                                    rel_pass = ((rel_ok[rw] & rbit) != 0ULL);
+                                } else {
+                                    rel_seen[rw] |= rbit;
+                                    const uint8_t* const rel = rels[o_idx];
+                                    if (rel) {
+                                        const uint64_t block_flags =
+                                            *reinterpret_cast<const uint64_t*>(rel + 0x2F8) |
+                                            *reinterpret_cast<const uint64_t*>(rel + 0x260) |
+                                            *reinterpret_cast<const uint64_t*>(rel + 0x268);
+                                        if (block_flags == 0ULL) {
+                                            const uint8_t* const war = *reinterpret_cast<const uint8_t* const*>(rel + 0x2E8);
+                                            if (!war || war[0x49] != 0u) {
+                                                rel_pass = true;
+                                                rel_ok[rw] |= rbit;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
                                 const uint8_t* const rel = rels[o_idx];
                                 if (rel) {
                                     const uint64_t block_flags =
@@ -2687,39 +2731,23 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                                         *reinterpret_cast<const uint64_t*>(rel + 0x268);
                                     if (block_flags == 0ULL) {
                                         const uint8_t* const war = *reinterpret_cast<const uint8_t* const*>(rel + 0x2E8);
-                                        if (!war || war[0x49] != 0u) {
-                                            rel_pass = true;
-                                            rel_ok[rw] |= rbit;
-                                        }
+                                        rel_pass = (!war || war[0x49] != 0u);
                                     }
                                 }
                             }
-                        } else {
-                            const uint8_t* const rel = rels[o_idx];
-                            if (rel) {
-                                const uint64_t block_flags =
-                                    *reinterpret_cast<const uint64_t*>(rel + 0x2F8) |
-                                    *reinterpret_cast<const uint64_t*>(rel + 0x260) |
-                                    *reinterpret_cast<const uint64_t*>(rel + 0x268);
-                                if (block_flags == 0ULL) {
-                                    const uint8_t* const war = *reinterpret_cast<const uint8_t* const*>(rel + 0x2E8);
-                                    rel_pass = (!war || war[0x49] != 0u);
-                                }
-                            }
+                            if (!rel_pass) return;
                         }
-                        if (!rel_pass) continue;
-                    }
 
-                    ++total_matched;
-                    if (route[0x78] == 0u) continue;
+                        ++total_matched;
+                        if (route[0x78] == 0u) return;
 
-                    void* const other_ptr = ptr_tbl[o_idx];
-                    if (!other_ptr) {
-                        route[0x78] = 0u;
-                        continue;
-                    }
-                    tls.local_items.push_back(TradePairItem24{ other_ptr, self_ptr, route });
-                }
+                        void* const other_ptr = ptr_tbl[o_idx];
+                        if (!other_ptr) {
+                            route[0x78] = 0u;
+                            return;
+                        }
+                        tls.local_items.push_back(TradePairItem24{ other_ptr, self_ptr, route });
+                    });
             } else {
                 const int32_t p8_lim = (rcnt < 8) ? rcnt : 8;
                 for (int32_t p = 0; p < p8_lim; ++p) {

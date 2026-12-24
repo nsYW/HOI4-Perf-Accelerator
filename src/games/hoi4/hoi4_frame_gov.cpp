@@ -102,6 +102,18 @@ inline bool ShouldSkipVisualFrame(double now_ms, bool& out_is_bg) noexcept {
         return false;
     }
     if (g_cfg.fg_speed5_decouple && g_speed5_active.load(std::memory_order_relaxed)) {
+        if (g_cfg.fg_speed5_render_ms > 16.0) {
+            if (g_gov.IsUserInteractiveZeroHook(now_ms, g_cfg.fg_idle_grace_ms, true)) {
+                return false;
+            }
+            const double last_r = BitsToDbl(g_last_render_bits.load(std::memory_order_relaxed));
+            if (last_r <= 0.0) return false;
+            const uint32_t target_u32 = static_cast<uint32_t>(g_cfg.fg_speed5_render_ms + 0.5);
+            const uint64_t hold_us = static_cast<uint64_t>(g_cfg.fg_idle_grace_ms) * 1000ULL;
+            const uint32_t paced_ms = g_gov.ComputeAdaptiveIntervalMs(
+                g_gov.NowUs(), target_u32, target_u32, 16u, hold_us, 500000ULL, 20u);
+            return (now_ms - last_r) < static_cast<double>(paced_ms);
+        }
         return g_gov.ShouldSkipForegroundVisuals(now_ms);
     }
     return false;
@@ -198,7 +210,12 @@ void __fastcall DetourInGameIdlerRender(void* idler) {
         }
     }
 
+    const uint64_t render_start_us = g_gov.NowUs();
     g_orig_render(idler);
+    const uint64_t render_end_us = g_gov.NowUs();
+    if (render_end_us >= render_start_us) {
+        g_gov.RecordFrameRenderUs(render_end_us, render_end_us - render_start_us);
+    }
     const double done_ms = g_gov.NowMs();
     g_last_render_bits.store(DblToBits(done_ms), std::memory_order_relaxed);
     g_gov.NotifyRenderCompletedAt(done_ms);
@@ -308,6 +325,11 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     pol.fg_idle_grace_ms      = cfg.fg_idle_grace_ms;
     pol.idle_input_grace_ms   = cfg.fg_idle_grace_ms;
     g_gov.Init(pol);
+    if (cfg.fg_speed5_render_ms > 16.0) {
+        const uint32_t target_u32 = static_cast<uint32_t>(cfg.fg_speed5_render_ms + 0.5);
+        g_gov.SetControllerBounds(target_u32, target_u32, 20u,
+                                  static_cast<uint64_t>(cfg.fg_idle_grace_ms) * 1000ULL);
+    }
 
     if (!cfg.fg_speed5_decouple && cfg.bg_render_interval_ms <= 0.0 && !cfg.startup_skip_vsync && g_cfg.menu_fps_cap == 0u) {
         return false;
@@ -426,6 +448,9 @@ void NotifyHourlyTick(double start_ms, double end_ms) noexcept {
         const double period_ms = start_ms - g_prev_tick_start_ms;
         const double work_ms   = end_ms - start_ms;
         const double gap_ms    = start_ms - g_prev_tick_end_ms;
+        if (work_ms > 0.0) {
+            g_gov.RecordSimTickUs(static_cast<uint64_t>(work_ms * 1000.0));
+        }
 
         if (period_ms > 0.0 && period_ms < 2500.0) {
             g_ema_period_ms = g_ema_period_ms * 0.75 + period_ms * 0.25;

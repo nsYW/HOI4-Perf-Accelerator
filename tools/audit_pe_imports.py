@@ -81,7 +81,7 @@ def audit_binary_report(
     *,
     check_no_tls: bool = False,
 ) -> dict[str, Any]:
-    """Structured Gate 3a Win7-safe IAT (+ optional No-TLS) audit report for `sig_forge verify`."""
+    """Structured Gate 3a Win7-safe IAT (+ optional No-TLS) audit report for offline CI verification."""
     if not HAS_PEFILE or pefile is None:
         return {
             "ok": False,

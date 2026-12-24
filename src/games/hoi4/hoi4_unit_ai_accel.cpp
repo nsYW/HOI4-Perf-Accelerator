@@ -1407,7 +1407,7 @@ __forceinline void* LookupTrackerFast(uint8_t* mgr, uint8_t* theatre) noexcept {
         const int32_t new_cnt = *reinterpret_cast<const int32_t*>(mgr + 0x14);
         if (new_cnt > 0) {
             uint8_t* const* const entries = *reinterpret_cast<uint8_t* const* const*>(mgr + 8);
-            if (entries[new_cnt - 1] == res) {
+            if (entries && entries[new_cnt - 1] == res) {
                 t_attr_tracker_mru.mgr     = mgr;
                 t_attr_tracker_mru.theatre = theatre;
                 t_attr_tracker_mru.entry   = res;

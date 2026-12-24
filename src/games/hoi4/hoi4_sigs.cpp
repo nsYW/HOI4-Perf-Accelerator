@@ -22,13 +22,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u;
-constexpr uint32_t kCacheVersion = 54u;
-constexpr uint32_t kRvaSlotCount = 564u;
-constexpr uint32_t kOffSlotCount = 28u;
+constexpr uint32_t kCacheVersion = 55u;
+constexpr uint32_t kRvaSlotCount = 568u;
+constexpr uint32_t kOffSlotCount = 30u;
 constexpr uint32_t kExtraBytes   = 336u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v54_frontend_idler_20261222";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v55_utd_mio_sp_20261224";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4642,6 +4642,10 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_mod_copy_scaled);
     rvas.push_back(s.rva_mod_children_resize);
     rvas.push_back(s.rva_frontend_idler_rndr);
+    rvas.push_back(s.rva_update_targeted_dec);
+    rvas.push_back(s.rva_sv_get_country);
+    rvas.push_back(s.rva_sv_find_mio);
+    rvas.push_back(s.rva_sv_find_sp);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4671,6 +4675,8 @@ void PackToVectors(const ResolvedSigs& s,
         s.rvm_tok_18,
         s.rvm_tok_28,
         s.sup_lambda_pm_mod_id,
+        s.off_ctry_mio_mgr,
+        s.off_ctry_sp_mgr,
     };
     std::memset(extra, 0, kExtraBytes);
     extra[0] = s.near_task_wait;
@@ -4974,6 +4980,7 @@ void PackToVectors(const ResolvedSigs& s,
     extra[321] = s.near_mod_push_child;
     extra[322] = s.near_mod_copy_scaled;
     extra[323] = s.near_frontend_idler_rndr;
+    extra[324] = s.near_update_targeted_dec;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5520,6 +5527,10 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_mod_copy_scaled         = rvas[561];
     s.rva_mod_children_resize     = rvas[562];
     s.rva_frontend_idler_rndr     = rvas[563];
+    s.rva_update_targeted_dec     = rvas[564];
+    s.rva_sv_get_country          = rvas[565];
+    s.rva_sv_find_mio             = rvas[566];
+    s.rva_sv_find_sp              = rvas[567];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5549,6 +5560,8 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rvm_tok_18                 = offs[25];
     s.rvm_tok_28                 = offs[26];
     s.sup_lambda_pm_mod_id       = offs[27];
+    s.off_ctry_mio_mgr           = offs[28];
+    s.off_ctry_sp_mgr            = offs[29];
 
     s.near_task_wait         = extra[0];
     s.near_worker_entry      = extra[1];
@@ -5851,6 +5864,7 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_mod_push_child         = extra[321];
     s.near_mod_copy_scaled        = extra[322];
     s.near_frontend_idler_rndr    = extra[323];
+    s.near_update_targeted_dec    = extra[324];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -6282,7 +6296,73 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     out.rva_resolve_varmap = fn_rv;
                 }
             }
+            // Dynamically decode mio: (sv+0x34 != 0x4C17) and sp: (sv+0x38 != 0x4C17) helpers & offsets.
+            static constexpr uint8_t kCmpMio[] = { 0x81, 0x7F, 0x34, 0x17, 0x4C, 0x00, 0x00 };
+            static constexpr uint8_t kCmpSp[]  = { 0x81, 0x7F, 0x38, 0x17, 0x4C, 0x00, 0x00 };
+            const int32_t mio_pos = find_seq_in(sp, ssz, kCmpMio, sizeof(kCmpMio));
+            if (mio_pos >= 0) {
+                uint32_t pos = static_cast<uint32_t>(mio_pos) + sizeof(kCmpMio);
+                const uint32_t lim = std::min<uint32_t>(ssz, pos + 0x40u);
+                uint32_t c_get_ctry = 0u, c_find_mio = 0u, off_mio = 0u;
+                while (pos < lim) {
+                    const auto ins = sig_x64::DecodeInsn(sp + pos, lim - pos);
+                    if (ins.len == 0u) break;
+                    if (sp[pos] == 0xE8u && ins.len == 5u) {
+                        int32_t rel = 0;
+                        std::memcpy(&rel, sp + pos + 1u, 4u);
+                        const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(sb + pos + 5u) + rel);
+                        if (pe.IsTextRva(dst, 8u)) {
+                            if (c_get_ctry == 0u) c_get_ctry = dst;
+                            else if (c_find_mio == 0u) { c_find_mio = dst; break; }
+                        }
+                    } else if (c_get_ctry != 0u && off_mio == 0u && ins.len == 7u &&
+                               sp[pos] == 0x48u && sp[pos + 1u] == 0x8Bu && sp[pos + 2u] == 0x88u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, sp + pos + 3u, 4u);
+                        if (d >= 0x100u && d < 0x4000u) off_mio = d;
+                    }
+                    pos += ins.len;
+                }
+                if (c_get_ctry && c_find_mio && off_mio) {
+                    out.rva_sv_get_country = c_get_ctry;
+                    out.rva_sv_find_mio    = c_find_mio;
+                    out.off_ctry_mio_mgr   = off_mio;
+                }
+            }
+            const int32_t sp_pos = find_seq_in(sp, ssz, kCmpSp, sizeof(kCmpSp));
+            if (sp_pos >= 0) {
+                uint32_t pos = static_cast<uint32_t>(sp_pos) + sizeof(kCmpSp);
+                const uint32_t lim = std::min<uint32_t>(ssz, pos + 0x40u);
+                uint32_t c_get_ctry = 0u, c_find_sp = 0u, off_sp = 0u;
+                while (pos < lim) {
+                    const auto ins = sig_x64::DecodeInsn(sp + pos, lim - pos);
+                    if (ins.len == 0u) break;
+                    if (sp[pos] == 0xE8u && ins.len == 5u) {
+                        int32_t rel = 0;
+                        std::memcpy(&rel, sp + pos + 1u, 4u);
+                        const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(sb + pos + 5u) + rel);
+                        if (pe.IsTextRva(dst, 8u)) {
+                            if (c_get_ctry == 0u) c_get_ctry = dst;
+                            else if (c_find_sp == 0u) { c_find_sp = dst; break; }
+                        }
+                    } else if (c_get_ctry != 0u && off_sp == 0u && ins.len == 7u &&
+                               sp[pos] == 0x48u && sp[pos + 1u] == 0x8Bu && sp[pos + 2u] == 0x88u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, sp + pos + 3u, 4u);
+                        if (d >= 0x100u && d < 0x4000u) off_sp = d;
+                    }
+                    pos += ins.len;
+                }
+                if (c_get_ctry && c_find_sp && off_sp) {
+                    if (!out.rva_sv_get_country) out.rva_sv_get_country = c_get_ctry;
+                    out.rva_sv_find_sp  = c_find_sp;
+                    out.off_ctry_sp_mgr = off_sp;
+                }
+            }
         }
+    }
+    if (out.rva_update_targeted_dec == 0u) {
+        out.rva_update_targeted_dec = ResolveUniqueStringFn(pe, "Decision.UpdateTargetedDecisions", 32, false);
     }
 
     static constexpr uint8_t kPatIsInArr[] = {
@@ -9819,7 +9899,8 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
                      bool is_live_relocated,
                      const wchar_t* cache_dir,
                      ResolvedSigs& out,
-                     uint8_t body_contract_mode) {
+                     uint8_t body_contract_mode,
+                     bool allow_parallel_live) {
     out = ResolvedSigs{};
     g_override_disabled_subsystems.clear();
     LARGE_INTEGER freq{}, t0{}, t1{};
@@ -9829,6 +9910,9 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     sig_engine::PeView pe;
     if (!pe.InitFromMappedImage(module_base, is_live_relocated)) {
         return false;
+    }
+    if (is_live_relocated && allow_parallel_live) {
+        pe.allow_parallel = true;
     }
     out.pe_timestamp     = pe.timestamp;
     out.pe_size_of_image = pe.size_of_image;
@@ -10195,6 +10279,7 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_std_str_assign         = ComputeSafeHookLen(pe, out.rva_std_str_assign);
     out.near_mod_push_child         = ComputeSafeHookLen(pe, out.rva_mod_push_child);
     out.near_mod_copy_scaled        = ComputeSafeHookLen(pe, out.rva_mod_copy_scaled);
+    out.near_update_targeted_dec    = ComputeSafeHookLen(pe, out.rva_update_targeted_dec);
 
     std::vector<uint32_t> pre_rvas, pre_offs;
     uint8_t pre_extra[kExtraBytes]{};

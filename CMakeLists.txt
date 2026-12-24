@@ -15,7 +15,7 @@ set_property(CACHE PDX_PGO_MODE PROPERTY STRINGS OFF GEN USE)
 add_library(perf_baseline_opts INTERFACE)
 target_compile_features(perf_baseline_opts INTERFACE cxx_std_20)
 target_compile_options(perf_baseline_opts INTERFACE
-    /nologo /O2 /W4 /wd4324 /utf-8 /EHsc /fp:precise
+    /nologo /O2 /Zi /W4 /wd4324 /utf-8 /EHsc /fp:precise
 )
 
 # ==============================================================================
@@ -69,6 +69,7 @@ add_library(hoi4_perf_accel SHARED
     src/games/hoi4/hoi4_lpt_sched.cpp
     src/games/hoi4/hoi4_collapse_accel.cpp
     src/games/hoi4/hoi4_bench.cpp
+    src/games/hoi4/hoi4_perf_accel.rc
 )
 target_include_directories(hoi4_perf_accel PRIVATE
     "${CMAKE_SOURCE_DIR}/src/games/hoi4"
@@ -79,7 +80,7 @@ target_link_libraries(hoi4_perf_accel PRIVATE
     mimalloc_static zlibstatic libdeflate_static
     advapi32 psapi user32
 )
-target_link_options(hoi4_perf_accel PRIVATE /NOIMPLIB /NOEXP)
+target_link_options(hoi4_perf_accel PRIVATE /NOIMPLIB /NOEXP /CETCOMPAT /DEBUG /OPT:REF /OPT:ICF)
 if(MSVC)
     string(TOUPPER "${PDX_PGO_MODE}" _PDX_PGO_MODE_UP)
     if(_PDX_PGO_MODE_UP STREQUAL "GEN")
@@ -98,6 +99,8 @@ if(MSVC)
 endif()
 set_target_properties(hoi4_perf_accel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )
 
 # ==============================================================================
@@ -131,6 +134,8 @@ target_link_libraries(test_hoi4_offline PRIVATE
 )
 set_target_properties(test_hoi4_offline PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )
 
 # Open-Source Transparent Plugin Loader -> src/build/version.dll (kernel32 ONLY)
@@ -145,6 +150,7 @@ add_custom_command(
 )
 add_library(version_proxy SHARED
     sdk/engine_core/src/loader/version_proxy.cpp
+    sdk/engine_core/src/loader/version_proxy.rc
     "${VERSION_THUNKS_OBJ}"
 )
 target_include_directories(version_proxy PRIVATE "${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader")
@@ -155,4 +161,6 @@ target_link_libraries(version_proxy PRIVATE kernel32)
 set_target_properties(version_proxy PROPERTIES
     OUTPUT_NAME "version"
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )

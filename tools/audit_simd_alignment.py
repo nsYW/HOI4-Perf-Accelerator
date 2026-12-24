@@ -121,7 +121,7 @@ def audit_binary_report(
     include_avx: bool = True,
     strict_crt: bool = False,
 ) -> dict[str, Any]:
-    """Structured Gate 3b x64 aligned SIMD operand report for `sig_forge verify`."""
+    """Structured Gate 3b x64 aligned SIMD operand report for offline CI verification."""
     if not HAS_DISASM or pefile is None or capstone is None:
         return {
             "ok": False,

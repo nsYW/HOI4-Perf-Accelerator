@@ -43,51 +43,91 @@ jobs:
         run: cmake --build build --config Release -- /m
 
       - name: Run Offline Unit & Parity Suite
-        run: .\src\build\Release\test_hoi4_offline.exe
+        run: .\src\build\test_hoi4_offline.exe
 
-      - name: Verify Win7 SP1 x64 Clean Static IAT
+      - name: Verify Win7 SP1 x64 Clean Static IAT & Zero-TLS Loader
         run: |
-          python tools/audit_pe_imports.py .\src\build\Release\hoi4_perf_accel.dll
-          python tools/audit_pe_imports.py .\src\build\Release\version.dll
+          python tools/audit_pe_imports.py .\src\build\hoi4_perf_accel.dll
+          python tools/audit_pe_imports.py .\src\build\version.dll --check-no-tls
 
       - name: Verify 0 Real Non-Stack Aligned SIMD Memory Operands
-        run: python tools/audit_simd_alignment.py .\src\build\Release\hoi4_perf_accel.dll
+        run: python tools/audit_simd_alignment.py .\src\build\hoi4_perf_accel.dll
 
-      - name: Package Release Archive (Win64)
+      - name: Package Release Archive, PDB Symbols & SHA256SUMS (Win64)
         shell: pwsh
         run: |
           $stage = "dist\HOI4-Perf-Accelerator"
           New-Item -ItemType Directory -Force "$stage\plugins" | Out-Null
-          Copy-Item "src\build\Release\version.dll"             "$stage\version.dll"
-          Copy-Item "src\build\Release\hoi4_perf_accel.dll"     "$stage\plugins\hoi4_perf_accel.dll"
-          Copy-Item "config\hoi4_perf_accel.ini"                "$stage\plugins\hoi4_perf_accel.ini"
-          Copy-Item "config\安装方法.txt"                       "$stage\安装方法.txt"
-          Copy-Item "README.md","README_CN.md","LICENSE"        "$stage\"
+          Copy-Item "src\build\version.dll"               "$stage\version.dll"
+          Copy-Item "src\build\hoi4_perf_accel.dll"       "$stage\plugins\hoi4_perf_accel.dll"
+          Copy-Item "config\hoi4_perf_accel.ini"          "$stage\plugins\hoi4_perf_accel.ini"
+          Copy-Item "config\安装方法.txt"                 "$stage\安装方法.txt"
+          Copy-Item "README.md","README_CN.md","LICENSE"  "$stage\"
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\HOI4-Perf-Accelerator-win64.zip" -Force
-          Get-Item "dist\HOI4-Perf-Accelerator-win64.zip" | Format-Table Name,Length
+
+          $pdbList = @()
+          foreach ($p in @("src\build\hoi4_perf_accel.pdb", "src\build\version.pdb")) {
+            if (Test-Path $p) { $pdbList += $p }
+          }
+          if ($pdbList.Count -gt 0) {
+            Compress-Archive -Path $pdbList -DestinationPath "dist\HOI4-Perf-Accelerator-pdb-win64.zip" -Force
+          }
+
+          $sumLines = @()
+          foreach ($f in Get-ChildItem "dist\*.zip" | Sort-Object Name) {
+            $h = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLowerInvariant()
+            $sumLines += "$h  $($f.Name)"
+          }
+          [System.IO.File]::WriteAllLines("dist\SHA256SUMS.txt", $sumLines, (New-Object System.Text.UTF8Encoding($false)))
+          Get-Item "dist\*.zip","dist\SHA256SUMS.txt" | Format-Table Name,Length
 
       - name: Attest Build Provenance (Sigstore/SLSA Trusted UTC Timestamp)
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/HOI4-Perf-Accelerator-win64.zip
 
-      - name: Upload Build Artifact
+      - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: HOI4-Perf-Accelerator-win64
-          path: dist/HOI4-Perf-Accelerator-win64.zip
+          path: |
+            dist/HOI4-Perf-Accelerator-win64.zip
+            dist/HOI4-Perf-Accelerator-pdb-win64.zip
+            dist/SHA256SUMS.txt
 
-      - name: Extract Tag Release Notes
+      - name: Publish or Update GitHub Release (on tag push)
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $notes = git tag -l --format="%(contents)" "$env:GITHUB_REF_NAME"
-          [System.IO.File]::WriteAllText("dist\release_notes.md", ($notes -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
-
-      - name: Publish GitHub Release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: HOI4 Performance Accelerator ${{ github.ref_name }}
-          files: dist/HOI4-Perf-Accelerator-win64.zip
-          body_path: dist/release_notes.md
+          $tag = "${{ github.ref_name }}"
+          $title = "HOI4 Performance Accelerator $tag"
+          $assets = @("dist/HOI4-Perf-Accelerator-win64.zip", "dist/SHA256SUMS.txt")
+          if (Test-Path "dist/HOI4-Perf-Accelerator-pdb-win64.zip") {
+            $assets += "dist/HOI4-Perf-Accelerator-pdb-win64.zip"
+          }
+          $notesFile = ".github/RELEASE_NOTES.md"
+          $hasNotes = Test-Path $notesFile
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($exists) {
+            if ($hasNotes) {
+              gh release edit $tag --title $title --notes-file $notesFile
+            } else {
+              gh release edit $tag --title $title
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            if ($hasNotes) {
+              gh release create $tag @assets --title $title --notes-file $notesFile
+            } else {
+              gh release create $tag @assets --title $title --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

@@ -587,6 +587,10 @@ struct ResolvedSigs {
     uint32_t rva_mod_copy_scaled         = 0;
     uint32_t rva_mod_children_resize     = 0;
     uint32_t rva_frontend_idler_rndr     = 0;
+    uint32_t rva_update_targeted_dec     = 0;
+    uint32_t rva_sv_get_country          = 0;
+    uint32_t rva_sv_find_mio             = 0;
+    uint32_t rva_sv_find_sp              = 0;
 
     uint32_t off_task_impl              = 0;
     uint32_t off_task_state             = 0;
@@ -612,6 +616,8 @@ struct ResolvedSigs {
     uint32_t rvm_tok_18                 = 0;
     uint32_t rvm_tok_28                 = 0;
     uint32_t sup_lambda_pm_mod_id       = 0;
+    uint32_t off_ctry_mio_mgr           = 0;
+    uint32_t off_ctry_sp_mgr            = 0;
 
     uint8_t  near_task_wait         = 0;
     uint8_t  near_worker_entry      = 0;
@@ -906,6 +912,7 @@ struct ResolvedSigs {
     uint8_t  near_std_str_assign         = 0;
     uint8_t  near_mod_push_child         = 0;
     uint8_t  near_mod_copy_scaled        = 0;
+    uint8_t  near_update_targeted_dec    = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;
@@ -929,7 +936,8 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
                      bool is_live_relocated,
                      const wchar_t* cache_dir,
                      ResolvedSigs& out,
-                     uint8_t body_contract_mode = 1u);
+                     uint8_t body_contract_mode = 1u,
+                     bool allow_parallel_live = false);
 
 bool IsSubsystemForceDisabled(const char* subsystem_name) noexcept;
 

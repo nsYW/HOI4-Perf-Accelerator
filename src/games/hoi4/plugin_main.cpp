@@ -15,6 +15,10 @@
 #include "os_tune.h"
 #include "async_log.h"
 #include "compat_shield.h"
+#include "config_ini.h"
+#include "crash_dump.h"
+#include "deferred_mt_init.h"
+#include "health_report.h"
 #include "hook_util.h"
 #include "slab_alloc.h"
 #include "large_page_alloc.h"
@@ -28,6 +32,7 @@
 namespace {
 
 bool g_initialized = false;
+std::atomic<bool> g_in_dllmain_attach{false};
 char g_dll_dir[MAX_PATH]{};
 char g_pe_summary[256]{};
 uint32_t g_log_ch = eng::log::kInvalidChannel;
@@ -53,8 +58,8 @@ void GetDllDirectory(HMODULE hMod, char* out, size_t out_sz) {
 }
 
 void GetDllDirectoryW(HMODULE hMod, wchar_t* out, size_t out_sz) {
-    wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(hMod, path, MAX_PATH);
+    wchar_t path[4096]{};
+    GetModuleFileNameW(hMod, path, 4096);
     wchar_t* slash = wcsrchr(path, L'\\');
     if (slash) *(slash + 1) = L'\0';
     else path[0] = L'\0';
@@ -67,26 +72,26 @@ void LogLine(const char* msg) {
     }
 }
 
-bool ReadIniBoolCompat(const char* sec, const char* new_key, const char* old_key, bool def, const char* ini) {
-    constexpr UINT kMissing = 0x7FFFFFFFu;
-    const UINT v_new = GetPrivateProfileIntA(sec, new_key, static_cast<INT>(kMissing), ini);
-    if (v_new != kMissing) return v_new != 0u;
-    const UINT v_old = GetPrivateProfileIntA(sec, old_key, static_cast<INT>(kMissing), ini);
-    return (v_old != kMissing) ? (v_old != 0u) : def;
+bool ReadIniBoolCompat(const eng::ini::IniDoc& ini, const char* sec, const char* new_key, const char* old_key, bool def) {
+    if (ini.HasKey(sec, new_key)) return ini.GetBool(sec, new_key, def);
+    if (ini.HasKey(sec, old_key)) return ini.GetBool(sec, old_key, def);
+    return def;
 }
 
-void InitPlugin(HMODULE hMod) {
+void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
     if (g_initialized) return;
     g_initialized = true;
 
     GetDllDirectory(hMod, g_dll_dir, sizeof(g_dll_dir));
-    wchar_t wdir[MAX_PATH]{};
-    GetDllDirectoryW(hMod, wdir, MAX_PATH);
+    wchar_t wdir[4096]{};
+    GetDllDirectoryW(hMod, wdir, 4096);
 
-    char ini[MAX_PATH]{};
-    _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%shoi4_perf_accel.ini", g_dll_dir);
+    wchar_t wini[4096]{};
+    _snwprintf_s(wini, 4096, _TRUNCATE, L"%shoi4_perf_accel.ini", wdir);
+    eng::ini::IniDoc ini_doc;
+    ini_doc.LoadFromFileW(wini);
 
-    if (!GetPrivateProfileIntA("general", "enabled", 1, ini)) {
+    if (!ini_doc.GetBool("general", "enabled", true)) {
         return;
     }
 
@@ -114,16 +119,49 @@ void InitPlugin(HMODULE hMod) {
 
     char msg[512];
     _snprintf_s(msg, sizeof(msg), _TRUNCATE,
-                "[INIT] %s v%s | %s | %s",
+                "[INIT] %s v%s | %s | mode=%s | %s",
                 HOI4_PERF_PRODUCT_NAME, HOI4_PERF_VERSION_STR,
-                g_pe_summary, eng::os::GetTopologyInfo().summary);
+                g_pe_summary,
+                outside_loader_lock ? "deferred_mt" : "dllmain_sync",
+                eng::os::GetTopologyInfo().summary);
     LogLine(msg);
 
+    bool crash_dump_armed = false;
+    if (outside_loader_lock && ini_doc.GetBool("general", "crash_dump", true)) {
+        wchar_t dump_dir[4096]{};
+        _snwprintf_s(dump_dir, 4096, _TRUNCATE, L"%sdumps", wdir);
+        eng::diag::CrashDumpConfig cd_cfg{};
+        cd_cfg.dump_dir           = dump_dir;
+        cd_cfg.file_prefix        = L"hoi4_perf_accel";
+        cd_cfg.log_path           = log_path;
+        cd_cfg.host_base          = hoi4_base;
+        cd_cfg.self_base          = reinterpret_cast<uintptr_t>(hMod);
+        cd_cfg.plugin_label       = HOI4_PERF_VERSION_STR;
+        cd_cfg.max_retained_dumps = 5u;
+        cd_cfg.write_triage_txt   = true;
+        crash_dump_armed = eng::diag::InstallCrashDumpHandler(cd_cfg);
+    }
+
     const uint8_t body_contract_mode = static_cast<uint8_t>(
-        GetPrivateProfileIntA("general", "body_contract_mode", 1, ini));
-    if (!hoi4_sigs::ResolveHoi4Sigs(hoi4_base, true, wdir, hoi4_sigs::g_sigs, body_contract_mode)) {
+        ini_doc.GetIntClamped("general", "body_contract_mode", 1, 0, 2));
+    if (!hoi4_sigs::ResolveHoi4Sigs(hoi4_base, true, wdir, hoi4_sigs::g_sigs, body_contract_mode, outside_loader_lock)) {
         LogLine("[ERR ] 0-RVA semantic resolution failed for hoi4.exe; plugin staying inactive.");
         eng::log::FlushAll();
+        wchar_t health_path[4096]{};
+        _snwprintf_s(health_path, 4096, _TRUNCATE, L"%shealth.json", wdir);
+        eng::diag::HealthReport hr{};
+        hr.game               = "hoi4";
+        hr.plugin_version     = HOI4_PERF_VERSION_STR;
+        hr.init_mode          = outside_loader_lock ? "deferred_mt" : "dllmain_sync";
+        hr.host_pe_summary    = g_pe_summary;
+        hr.pe_timestamp       = pe_id.timestamp;
+        hr.pe_size_of_image   = pe_id.size_of_image;
+        hr.parallel_sig_solve = outside_loader_lock;
+        hr.foreign_modules    = eng::compat::GetDetectedForeignModsSummary();
+        hr.ini_had_bom        = ini_doc.HadBom();
+        hr.crash_dump_armed   = crash_dump_armed;
+        hr.degraded_reason    = "sig_resolution_failed";
+        eng::diag::WriteHealthReportJson(health_path, hr);
         return;
     }
 
@@ -187,60 +225,68 @@ void InitPlugin(HMODULE hMod) {
         return false;
     };
 
-    const bool pin_hybrid = GetPrivateProfileIntA("threadpool", "pin_hybrid_cores", 1, ini) != 0;
+    const bool pin_hybrid = ini_doc.GetBool("threadpool", "pin_hybrid_cores", true);
     if (!sub_disabled("threadpool") && pin_hybrid && eng::os::IsAsymmetricTopology()) {
         eng::os::SteerSimThreadToPerfCores(true);
     }
     if (!sub_disabled("threadpool") &&
-        GetPrivateProfileIntA("threadpool", "anti_bg_throttle", 1, ini) != 0 &&
+        ini_doc.GetBool("threadpool", "anti_bg_throttle", true) &&
         !eng::os::GetTopologyInfo().is_wine_proton) {
         eng::os::DisableBackgroundTimerThrottleAndBoostPriority();
     }
 
     bool slab_ok = false;
     if (!sub_disabled("slab", "mimalloc") &&
-        GetPrivateProfileIntA("memory", "mimalloc_slab", 1, ini) != 0 &&
-        s.rva_crt_heap_ptr && s.iat_heap_alloc && s.iat_heap_free && s.iat_heap_realloc && s.iat_heap_size) {
-        eng::slab::SlabBinding bind{};
-        bind.host_base            = hoi4_base;
-        bind.host_name            = "hoi4.exe";
-        bind.log_tag              = "hoi4";
-        bind.rva_crt_heap_ptr     = s.rva_crt_heap_ptr;
-        bind.rva_iat_heap_alloc   = s.iat_heap_alloc;
-        bind.rva_iat_heap_free    = s.iat_heap_free;
-        bind.rva_iat_heap_realloc = s.iat_heap_realloc;
-        bind.rva_iat_heap_size    = s.iat_heap_size;
+        ini_doc.GetBool("memory", "mimalloc_slab", true)) {
         if (engine_core::TryEnableLockMemoryPrivilege()) {
             mi_option_set(mi_option_allow_large_os_pages, 1);
         }
-        slab_ok = eng::slab::InitSlabAllocator(bind, log_path);
+        if (s.rva_crt_heap_ptr && s.iat_heap_alloc && s.iat_heap_free && s.iat_heap_realloc && s.iat_heap_size) {
+            eng::slab::SlabBinding bind{};
+            bind.host_base            = hoi4_base;
+            bind.host_name            = "hoi4.exe";
+            bind.log_tag              = "hoi4";
+            bind.rva_crt_heap_ptr     = s.rva_crt_heap_ptr;
+            bind.rva_iat_heap_alloc   = s.iat_heap_alloc;
+            bind.rva_iat_heap_free    = s.iat_heap_free;
+            bind.rva_iat_heap_realloc = s.iat_heap_realloc;
+            bind.rva_iat_heap_size    = s.iat_heap_size;
+            slab_ok = eng::slab::InitSlabAllocator(bind, log_path);
+        } else {
+            slab_ok = eng::slab::InitSlabAllocatorAutoIat(hoi4_base, "hoi4.exe", "hoi4", log_path);
+        }
     }
 
     bool vfs_ok = false;
     bool seq_ok = false;
     bool ff_ok  = false;
     if (!sub_disabled("vfs", "startup") &&
-        GetPrivateProfileIntA("loading", "startup_vfs_cache", 1, ini) != 0) {
-        g_startup_vfs_cache = new ckit::vfs::PhysfsVfsCache();
-        ckit::vfs::VfsPathPolicy pol{};
-        char game_dir[MAX_PATH]{};
-        strncpy_s(game_dir, sizeof(game_dir), host_path, _TRUNCATE);
-        if (char* sl = strrchr(game_dir, '\\')) *(sl + 1) = '\0';
-        pol.game_dir_lower     = game_dir;
-        pol.workshop_marker    = "\\workshop\\content\\394360\\";
-        pol.user_mod_marker    = "\\hearts of iron iv\\mod\\";
-        pol.user_root_marker   = "\\hearts of iron iv\\";
-        pol.allow_readonly_dds = true;
-        g_startup_vfs_cache->Configure(pol);
-        vfs_ok = ckit::vfs::InstallStartupFileAttrCacheIat(hoi4_base, g_startup_vfs_cache, true);
-        if (GetPrivateProfileIntA("loading", "startup_seq_read_hint", 1, ini) != 0) {
-            seq_ok = ckit::vfs::InstallStartupSeqReadHintIat(hoi4_base, g_startup_vfs_cache, true);
-        }
-        if (GetPrivateProfileIntA("loading", "startup_findfirst_accel", 1, ini) != 0) {
-            ff_ok = ckit::vfs::InstallStartupFindFirstAccelIat(hoi4_base, g_startup_vfs_cache, true);
+        ini_doc.GetBool("loading", "startup_vfs_cache", true)) {
+        if (sub_disabled("bench") || s.rva_hourly_tick == 0u || s.near_hourly_tick < 5u) {
+            LogLine("[STARTUP] hourly_tick unavailable -> disabling startup_vfs_cache to prevent memory retention");
+        } else {
+            g_startup_vfs_cache = new ckit::vfs::PhysfsVfsCache();
+            ckit::vfs::VfsPathPolicy pol{};
+            char game_dir[MAX_PATH]{};
+            strncpy_s(game_dir, sizeof(game_dir), host_path, _TRUNCATE);
+            if (char* sl = strrchr(game_dir, '\\')) *(sl + 1) = '\0';
+            pol.game_dir_lower     = game_dir;
+            pol.workshop_marker    = "\\workshop\\content\\394360\\";
+            pol.user_mod_marker    = "\\hearts of iron iv\\mod\\";
+            pol.user_root_marker   = "\\hearts of iron iv\\";
+            pol.allow_readonly_dds = true;
+            g_startup_vfs_cache->Configure(pol);
+            vfs_ok = ckit::vfs::InstallStartupFileAttrCacheIat(hoi4_base, g_startup_vfs_cache, true);
+            if (ini_doc.GetBool("loading", "startup_seq_read_hint", true)) {
+                seq_ok = ckit::vfs::InstallStartupSeqReadHintIat(hoi4_base, g_startup_vfs_cache, true);
+            }
+            if (ini_doc.GetBool("loading", "startup_findfirst_accel", true)) {
+                ff_ok = ckit::vfs::InstallStartupFindFirstAccelIat(hoi4_base, g_startup_vfs_cache, true);
+            }
         }
     }
 
+    ckit::jit::SetJitCodeAnchor(hoi4_base);
     eng::patch::InitNearPool(hoi4_base);
     eng::patch::BeginHookBatch();
 
@@ -248,12 +294,12 @@ void InitPlugin(HMODULE hMod) {
     strncpy_s(host_exe_dir, sizeof(host_exe_dir), host_path, _TRUNCATE);
     if (char* sl = strrchr(host_exe_dir, '\\')) *(sl + 1) = '\0';
     hoi4_startup::StartupAccelConfig st_cfg{};
-    st_cfg.shader_disk_cache      = GetPrivateProfileIntA("loading", "shader_disk_cache", 1, ini) != 0;
-    st_cfg.shader_lookup_cache    = GetPrivateProfileIntA("loading", "shader_lookup_cache", 1, ini) != 0;
-    st_cfg.texture_neg_cache      = GetPrivateProfileIntA("loading", "texture_neg_cache", 1, ini) != 0;
-    st_cfg.physfs_adaptive_buffer = GetPrivateProfileIntA("loading", "physfs_adaptive_buffer", 1, ini) != 0;
-    st_cfg.buffered_file_logger   = GetPrivateProfileIntA("loading", "buffered_file_logger", 1, ini) != 0;
-    st_cfg.startup_prefetch       = GetPrivateProfileIntA("loading", "startup_prefetch", 1, ini) != 0;
+    st_cfg.shader_disk_cache      = ini_doc.GetBool("loading", "shader_disk_cache", true);
+    st_cfg.shader_lookup_cache    = ini_doc.GetBool("loading", "shader_lookup_cache", true);
+    st_cfg.texture_neg_cache      = ini_doc.GetBool("loading", "texture_neg_cache", true);
+    st_cfg.physfs_adaptive_buffer = ini_doc.GetBool("loading", "physfs_adaptive_buffer", true);
+    st_cfg.buffered_file_logger   = ini_doc.GetBool("loading", "buffered_file_logger", true);
+    st_cfg.startup_prefetch       = ini_doc.GetBool("loading", "startup_prefetch", true);
     st_cfg.dll_dir_a              = g_dll_dir;
     st_cfg.dll_dir_w              = wdir;
     st_cfg.host_exe_dir_a         = host_exe_dir;
@@ -266,7 +312,7 @@ void InitPlugin(HMODULE hMod) {
         : hoi4_startup::InitStartupAccel(hoi4_base, st_cfg);
 
     hoi4_save::SaveAccelConfig save_cfg{};
-    save_cfg.async_save_spool     = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
+    save_cfg.async_save_spool     = ini_doc.GetBool("saving", "async_save_spool", true);
     save_cfg.skip_set_buffer_hook = startup_ok && hoi4_startup::GetStartupAccelStats().physfs_buf_hooked;
     save_cfg.is_mp_active_fn      = &hoi4_frame::IsMpTransferRecentlyActive;
     const bool save_ok = sub_disabled("save")
@@ -274,104 +320,104 @@ void InitPlugin(HMODULE hMod) {
         : hoi4_save::InitSaveAccel(hoi4_base, save_cfg);
 
     hoi4_mp::MpAccelConfig mp_cfg{};
-    mp_cfg.enabled                = GetPrivateProfileIntA("mp_transfer", "mp_transfer_accel", 1, ini) != 0;
-    mp_cfg.max_in_flight_chunks   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_max_in_flight_chunks", 48, ini));
-    mp_cfg.init_in_flight_chunks  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_init_in_flight_chunks", 32, ini));
-    mp_cfg.immediate_ack_refill   = GetPrivateProfileIntA("mp_transfer", "mp_immediate_ack_refill", 1, ini) != 0;
-    mp_cfg.bbr_pacing             = GetPrivateProfileIntA("mp_transfer", "mp_bbr_pacing", 1, ini) != 0;
-    mp_cfg.retransmit_timeout_sec = static_cast<double>(GetPrivateProfileIntA("mp_transfer", "mp_retransmit_timeout_sec", 10, ini));
+    mp_cfg.enabled                = ini_doc.GetBool("mp_transfer", "mp_transfer_accel", true);
+    mp_cfg.max_in_flight_chunks   = static_cast<uint32_t>(ini_doc.GetInt("mp_transfer", "mp_max_in_flight_chunks", 48));
+    mp_cfg.init_in_flight_chunks  = static_cast<uint32_t>(ini_doc.GetInt("mp_transfer", "mp_init_in_flight_chunks", 32));
+    mp_cfg.immediate_ack_refill   = ini_doc.GetBool("mp_transfer", "mp_immediate_ack_refill", true);
+    mp_cfg.bbr_pacing             = ini_doc.GetBool("mp_transfer", "mp_bbr_pacing", true);
+    mp_cfg.retransmit_timeout_sec = static_cast<double>(ini_doc.GetInt("mp_transfer", "mp_retransmit_timeout_sec", 10));
     mp_cfg.mp_activity_cb         = &hoi4_frame::NotifyMpTransferActive;
     const bool mp_ok = sub_disabled("mp")
         ? false
         : hoi4_mp::InitMpAccel(hoi4_base, mp_cfg);
 
     hoi4_tp::ThreadPoolConfig tp_cfg{};
-    tp_cfg.task_wait_backoff   = GetPrivateProfileIntA("threadpool", "task_wait_backoff", 1, ini) != 0;
-    tp_cfg.worker_scout_yield  = GetPrivateProfileIntA("threadpool", "worker_scout_yield", 1, ini) != 0;
-    tp_cfg.worker_spin_hold_us = static_cast<uint32_t>(GetPrivateProfileIntA("threadpool", "worker_spin_hold_us", 0, ini));
-    tp_cfg.normal_worker_cap   = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "normal_worker_cap", 0, ini));
-    tp_cfg.low_worker_cap      = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "low_worker_cap", 0, ini));
+    tp_cfg.task_wait_backoff   = ini_doc.GetBool("threadpool", "task_wait_backoff", true);
+    tp_cfg.worker_scout_yield  = ini_doc.GetBool("threadpool", "worker_scout_yield", true);
+    tp_cfg.worker_spin_hold_us = static_cast<uint32_t>(ini_doc.GetInt("threadpool", "worker_spin_hold_us", 0));
+    tp_cfg.normal_worker_cap   = static_cast<int32_t>(ini_doc.GetInt("threadpool", "normal_worker_cap", 0));
+    tp_cfg.low_worker_cap      = static_cast<int32_t>(ini_doc.GetInt("threadpool", "low_worker_cap", 0));
     tp_cfg.pin_hybrid_cores      = pin_hybrid;
-    tp_cfg.worker_wake_n_fix     = GetPrivateProfileIntA("threadpool", "worker_wake_n_fix", 1, ini) != 0;
-    tp_cfg.worker_wake_storm_fix = GetPrivateProfileIntA("threadpool", "worker_wake_storm_fix", 1, ini) != 0;
-    tp_cfg.worker_wake_cascade   = GetPrivateProfileIntA("threadpool", "worker_wake_cascade", 1, ini) != 0;
+    tp_cfg.worker_wake_n_fix     = ini_doc.GetBool("threadpool", "worker_wake_n_fix", true);
+    tp_cfg.worker_wake_storm_fix = ini_doc.GetBool("threadpool", "worker_wake_storm_fix", true);
+    tp_cfg.worker_wake_cascade   = ini_doc.GetBool("threadpool", "worker_wake_cascade", true);
     const bool tp_ok = sub_disabled("threadpool")
         ? false
         : hoi4_tp::InitThreadPoolAccel(hoi4_base, tp_cfg, g_log_ch);
 
     hoi4_frame::FrameGovConfig fg_cfg{};
-    fg_cfg.fg_speed5_decouple    = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
-    fg_cfg.fg_speed5_render_ms   = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
-    fg_cfg.fg_idle_grace_ms      = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "fg_idle_grace_ms", 200, ini));
-    fg_cfg.bg_render_interval_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
-    fg_cfg.startup_skip_vsync    = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;
-    fg_cfg.menu_fps_cap          = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "menu_fps_cap", 60, ini));
+    fg_cfg.fg_speed5_decouple    = ini_doc.GetBool("frame_governor", "fg_speed5_decouple", true);
+    fg_cfg.fg_speed5_render_ms   = static_cast<double>(ini_doc.GetInt("frame_governor", "fg_speed5_render_ms", 16));
+    fg_cfg.fg_idle_grace_ms      = static_cast<uint32_t>(ini_doc.GetInt("frame_governor", "fg_idle_grace_ms", 200));
+    fg_cfg.bg_render_interval_ms = static_cast<double>(ini_doc.GetInt("frame_governor", "bg_render_interval_ms", 350));
+    fg_cfg.startup_skip_vsync    = ini_doc.GetBool("frame_governor", "startup_skip_vsync", true);
+    fg_cfg.menu_fps_cap          = static_cast<uint32_t>(ini_doc.GetInt("frame_governor", "menu_fps_cap", 60));
     const bool fg_ok = sub_disabled("frame_gov", "frame_governor")
         ? false
         : hoi4_frame::InitFrameGovernor(hoi4_base, fg_cfg);
 
     hoi4_sim::SimAccelConfig sim_cfg{};
-    sim_cfg.modifier_getvalue_accel = GetPrivateProfileIntA("sim_accel", "modifier_getvalue_accel", 1, ini) != 0;
-    sim_cfg.array_insert_memmove    = GetPrivateProfileIntA("sim_accel", "array_insert_memmove", 1, ini) != 0;
-    sim_cfg.varmap_find_accel       = GetPrivateProfileIntA("sim_accel", "varmap_find_accel", 1, ini) != 0;
-    sim_cfg.supply_heap_floyd_sift  = GetPrivateProfileIntA("sim_accel", "supply_heap_floyd_sift", 1, ini) != 0;
-    sim_cfg.strategic_air_invert    = GetPrivateProfileIntA("sim_accel", "strategic_air_invert", 1, ini) != 0;
-    sim_cfg.sparse_remove_o1        = GetPrivateProfileIntA("sim_accel", "sparse_remove_o1", 1, ini) != 0;
-    sim_cfg.varmap_write_fastpath   = GetPrivateProfileIntA("sim_accel", "varmap_write_fastpath", 1, ini) != 0;
-    sim_cfg.leaf_assert_bypass      = GetPrivateProfileIntA("sim_accel", "leaf_assert_bypass", 1, ini) != 0;
-    sim_cfg.frustum_cull_simd       = GetPrivateProfileIntA("sim_accel", "frustum_cull_simd", 1, ini) != 0;
-    sim_cfg.script_const_fastpath   = GetPrivateProfileIntA("sim_accel", "script_const_fastpath", 1, ini) != 0;
-    sim_cfg.rel_can_trade_hoist     = GetPrivateProfileIntA("sim_accel", "rel_can_trade_hoist", 1, ini) != 0;
-    sim_cfg.gauss_score_closedform  = GetPrivateProfileIntA("sim_accel", "gauss_score_closedform", 1, ini) != 0;
-    sim_cfg.supply_helpers_accel    = GetPrivateProfileIntA("sim_accel", "supply_helpers_accel", 1, ini) != 0;
-    sim_cfg.tree48_clear_iterative  = GetPrivateProfileIntA("sim_accel", "tree48_clear_iterative", 1, ini) != 0;
-    sim_cfg.supply_motor_simd       = GetPrivateProfileIntA("sim_accel", "supply_motor_simd", 1, ini) != 0;
-    sim_cfg.sound_fade_leaf         = GetPrivateProfileIntA("sim_accel", "sound_fade_leaf", 1, ini) != 0;
-    sim_cfg.unit_supply_shadow_scan = GetPrivateProfileIntA("sim_accel", "unit_supply_shadow_scan", 1, ini) != 0;
-    sim_cfg.varmap_clear_sso        = GetPrivateProfileIntA("sim_accel", "varmap_clear_sso", 1, ini) != 0;
-    sim_cfg.fixed_sqrt_tls_memo     = GetPrivateProfileIntA("sim_accel", "fixed_sqrt_tls_memo", 1, ini) != 0;
-    sim_cfg.supply_memo_fastpath    = GetPrivateProfileIntA("sim_accel", "supply_memo_fastpath", 1, ini) != 0;
-    sim_cfg.arr4_resize_sse2        = GetPrivateProfileIntA("sim_accel", "arr4_resize_sse2", 1, ini) != 0;
-    sim_cfg.missing_ref_copy_fix    = GetPrivateProfileIntA("sim_accel", "missing_ref_copy_fix", 1, ini) != 0;
-    sim_cfg.heap8_sift_and_tag_eq   = GetPrivateProfileIntA("sim_accel", "heap8_sift_and_tag_eq", 1, ini) != 0;
-    sim_cfg.supply_dijkstra_engine  = GetPrivateProfileIntA("sim_accel", "supply_dijkstra_engine", 1, ini) != 0;
-    sim_cfg.naval_astar_engine      = GetPrivateProfileIntA("sim_accel", "naval_astar_engine", 1, ini) != 0;
-    sim_cfg.main_spike_leaves       = GetPrivateProfileIntA("sim_accel", "main_spike_leaves", 1, ini) != 0;
-    sim_cfg.state_astar_engine      = GetPrivateProfileIntA("sim_accel", "state_astar_engine", 1, ini) != 0;
-    sim_cfg.overlord_stack_accel    = GetPrivateProfileIntA("sim_accel", "overlord_stack_accel", 1, ini) != 0;
-    sim_cfg.supply_motor_bsearch    = GetPrivateProfileIntA("sim_accel", "supply_motor_bsearch", 1, ini) != 0;
-    sim_cfg.airbase_fused_update    = GetPrivateProfileIntA("sim_accel", "airbase_fused_update", 1, ini) != 0;
-    sim_cfg.state_trade_hash_sync   = GetPrivateProfileIntA("sim_accel", "state_trade_hash_sync", 1, ini) != 0;
-    sim_cfg.sort16_fill16_simd      = GetPrivateProfileIntA("sim_accel", "sort16_fill16_simd", 1, ini) != 0;
-    sim_cfg.wave11_final_sweep         = ReadIniBoolCompat("sim_accel", "airbase_state_supply_sweep", "wave11_final_sweep", true, ini);
-    sim_cfg.hash_and_mp_accel          = GetPrivateProfileIntA("sim_accel", "hash_and_mp_accel", 1, ini) != 0;
-    sim_cfg.formula_micro_jit          = GetPrivateProfileIntA("sim_accel", "formula_micro_jit", 1, ini) != 0;
-    sim_cfg.bool_trigger_micro_jit     = GetPrivateProfileIntA("sim_accel", "bool_trigger_micro_jit", 1, ini) != 0;
-    sim_cfg.parallel_render_sort       = GetPrivateProfileIntA("sim_accel", "parallel_render_sort", 1, ini) != 0;
-    sim_cfg.wave14_deep_sweep          = ReadIniBoolCompat("sim_accel", "token_seqlock_and_hashed_str", "wave14_deep_sweep", true, ini);
-    sim_cfg.peace_and_area_accel       = GetPrivateProfileIntA("sim_accel", "peace_and_area_accel", 1, ini) != 0;
-    sim_cfg.wave16_17_spikes_workers   = ReadIniBoolCompat("sim_accel", "resource_leaves_and_workers", "wave16_17_spikes_workers", true, ini);
-    sim_cfg.wave18_19_all_tiers        = ReadIniBoolCompat("sim_accel", "script_varmap_weather_frustum", "wave18_19_all_tiers", true, ini);
-    sim_cfg.wave20_self_and_workers    = ReadIniBoolCompat("sim_accel", "trade_naval_rail_frontline", "wave20_self_and_workers", true, ini);
-    sim_cfg.wave27_stutter_and_workers = ReadIniBoolCompat("sim_accel", "stutter_and_worker_opts", "wave27_stutter_and_workers", true, ini);
-    sim_cfg.rvm_fast_opt               = ReadIniBoolCompat("sim_accel", "varmap_inline_fast", "wave_e3_rvm_fast", true, ini);
-    sim_cfg.state_path_opt             = ReadIniBoolCompat("sim_accel", "state_path_opt", "wave_e3_state_path_opt", true, ini);
-    sim_cfg.naval_path_opt             = ReadIniBoolCompat("sim_accel", "naval_path_opt", "wave_e3_naval_path_opt", true, ini);
-    sim_cfg.state_trade_opt            = ReadIniBoolCompat("sim_accel", "state_trade_opt", "wave_e3_state_trade_opt", true, ini);
-    sim_cfg.prod_arena_opt             = ReadIniBoolCompat("sim_accel", "prod_and_arena_opt", "wave_e3_prod_arena_opt", true, ini);
-    sim_cfg.trade_bitmatrix_opt        = ReadIniBoolCompat("sim_accel", "trade_bitmatrix_opt", "wave_e4_trade_bitmatrix", true, ini);
-    sim_cfg.tree48_empty_fast          = ReadIniBoolCompat("sim_accel", "tree48_empty_fast", "wave_e4_tree48_empty_fast", true, ini);
-    sim_cfg.supply_lambdas_opt         = ReadIniBoolCompat("sim_accel", "supply_lambda_batch", "wave_e4_sup_lambdas", true, ini);
-    sim_cfg.score_accum_opt            = ReadIniBoolCompat("sim_accel", "supply_score_accum_opt", "wave_e4_score_accum_opt", true, ini);
-    sim_cfg.naval_memo_bfs_opt         = ReadIniBoolCompat("sim_accel", "naval_path_memo_opt", "wave_e4_naval_opt", true, ini);
-    sim_cfg.map_dist_d2_lut            = ReadIniBoolCompat("sim_accel", "map_distance_lut_opt", "wave_e4_d2_lut", true, ini);
-    sim_cfg.scriptval_micro_opt        = ReadIniBoolCompat("sim_accel", "scriptval_micro_opts", "wave_e4_scriptval_opt", true, ini);
-    sim_cfg.can_produce_opt            = ReadIniBoolCompat("sim_accel", "can_produce_inline_opt", "wave_e4_can_produce_opt", true, ini);
-    sim_cfg.mod_add_batch_opt          = ReadIniBoolCompat("sim_accel", "mod_add_batch_opt", "wave_e5_mod_add_batch", true, ini);
-    sim_cfg.crt_memcmp_sse2            = ReadIniBoolCompat("sim_accel", "crt_memcmp_sse2_opt", "wave_e5_crt_memcmp", true, ini);
-    sim_cfg.sim_leaf_inlines           = ReadIniBoolCompat("sim_accel", "sim_leaf_fastpaths", "wave_e5_sim_leaves", true, ini);
-    sim_cfg.air_hotspot_opt            = ReadIniBoolCompat("sim_accel", "air_score_and_wings_opt", "wave_e5_air_hotspots", true, ini);
-    sim_cfg.lpt_static_shadow_steal = GetPrivateProfileIntA("threadpool", "lpt_static_shadow_steal", 1, ini) != 0;
+    sim_cfg.modifier_getvalue_accel = ini_doc.GetBool("sim_accel", "modifier_getvalue_accel", true);
+    sim_cfg.array_insert_memmove    = ini_doc.GetBool("sim_accel", "array_insert_memmove", true);
+    sim_cfg.varmap_find_accel       = ini_doc.GetBool("sim_accel", "varmap_find_accel", true);
+    sim_cfg.supply_heap_floyd_sift  = ini_doc.GetBool("sim_accel", "supply_heap_floyd_sift", true);
+    sim_cfg.strategic_air_invert    = ini_doc.GetBool("sim_accel", "strategic_air_invert", true);
+    sim_cfg.sparse_remove_o1        = ini_doc.GetBool("sim_accel", "sparse_remove_o1", true);
+    sim_cfg.varmap_write_fastpath   = ini_doc.GetBool("sim_accel", "varmap_write_fastpath", true);
+    sim_cfg.leaf_assert_bypass      = ini_doc.GetBool("sim_accel", "leaf_assert_bypass", true);
+    sim_cfg.frustum_cull_simd       = ini_doc.GetBool("sim_accel", "frustum_cull_simd", true);
+    sim_cfg.script_const_fastpath   = ini_doc.GetBool("sim_accel", "script_const_fastpath", true);
+    sim_cfg.rel_can_trade_hoist     = ini_doc.GetBool("sim_accel", "rel_can_trade_hoist", true);
+    sim_cfg.gauss_score_closedform  = ini_doc.GetBool("sim_accel", "gauss_score_closedform", true);
+    sim_cfg.supply_helpers_accel    = ini_doc.GetBool("sim_accel", "supply_helpers_accel", true);
+    sim_cfg.tree48_clear_iterative  = ini_doc.GetBool("sim_accel", "tree48_clear_iterative", true);
+    sim_cfg.supply_motor_simd       = ini_doc.GetBool("sim_accel", "supply_motor_simd", true);
+    sim_cfg.sound_fade_leaf         = ini_doc.GetBool("sim_accel", "sound_fade_leaf", true);
+    sim_cfg.unit_supply_shadow_scan = ini_doc.GetBool("sim_accel", "unit_supply_shadow_scan", true);
+    sim_cfg.varmap_clear_sso        = ini_doc.GetBool("sim_accel", "varmap_clear_sso", true);
+    sim_cfg.fixed_sqrt_tls_memo     = ini_doc.GetBool("sim_accel", "fixed_sqrt_tls_memo", true);
+    sim_cfg.supply_memo_fastpath    = ini_doc.GetBool("sim_accel", "supply_memo_fastpath", true);
+    sim_cfg.arr4_resize_sse2        = ini_doc.GetBool("sim_accel", "arr4_resize_sse2", true);
+    sim_cfg.missing_ref_copy_fix    = ini_doc.GetBool("sim_accel", "missing_ref_copy_fix", true);
+    sim_cfg.heap8_sift_and_tag_eq   = ini_doc.GetBool("sim_accel", "heap8_sift_and_tag_eq", true);
+    sim_cfg.supply_dijkstra_engine  = ini_doc.GetBool("sim_accel", "supply_dijkstra_engine", true);
+    sim_cfg.naval_astar_engine      = ini_doc.GetBool("sim_accel", "naval_astar_engine", true);
+    sim_cfg.main_spike_leaves       = ini_doc.GetBool("sim_accel", "main_spike_leaves", true);
+    sim_cfg.state_astar_engine      = ini_doc.GetBool("sim_accel", "state_astar_engine", true);
+    sim_cfg.overlord_stack_accel    = ini_doc.GetBool("sim_accel", "overlord_stack_accel", true);
+    sim_cfg.supply_motor_bsearch    = ini_doc.GetBool("sim_accel", "supply_motor_bsearch", true);
+    sim_cfg.airbase_fused_update    = ini_doc.GetBool("sim_accel", "airbase_fused_update", true);
+    sim_cfg.state_trade_hash_sync   = ini_doc.GetBool("sim_accel", "state_trade_hash_sync", true);
+    sim_cfg.sort16_fill16_simd      = ini_doc.GetBool("sim_accel", "sort16_fill16_simd", true);
+    sim_cfg.wave11_final_sweep         = ReadIniBoolCompat(ini_doc, "sim_accel", "airbase_state_supply_sweep", "wave11_final_sweep", true);
+    sim_cfg.hash_and_mp_accel          = ini_doc.GetBool("sim_accel", "hash_and_mp_accel", true);
+    sim_cfg.formula_micro_jit          = ini_doc.GetBool("sim_accel", "formula_micro_jit", true);
+    sim_cfg.bool_trigger_micro_jit     = ini_doc.GetBool("sim_accel", "bool_trigger_micro_jit", true);
+    sim_cfg.parallel_render_sort       = ini_doc.GetBool("sim_accel", "parallel_render_sort", true);
+    sim_cfg.wave14_deep_sweep          = ReadIniBoolCompat(ini_doc, "sim_accel", "token_seqlock_and_hashed_str", "wave14_deep_sweep", true);
+    sim_cfg.peace_and_area_accel       = ini_doc.GetBool("sim_accel", "peace_and_area_accel", true);
+    sim_cfg.wave16_17_spikes_workers   = ReadIniBoolCompat(ini_doc, "sim_accel", "resource_leaves_and_workers", "wave16_17_spikes_workers", true);
+    sim_cfg.wave18_19_all_tiers        = ReadIniBoolCompat(ini_doc, "sim_accel", "script_varmap_weather_frustum", "wave18_19_all_tiers", true);
+    sim_cfg.wave20_self_and_workers    = ReadIniBoolCompat(ini_doc, "sim_accel", "trade_naval_rail_frontline", "wave20_self_and_workers", true);
+    sim_cfg.wave27_stutter_and_workers = ReadIniBoolCompat(ini_doc, "sim_accel", "stutter_and_worker_opts", "wave27_stutter_and_workers", true);
+    sim_cfg.rvm_fast_opt               = ReadIniBoolCompat(ini_doc, "sim_accel", "varmap_inline_fast", "wave_e3_rvm_fast", true);
+    sim_cfg.state_path_opt             = ReadIniBoolCompat(ini_doc, "sim_accel", "state_path_opt", "wave_e3_state_path_opt", true);
+    sim_cfg.naval_path_opt             = ReadIniBoolCompat(ini_doc, "sim_accel", "naval_path_opt", "wave_e3_naval_path_opt", true);
+    sim_cfg.state_trade_opt            = ReadIniBoolCompat(ini_doc, "sim_accel", "state_trade_opt", "wave_e3_state_trade_opt", true);
+    sim_cfg.prod_arena_opt             = ReadIniBoolCompat(ini_doc, "sim_accel", "prod_and_arena_opt", "wave_e3_prod_arena_opt", true);
+    sim_cfg.trade_bitmatrix_opt        = ReadIniBoolCompat(ini_doc, "sim_accel", "trade_bitmatrix_opt", "wave_e4_trade_bitmatrix", true);
+    sim_cfg.tree48_empty_fast          = ReadIniBoolCompat(ini_doc, "sim_accel", "tree48_empty_fast", "wave_e4_tree48_empty_fast", true);
+    sim_cfg.supply_lambdas_opt         = ReadIniBoolCompat(ini_doc, "sim_accel", "supply_lambda_batch", "wave_e4_sup_lambdas", true);
+    sim_cfg.score_accum_opt            = ReadIniBoolCompat(ini_doc, "sim_accel", "supply_score_accum_opt", "wave_e4_score_accum_opt", true);
+    sim_cfg.naval_memo_bfs_opt         = ReadIniBoolCompat(ini_doc, "sim_accel", "naval_path_memo_opt", "wave_e4_naval_opt", true);
+    sim_cfg.map_dist_d2_lut            = ReadIniBoolCompat(ini_doc, "sim_accel", "map_distance_lut_opt", "wave_e4_d2_lut", true);
+    sim_cfg.scriptval_micro_opt        = ReadIniBoolCompat(ini_doc, "sim_accel", "scriptval_micro_opts", "wave_e4_scriptval_opt", true);
+    sim_cfg.can_produce_opt            = ReadIniBoolCompat(ini_doc, "sim_accel", "can_produce_inline_opt", "wave_e4_can_produce_opt", true);
+    sim_cfg.mod_add_batch_opt          = ReadIniBoolCompat(ini_doc, "sim_accel", "mod_add_batch_opt", "wave_e5_mod_add_batch", true);
+    sim_cfg.crt_memcmp_sse2            = ReadIniBoolCompat(ini_doc, "sim_accel", "crt_memcmp_sse2_opt", "wave_e5_crt_memcmp", true);
+    sim_cfg.sim_leaf_inlines           = ReadIniBoolCompat(ini_doc, "sim_accel", "sim_leaf_fastpaths", "wave_e5_sim_leaves", true);
+    sim_cfg.air_hotspot_opt            = ReadIniBoolCompat(ini_doc, "sim_accel", "air_score_and_wings_opt", "wave_e5_air_hotspots", true);
+    sim_cfg.lpt_static_shadow_steal = ini_doc.GetBool("threadpool", "lpt_static_shadow_steal", true);
     sim_cfg.enable_late_accel       = !sub_disabled("late_accel");
     sim_cfg.enable_lpt_sched        = !sub_disabled("lpt_sched", "threadpool");
     sim_cfg.enable_collapse_accel   = !sub_disabled("collapse");
@@ -414,7 +460,7 @@ void InitPlugin(HMODULE hMod) {
 
     uint32_t zng_hooks = 0u;
     if (!sub_disabled("zlib", "compression") &&
-        GetPrivateProfileIntA("compression", "zlib_ng_bridge", 1, ini) != 0) {
+        ini_doc.GetBool("compression", "zlib_ng_bridge", true)) {
         ckit::zng::ZlibTargetAddresses za{};
         if (s.rva_zlib_deflate_init2) za.deflate_init2 = hoi4_base + s.rva_zlib_deflate_init2;
         if (s.rva_zlib_deflate)       za.deflate       = hoi4_base + s.rva_zlib_deflate;
@@ -428,14 +474,14 @@ void InitPlugin(HMODULE hMod) {
         if (s.rva_zlib_crc32_little)  za.crc32         = hoi4_base + s.rva_zlib_crc32_little;
         if (s.rva_zlib_adler32)       za.adler32       = hoi4_base + s.rva_zlib_adler32;
         ckit::zng::ZlibBridgeConfig zcfg{};
-        zcfg.deflate_level_cap     = static_cast<int32_t>(GetPrivateProfileIntA("compression", "deflate_level_cap", 0, ini));
+        zcfg.deflate_level_cap     = static_cast<int32_t>(ini_doc.GetInt("compression", "deflate_level_cap", 0));
         zcfg.require_inflate_reset = true;
         zng_hooks = ckit::zng::InstallZlibNgBridgeHooks(za, zcfg);
     }
 
     hoi4_bench::BenchConfig b_cfg{};
-    b_cfg.log_bench       = GetPrivateProfileIntA("general", "log_bench", 1, ini) != 0;
-    b_cfg.auto_exit_hours = static_cast<uint32_t>(GetPrivateProfileIntA("general", "auto_exit_hours", 0, ini));
+    b_cfg.log_bench       = ini_doc.GetBool("general", "log_bench", true);
+    b_cfg.auto_exit_hours = static_cast<uint32_t>(ini_doc.GetInt("general", "auto_exit_hours", 0));
     b_cfg.dll_dir         = g_dll_dir;
     b_cfg.on_first_tick   = &ReclaimStartupVfsOnFirstTick;
     const bool bench_ok = sub_disabled("bench")
@@ -444,6 +490,35 @@ void InitPlugin(HMODULE hMod) {
 
     eng::patch::EndHookBatch();
     eng::patch::SealNearPool();
+
+    const size_t n_conflicts = eng::patch::GetHookConflictCount();
+    for (size_t ci = 0; ci < n_conflicts; ++ci) {
+        eng::patch::HookConflict cf{};
+        if (eng::patch::GetHookConflict(ci, &cf)) {
+            char cmsg[320]{};
+            _snprintf_s(cmsg, sizeof(cmsg), _TRUNCATE,
+                        "[WARN] [HOOK-GUARD] Skipped overlapping hook '%s' (RVA 0x%llX, len %zu): overlaps active '%s' (RVA 0x%llX, len %zu)",
+                        cf.rejected_name ? cf.rejected_name : "<unnamed>",
+                        static_cast<unsigned long long>(cf.rejected_addr >= hoi4_base ? (cf.rejected_addr - hoi4_base) : cf.rejected_addr),
+                        cf.rejected_len,
+                        cf.existing_name ? cf.existing_name : "<unnamed>",
+                        static_cast<unsigned long long>(cf.existing_addr >= hoi4_base ? (cf.existing_addr - hoi4_base) : cf.existing_addr),
+                        cf.existing_len);
+            LogLine(cmsg);
+        }
+    }
+    if (ini_doc.HadBom()) {
+        LogLine("[INI ] Stripped UTF-8/UTF-16 BOM from hoi4_perf_accel.ini automatically.");
+    }
+    char unk_keys[320]{};
+    const size_t unk_n = ini_doc.FormatUnknownKeys(unk_keys, sizeof(unk_keys));
+    if (unk_n > 0u) {
+        char umsg[420]{};
+        _snprintf_s(umsg, sizeof(umsg), _TRUNCATE,
+                    "[WARN] [INI] %zu unrecognized key(s) in hoi4_perf_accel.ini: %s",
+                    unk_n, unk_keys);
+        LogLine(umsg);
+    }
 
     const auto hst = eng::patch::GetHookStats();
     const auto sst = hoi4_startup::GetStartupAccelStats();
@@ -462,11 +537,47 @@ void InitPlugin(HMODULE hMod) {
                 s.struct_offsets_resolved, 6u,
                 hst.inline_near5_hooks, hst.inline_abs14_hooks, hst.code_bytes_patches, hst.pool_is_wx_sealed ? 1 : 0);
     LogLine(msg);
+    {
+        wchar_t health_path[4096]{};
+        _snwprintf_s(health_path, 4096, _TRUNCATE, L"%shealth.json", wdir);
+        eng::diag::HealthReport hr{};
+        hr.game                       = "hoi4";
+        hr.plugin_version             = HOI4_PERF_VERSION_STR;
+        hr.init_mode                  = outside_loader_lock ? "deferred_mt" : "dllmain_sync";
+        hr.host_pe_summary            = g_pe_summary;
+        hr.pe_timestamp               = pe_id.timestamp;
+        hr.pe_size_of_image           = pe_id.size_of_image;
+        hr.parallel_sig_solve         = outside_loader_lock;
+        hr.sig_from_cache             = s.from_disk_cache;
+        hr.sig_solve_ms               = s.solve_ms;
+        hr.body_contracts_checked     = s.body_contracts_checked;
+        hr.body_contracts_slept       = s.body_contracts_slept;
+        hr.body_contracts_slept_names = s.body_contract_slept_names;
+        hr.hooks_near5                = hst.inline_near5_hooks;
+        hr.hooks_abs14                = hst.inline_abs14_hooks;
+        hr.hooks_patches              = hst.code_bytes_patches;
+        hr.hooks_wx_sealed            = hst.pool_is_wx_sealed;
+        hr.hook_conflicts             = eng::patch::GetHookConflictCount();
+        hr.foreign_modules            = eng::compat::GetDetectedForeignModsSummary();
+        hr.ini_had_bom                = ini_doc.HadBom();
+        hr.ini_unknown_key_count      = unk_n;
+        hr.ini_unknown_keys           = unk_keys;
+        hr.crash_dump_armed           = crash_dump_armed;
+        hr.slab_active                = slab_ok;
+        eng::diag::WriteHealthReportJson(health_path, hr);
+    }
     eng::log::FlushAll();
 }
 
+void DeferredInitEntry(void* ctx) {
+    const bool outside_loader_lock = !g_in_dllmain_attach.load(std::memory_order_acquire);
+    InitPlugin(reinterpret_cast<HMODULE>(ctx), outside_loader_lock);
+}
+
 void ShutdownPlugin(bool process_terminating) {
+    eng::startup::CancelDeferredStartup();
     if (!g_initialized) return;
+    eng::diag::UninstallCrashDumpHandler(process_terminating);
     if (process_terminating) {
         eng::log::NotifyProcessTerminating();
     }
@@ -495,7 +606,18 @@ void ShutdownPlugin(bool process_terminating) {
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
-        InitPlugin(hinstDLL);
+        wchar_t host_w[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, host_w, MAX_PATH);
+        const wchar_t* exe_w = wcsrchr(host_w, L'\\');
+        exe_w = exe_w ? (exe_w + 1) : host_w;
+        if (_wcsicmp(exe_w, L"hoi4.exe") == 0) {
+            g_in_dllmain_attach.store(true, std::memory_order_release);
+            const bool scheduled = eng::startup::ScheduleDeferredStartup(&DeferredInitEntry, hinstDLL);
+            g_in_dllmain_attach.store(false, std::memory_order_release);
+            if (!scheduled) {
+                InitPlugin(hinstDLL, false);
+            }
+        }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         ShutdownPlugin(lpvReserved != nullptr);
     }
