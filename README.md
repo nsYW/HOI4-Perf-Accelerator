@@ -13,6 +13,13 @@
   <img src="docs/thumbnail.png" alt="HOI4 Performance Accelerator" width="420">
 </p>
 
+<p align="center">
+  <b>Clausewitz Performance Suite:</b>
+  &nbsp;<a href="https://github.com/nsYW/EU4-Perf-Accelerator"><b>EU4</b> (up to 4.70×)</a> &nbsp;|&nbsp;
+  <b>HOI4</b> (up to 2.08×) &nbsp;|&nbsp;
+  <a href="https://github.com/nsYW/Stellaris-Perf-Accelerator"><b>Stellaris</b> (up to 4.29×)</a>
+</p>
+
 A native Windows x64 C++20 performance plugin for **Hearts of Iron IV `1.20.1+` (Windows x64 / Steam Proton — Steam and future x64 builds via 100% Pure 0-RVA dynamic semantic resolution)**.
 
 Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) (`algo_core`, `engine_core`, `sig_engine`, `clausewitz_kit`), it eliminates algorithmic, threading, script-evaluation, supply/pathfinding, peace-conference, rendering-coupling, startup I/O, save-commit, compression, memory-allocation, and MP file-transfer bottlenecks across **Vanilla** and extreme total conversions (**The New Order (TNO)**, **The Fire Rises (TFR)**, **Millennium Dawn**, **BlackICE**, and **Old World Blues**), under strict compatibility guarantees:

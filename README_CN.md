@@ -13,6 +13,13 @@
   <img src="docs/thumbnail.png" alt="HOI4 性能加速插件" width="420">
 </p>
 
+<p align="center">
+  <b>P 社克劳塞维茨引擎全系加速插件：</b>
+  &nbsp;<a href="https://github.com/nsYW/EU4-Perf-Accelerator"><b>EU4</b>（最高 4.70×）</a> &nbsp;|&nbsp;
+  <b>HOI4</b>（最高 2.08×） &nbsp;|&nbsp;
+  <a href="https://github.com/nsYW/Stellaris-Perf-Accelerator"><b>Stellaris</b>（最高 4.29×）</a>
+</p>
+
 面向 **《钢铁雄心 4》`1.20.1+`（Windows x64 / Steam Proton — 100% 纯 0-RVA 语义动态解析，自动兼容 Steam 当前及后续 x64 版本）** 的原生 C++20 性能优化插件。
 
 本项目与 [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) 共用同一套四大 C++20 核心引擎 SDK（`algo_core`、`engine_core`、`sig_engine`、`clausewitz_kit`），针对 Clausewitz 引擎及超大型魔改 Mod（如 **新秩序 / TNO**、**烈焰升腾 / The Fire Rises**、**千禧黎明 / Millennium Dawn**、**黑冰 / BlackICE**、**旧世蓝调 / Old World Blues** 与 **原版**）中的核心算法、线程调度、脚本求值、补给/寻路、和会重建、渲染耦合、启动 I/O、异步存档、压缩、内存分配与联机传档瓶颈进行底层重写，并严守以下约束：
