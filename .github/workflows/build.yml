@@ -14,6 +14,7 @@ jobs:
   build-win64:
     runs-on: windows-latest
     permissions:
+      actions: read
       contents: write
       id-token: write
       attestations: write
@@ -65,6 +66,72 @@ jobs:
 
       - name: Verify 0 Real Non-Stack Aligned SIMD Memory Operands
         run: python tools/audit_simd_alignment.py .\src\build\hoi4_perf_accel.dll
+
+      - name: Stage Unsigned DLLs for SignPath Code Signing
+        if: github.event_name != 'pull_request'
+        id: signpath_stage
+        env:
+          SP_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SP_TOKEN)) {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "[SignPath] SIGNPATH_API_TOKEN not configured; skipping signing."
+            exit 0
+          }
+          "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          New-Item -ItemType Directory -Force -Path dist\unsigned | Out-Null
+          Copy-Item .\src\build\version.dll dist\unsigned\version.dll -Force
+          Copy-Item .\src\build\hoi4_perf_accel.dll dist\unsigned\hoi4_perf_accel.dll -Force
+
+      - name: Upload Unsigned DLLs for SignPath Origin Verification
+        if: steps.signpath_stage.outputs.enabled == 'true'
+        id: upload_unsigned_dlls
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hoi4-unsigned-dlls
+          path: dist/unsigned
+          retention-days: 1
+
+      - name: Sign DLLs via SignPath Foundation
+        if: steps.signpath_stage.outputs.enabled == 'true'
+        id: signpath_sign
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: d392af0e-3cc8-40b7-9793-54a1b58a8eed
+          project-slug: HOI4-Perf-Accelerator
+          signing-policy-slug: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'test-signing' }}
+          artifact-configuration-slug: initial
+          github-artifact-id: ${{ steps.upload_unsigned_dlls.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed
+
+      - name: Apply & Verify Signed DLLs
+        if: steps.signpath_stage.outputs.enabled == 'true'
+        run: |
+          Copy-Item dist\signed\version.dll .\src\build\version.dll -Force
+          Copy-Item dist\signed\hoi4_perf_accel.dll .\src\build\hoi4_perf_accel.dll -Force
+          $lines = @("", "### SignPath Code Signing Verification", "")
+          foreach ($f in @(".\src\build\version.dll", ".\src\build\hoi4_perf_accel.dll")) {
+            $sig = Get-AuthenticodeSignature $f
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant()
+            $subj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "NONE" }
+            Write-Host "$f | Status=$($sig.Status) | Subject=$subj | SHA256=$h"
+            if (-not $sig.SignerCertificate) {
+              throw "Missing Authenticode signature on $f"
+            }
+            if ($env:GITHUB_REF -like 'refs/tags/v*' -and $sig.Status -ne 'Valid') {
+              throw "Release signature not Valid on $f (Status=$($sig.Status))"
+            }
+            $lines += "- ``$(Split-Path -Leaf $f)``: Status=``$($sig.Status)``, Subject=``$subj``, Signed SHA-256=``$h``"
+          }
+          $block = ($lines -join "`n") + "`n"
+          if (Test-Path dist\SECURITY_AUDIT.md) {
+            Add-Content -Path dist\SECURITY_AUDIT.md -Value $block -Encoding utf8
+          }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $block -Encoding utf8
+          }
 
       - name: Package verified game files
         shell: python
